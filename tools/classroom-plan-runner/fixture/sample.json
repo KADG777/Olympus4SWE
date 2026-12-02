@@ -1,0 +1,752 @@
+{
+  "spec": {
+    "content_hash": "sha256:fe1b49478da7a6af17386223f1f923e6aa5a54bac21a9f7cb1882b950a3aa168",
+    "spec_id": "spec-i001-v2",
+    "version": 2,
+    "goal": "实现社团活动报名与满员候补自动递补工具，保证并发名额不超限且取消后跳过已退出记录自动递补。",
+    "requirements": [
+      {
+        "id": "FR-001",
+        "description": "并发争抢最后名额时不超活动容量上限",
+        "acceptance_criteria": [
+          "同一活动事务级加锁校验余量，满员自动转入 WAITLISTED"
+        ],
+        "source_ref": "I001-v2 / D-CON-01",
+        "actor": null,
+        "ears_criteria": []
+      },
+      {
+        "id": "FR-002",
+        "description": "同一账号在同一活动内不重复占位",
+        "acceptance_criteria": [
+          "活动 ID + 账号 ID 唯一约束，重复提交返回幂等状态"
+        ],
+        "source_ref": "H-01 / D-DATA-01",
+        "actor": null,
+        "ears_criteria": []
+      },
+      {
+        "id": "FR-003",
+        "description": "已报名者取消后自动递补最早的有效候补者",
+        "acceptance_criteria": [
+          "按服务端入队序号递补首个状态仍为 WAITLISTED 的记录，跳过已取消记录"
+        ],
+        "source_ref": "I001-v2 / D-SM-01",
+        "actor": null,
+        "ears_criteria": []
+      },
+      {
+        "id": "FR-004",
+        "description": "候补者取消后立即退出有效候补队列",
+        "acceptance_criteria": [
+          "状态迁移至 CANCELLED，后续名额释放时不再被递补"
+        ],
+        "source_ref": "I001-v2 / D-SM-01",
+        "actor": null,
+        "ears_criteria": []
+      },
+      {
+        "id": "FR-005",
+        "description": "支持主动查询当前报名/候补排位并展示无推送提示",
+        "acceptance_criteria": [
+          "查询接口返回状态与排位，界面固定展示“仅能主动查询，不推送通知”"
+        ],
+        "source_ref": "I001-v2 / D-UI-01",
+        "actor": null,
+        "ears_criteria": []
+      }
+    ],
+    "out_of_scope": [
+      "不接入真实统一身份认证",
+      "不收报名费",
+      "不发送短信或邮件推送通知"
+    ],
+    "constraints": [
+      "报名、取消与自动递补必须在同一 SQLite 事务内锁定活动记录"
+    ],
+    "assumptions": [
+      "单活动并发请求峰值 <= 200 QPS"
+    ],
+    "agent_high_impact_assumptions": [],
+    "open_ambiguities": [
+      {
+        "id": "H-01",
+        "question": "同一账号取消后是否允许重新报名同一活动？",
+        "impact": "影响唯一索引与状态迁移表设计",
+        "options": [
+          "允许重新入队并重新排号",
+          "禁止再次报名"
+        ],
+        "default_assumption": null,
+        "blocking": true,
+        "answer": "允许重新入队并重新排号，但同一时刻仅保留一条有效记录"
+      }
+    ],
+    "minority_notes": [
+      {
+        "id": "CRIT-QA-01",
+        "perspective": "qa",
+        "severity": "warning",
+        "summary": "Momus 指出：最早候补者若已取消，递补游标必须跳过 CANCELLED 记录",
+        "evidence_refs": [
+          "src/waitlist/service.py"
+        ],
+        "resolved": true,
+        "resolution_note": "已纳入 FR-003 与 T03-R1 验收条件"
+      }
+    ],
+    "status": "confirmed",
+    "deliverable_kind": null,
+    "observable_surfaces": [],
+    "actors": [],
+    "test_seams": []
+  },
+  "design": {
+    "content_hash": "sha256:23b1ea84f353a51216a35d4c991a224ce6d68d441d515dfe49ee00ebf5ebe2c5",
+    "design_id": "design-49621443e025",
+    "version": 1,
+    "spec_id": "spec-i001-v2",
+    "spec_hash": "sha256:fe1b49478da7a6af17386223f1f923e6aa5a54bac21a9f7cb1882b950a3aa168",
+    "architecture_summary": "活动报名、取消与自动递补共用一个 SQLite 写事务。状态查询读取一致快照，页面只提供主动查询，不发送通知。",
+    "shared_invariants": [
+      {
+        "id": "INV-ATOMIC",
+        "category": "concurrency",
+        "rule": "报名校验、取消及递补均在同一写事务内完成。确认人数不得超过活动容量。",
+        "enforcement_hint": "用 BEGIN IMMEDIATE 获得 SQLite 写锁，再读取、更新和提交。",
+        "applies_to": [
+          "STORE",
+          "REGISTRATION",
+          "PROMOTION"
+        ]
+      },
+      {
+        "id": "INV-QUEUE",
+        "category": "validation",
+        "rule": "只计算 WAITLISTED 记录，按活动内服务端序号排序，已取消记录永不递补。",
+        "enforcement_hint": "",
+        "applies_to": [
+          "STORE",
+          "PROMOTION",
+          "QUERY"
+        ]
+      },
+      {
+        "id": "INV-UNIQUE",
+        "category": "validation",
+        "rule": "同一活动内每个账号只有一条当前状态记录。活跃记录的重复报名不占新名额。",
+        "enforcement_hint": "",
+        "applies_to": [
+          "STORE",
+          "REGISTRATION"
+        ]
+      }
+    ],
+    "shared_contract_paths": [
+      "src/waitlist/contracts.py"
+    ],
+    "modules": [
+      {
+        "id": "STORE",
+        "name": "活动与报名存储",
+        "responsibility": "拥有活动容量和报名表，提供事务、唯一约束及活动内单调排队序号。",
+        "requirement_refs": [
+          "FR-001",
+          "FR-002",
+          "FR-003",
+          "FR-004",
+          "FR-005"
+        ],
+        "target_paths": [
+          "src/waitlist/models.py"
+        ]
+      },
+      {
+        "id": "PROMOTION",
+        "name": "候补递补",
+        "responsibility": "在调用者传入的写事务中选取最早仍为 WAITLISTED 的记录并递补。只在已报名者取消释放名额时调用，跳过已取消记录。",
+        "requirement_refs": [
+          "FR-003",
+          "FR-004"
+        ],
+        "target_paths": [
+          "src/waitlist/promotion.py"
+        ]
+      },
+      {
+        "id": "REGISTRATION",
+        "name": "报名与取消",
+        "responsibility": "在同一写事务内校验余量、处理幂等报名和取消，并在名额释放时调用递补；已取消用户重新报名时获得新序号。",
+        "requirement_refs": [
+          "FR-001",
+          "FR-002",
+          "FR-003",
+          "FR-004"
+        ],
+        "target_paths": [
+          "src/waitlist/registration.py"
+        ]
+      },
+      {
+        "id": "QUERY",
+        "name": "状态与排位查询",
+        "responsibility": "从只读快照返回报名状态。候补排位只计入同一活动中仍有效且排序更早的记录。",
+        "requirement_refs": [
+          "FR-004",
+          "FR-005"
+        ],
+        "target_paths": [
+          "src/waitlist/query.py"
+        ]
+      },
+      {
+        "id": "WEB",
+        "name": "报名与查询入口",
+        "responsibility": "提供报名、取消和状态查询入口，在查询界面显示「仅能主动查询，不推送通知」。",
+        "requirement_refs": [
+          "FR-001",
+          "FR-002",
+          "FR-003",
+          "FR-004",
+          "FR-005"
+        ],
+        "target_paths": [
+          "src/waitlist/api.py"
+        ]
+      }
+    ],
+    "data_models": [
+      {
+        "name": "Activity",
+        "fields": [
+          "activity_id: str",
+          "capacity: int",
+          "next_queue_seq: int"
+        ],
+        "owner_module_id": "STORE",
+        "notes": "序号在同一事务内分配。CONFIRMED 记录数最多等于活动容量。"
+      },
+      {
+        "name": "Enrollment",
+        "fields": [
+          "activity_id: str",
+          "account_id: str",
+          "status: EnrollmentStatus",
+          "queue_seq: int | None"
+        ],
+        "owner_module_id": "STORE",
+        "notes": "(activity_id, account_id) 唯一。状态为 CONFIRMED、WAITLISTED 或 CANCELLED。"
+      }
+    ],
+    "interfaces": [
+      {
+        "id": "IF-TX",
+        "provider_module_id": "STORE",
+        "consumer_module_ids": [
+          "REGISTRATION",
+          "PROMOTION"
+        ],
+        "protocol": "python",
+        "signature": "Transaction.update_enrollment(enrollment) -> Enrollment",
+        "input_schema": [
+          {
+            "name": "enrollment",
+            "type_expr": "Enrollment",
+            "required": true,
+            "constraints": ""
+          },
+          {
+            "name": "transaction",
+            "type_expr": "WriteTransaction",
+            "required": true,
+            "constraints": ""
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "enrollment",
+            "type_expr": "Enrollment",
+            "required": true,
+            "constraints": ""
+          }
+        ],
+        "data_entity_refs": [
+          "Activity",
+          "Enrollment"
+        ],
+        "error_cases": [
+          "ACTIVITY_NOT_FOUND",
+          "SQLITE_BUSY"
+        ]
+      },
+      {
+        "id": "IF-SNAPSHOT",
+        "provider_module_id": "STORE",
+        "consumer_module_ids": [
+          "QUERY"
+        ],
+        "protocol": "python",
+        "signature": "read_activity_queue(activity_id: str, account_id: str) -> QueueSnapshot",
+        "input_schema": [
+          {
+            "name": "activity_id",
+            "type_expr": "str",
+            "required": true,
+            "constraints": ""
+          },
+          {
+            "name": "account_id",
+            "type_expr": "str",
+            "required": true,
+            "constraints": ""
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "snapshot",
+            "type_expr": "QueueSnapshot",
+            "required": true,
+            "constraints": ""
+          }
+        ],
+        "data_entity_refs": [
+          "Activity",
+          "Enrollment"
+        ],
+        "error_cases": [
+          "ACTIVITY_NOT_FOUND",
+          "ENROLLMENT_NOT_FOUND"
+        ]
+      },
+      {
+        "id": "IF-PROMOTE",
+        "provider_module_id": "PROMOTION",
+        "consumer_module_ids": [
+          "REGISTRATION"
+        ],
+        "protocol": "python",
+        "signature": "promote_next(transaction, activity_id: str) -> Enrollment | None",
+        "input_schema": [
+          {
+            "name": "transaction",
+            "type_expr": "WriteTransaction",
+            "required": true,
+            "constraints": ""
+          },
+          {
+            "name": "activity_id",
+            "type_expr": "str",
+            "required": true,
+            "constraints": ""
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "promoted",
+            "type_expr": "Enrollment | None",
+            "required": true,
+            "constraints": ""
+          }
+        ],
+        "data_entity_refs": [
+          "Enrollment"
+        ],
+        "error_cases": [
+          "ACTIVITY_NOT_FOUND"
+        ]
+      },
+      {
+        "id": "IF-ENROLLMENT",
+        "provider_module_id": "REGISTRATION",
+        "consumer_module_ids": [
+          "WEB"
+        ],
+        "protocol": "python",
+        "signature": "register_or_cancel(activity_id, account_id, action) -> Enrollment",
+        "input_schema": [
+          {
+            "name": "activity_id",
+            "type_expr": "str",
+            "required": true,
+            "constraints": ""
+          },
+          {
+            "name": "account_id",
+            "type_expr": "str",
+            "required": true,
+            "constraints": ""
+          },
+          {
+            "name": "action",
+            "type_expr": "register | cancel",
+            "required": true,
+            "constraints": ""
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "enrollment",
+            "type_expr": "Enrollment",
+            "required": true,
+            "constraints": ""
+          }
+        ],
+        "data_entity_refs": [
+          "Enrollment"
+        ],
+        "error_cases": [
+          "ACTIVITY_NOT_FOUND",
+          "ENROLLMENT_NOT_FOUND",
+          "SQLITE_BUSY"
+        ]
+      },
+      {
+        "id": "IF-STATUS",
+        "provider_module_id": "QUERY",
+        "consumer_module_ids": [
+          "WEB"
+        ],
+        "protocol": "python",
+        "signature": "get_status(activity_id: str, account_id: str) -> EnrollmentStatusView",
+        "input_schema": [
+          {
+            "name": "activity_id",
+            "type_expr": "str",
+            "required": true,
+            "constraints": ""
+          },
+          {
+            "name": "account_id",
+            "type_expr": "str",
+            "required": true,
+            "constraints": ""
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "status",
+            "type_expr": "EnrollmentStatus",
+            "required": true,
+            "constraints": ""
+          },
+          {
+            "name": "queue_position",
+            "type_expr": "int | None",
+            "required": true,
+            "constraints": ""
+          }
+        ],
+        "data_entity_refs": [
+          "Enrollment"
+        ],
+        "error_cases": [
+          "ACTIVITY_NOT_FOUND",
+          "ENROLLMENT_NOT_FOUND"
+        ]
+      }
+    ],
+    "execution_strategy": "contract_first_parallel",
+    "strategy_rationale": "先固定状态枚举、事务边界和接口类型，再分别实现递补、查询与入口并做事务级集成验证。",
+    "risks_and_tradeoffs": [],
+    "design_tradeoffs": [],
+    "status": "confirmed"
+  },
+  "plan": {
+    "content_hash": "sha256:ed3c36f2cef2d94c61a17bc6120d824afe693a614dbd3e1852908b62ed457526",
+    "plan_id": "plan-2b40a9dca433",
+    "spec_id": "spec-i001-v2",
+    "spec_hash": "sha256:fe1b49478da7a6af17386223f1f923e6aa5a54bac21a9f7cb1882b950a3aa168",
+    "design_id": "design-49621443e025",
+    "design_hash": "sha256:23b1ea84f353a51216a35d4c991a224ce6d68d441d515dfe49ee00ebf5ebe2c5",
+    "version": 1,
+    "delivery_checks": [
+      {
+        "requirement_id": "FR-001",
+        "criterion_index": 1,
+        "command": "python -m pytest -q tests/test_waitlist_acceptance.py::test_capacity_is_not_oversold"
+      },
+      {
+        "requirement_id": "FR-002",
+        "criterion_index": 1,
+        "command": "python -m pytest -q tests/test_waitlist_acceptance.py::test_repeat_signup_is_idempotent"
+      },
+      {
+        "requirement_id": "FR-003",
+        "criterion_index": 1,
+        "command": "python -m pytest -q tests/test_waitlist_acceptance.py::test_cancel_promotes_oldest_active_waiter"
+      },
+      {
+        "requirement_id": "FR-004",
+        "criterion_index": 1,
+        "command": "python -m pytest -q tests/test_waitlist_acceptance.py::test_cancelled_waiter_is_not_promoted"
+      },
+      {
+        "requirement_id": "FR-005",
+        "criterion_index": 1,
+        "command": "python -m pytest -q tests/test_waitlist_acceptance.py::test_status_reports_queue_and_no_push_notice"
+      }
+    ],
+    "tasks": [
+      {
+        "task_id": "T01",
+        "title": "冻结公共契约",
+        "objective": "定义报名状态、队列快照和写事务接口，明确仅 WAITLISTED 记录具有排位。",
+        "requirement_refs": [
+          "FR-001",
+          "FR-002",
+          "FR-003",
+          "FR-004",
+          "FR-005"
+        ],
+        "write_scope": [
+          "src/waitlist/contracts.py",
+          "tests/test_waitlist_contracts.py"
+        ],
+        "acceptance_checks": [
+          {
+            "id": "T01-pytest",
+            "kind": "command",
+            "description": "运行「冻结公共契约」对应测试",
+            "command": "python -m pytest -q tests/test_waitlist_contracts.py"
+          }
+        ],
+        "design_refs": [
+          "STORE",
+          "IF-TX",
+          "IF-STATUS"
+        ],
+        "kind": "contract",
+        "deliverables": [
+          "src/waitlist/contracts.py",
+          "tests/test_waitlist_contracts.py"
+        ]
+      },
+      {
+        "task_id": "T02",
+        "title": "活动与报名存储",
+        "objective": "建立 SQLite 存储和复合唯一约束。写事务采用 BEGIN IMMEDIATE，队列序号在事务内按活动单调分配。",
+        "requirement_refs": [
+          "FR-001",
+          "FR-002",
+          "FR-003",
+          "FR-004"
+        ],
+        "depends_on": [
+          "T01"
+        ],
+        "write_scope": [
+          "src/waitlist/models.py",
+          "tests/test_waitlist_store.py"
+        ],
+        "read_scope": [
+          "src/waitlist/contracts.py"
+        ],
+        "acceptance_checks": [
+          {
+            "id": "T02-pytest",
+            "kind": "command",
+            "description": "运行「活动与报名存储」对应测试",
+            "command": "python -m pytest -q tests/test_waitlist_store.py"
+          }
+        ],
+        "design_refs": [
+          "STORE",
+          "IF-TX",
+          "IF-SNAPSHOT"
+        ],
+        "deliverables": [
+          "src/waitlist/models.py",
+          "tests/test_waitlist_store.py"
+        ]
+      },
+      {
+        "task_id": "T03",
+        "title": "实现候补递补",
+        "objective": "在传入的写事务中递补最早有效候补者，跳过已取消记录，递补过程不独立提交。",
+        "requirement_refs": [
+          "FR-003",
+          "FR-004"
+        ],
+        "depends_on": [
+          "T02"
+        ],
+        "write_scope": [
+          "src/waitlist/promotion.py",
+          "tests/test_waitlist_promotion.py"
+        ],
+        "read_scope": [
+          "src/waitlist/contracts.py"
+        ],
+        "acceptance_checks": [
+          {
+            "id": "T03-pytest",
+            "kind": "command",
+            "description": "运行「实现候补递补」对应测试",
+            "command": "python -m pytest -q tests/test_waitlist_promotion.py"
+          }
+        ],
+        "design_refs": [
+          "PROMOTION",
+          "IF-PROMOTE",
+          "IF-TX"
+        ],
+        "deliverables": [
+          "src/waitlist/promotion.py",
+          "tests/test_waitlist_promotion.py"
+        ]
+      },
+      {
+        "task_id": "T04",
+        "title": "实现状态排位查询",
+        "objective": "读取一致快照并返回当前状态。候补排位按同活动有效候补序号计算，已取消记录无排位。",
+        "requirement_refs": [
+          "FR-004",
+          "FR-005"
+        ],
+        "depends_on": [
+          "T02"
+        ],
+        "write_scope": [
+          "src/waitlist/query.py",
+          "tests/test_waitlist_query.py"
+        ],
+        "read_scope": [
+          "src/waitlist/contracts.py"
+        ],
+        "acceptance_checks": [
+          {
+            "id": "T04-pytest",
+            "kind": "command",
+            "description": "运行「实现状态排位查询」对应测试",
+            "command": "python -m pytest -q tests/test_waitlist_query.py"
+          }
+        ],
+        "design_refs": [
+          "QUERY",
+          "IF-SNAPSHOT",
+          "IF-STATUS"
+        ],
+        "deliverables": [
+          "src/waitlist/query.py",
+          "tests/test_waitlist_query.py"
+        ]
+      },
+      {
+        "task_id": "T05",
+        "title": "实现报名与取消",
+        "objective": "同一事务内校验容量、处理幂等报名和取消。只有已报名者释放名额时调用递补；重新报名获得新序号。",
+        "requirement_refs": [
+          "FR-001",
+          "FR-002",
+          "FR-003",
+          "FR-004"
+        ],
+        "depends_on": [
+          "T03"
+        ],
+        "write_scope": [
+          "src/waitlist/registration.py",
+          "tests/test_waitlist_registration.py"
+        ],
+        "read_scope": [
+          "src/waitlist/contracts.py"
+        ],
+        "acceptance_checks": [
+          {
+            "id": "T05-pytest",
+            "kind": "command",
+            "description": "运行「实现报名与取消」对应测试",
+            "command": "python -m pytest -q tests/test_waitlist_registration.py"
+          }
+        ],
+        "design_refs": [
+          "REGISTRATION",
+          "IF-TX",
+          "IF-PROMOTE",
+          "IF-ENROLLMENT"
+        ],
+        "deliverables": [
+          "src/waitlist/registration.py",
+          "tests/test_waitlist_registration.py"
+        ]
+      },
+      {
+        "task_id": "T06",
+        "title": "接通报名查询入口",
+        "objective": "连接报名、取消和状态查询接口，显示候补排位与「仅能主动查询，不推送通知」。",
+        "requirement_refs": [
+          "FR-001",
+          "FR-002",
+          "FR-003",
+          "FR-004",
+          "FR-005"
+        ],
+        "depends_on": [
+          "T04",
+          "T05"
+        ],
+        "write_scope": [
+          "src/waitlist/api.py",
+          "tests/test_waitlist_api.py"
+        ],
+        "read_scope": [
+          "src/waitlist/contracts.py"
+        ],
+        "acceptance_checks": [
+          {
+            "id": "T06-pytest",
+            "kind": "command",
+            "description": "运行「接通报名查询入口」对应测试",
+            "command": "python -m pytest -q tests/test_waitlist_api.py"
+          }
+        ],
+        "design_refs": [
+          "WEB",
+          "IF-ENROLLMENT",
+          "IF-STATUS"
+        ],
+        "deliverables": [
+          "src/waitlist/api.py",
+          "tests/test_waitlist_api.py"
+        ]
+      },
+      {
+        "task_id": "T07",
+        "title": "集成验收与并发验证",
+        "objective": "分别编写并发抢最后一席、重复报名、取消后递补、跳过已取消者和状态排位五个用例。使用以下测试函数名：test_capacity_is_not_oversold、test_repeat_signup_is_idempotent、test_cancel_promotes_oldest_active_waiter、test_cancelled_waiter_is_not_promoted、test_status_reports_queue_and_no_push_notice。",
+        "requirement_refs": [
+          "FR-001",
+          "FR-002",
+          "FR-003",
+          "FR-004",
+          "FR-005"
+        ],
+        "depends_on": [
+          "T06"
+        ],
+        "write_scope": [
+          "tests/test_waitlist_acceptance.py"
+        ],
+        "acceptance_checks": [
+          {
+            "id": "T07-pytest",
+            "kind": "command",
+            "description": "运行「集成验收与并发验证」对应测试",
+            "command": "python -m pytest -q tests/test_waitlist_acceptance.py"
+          }
+        ],
+        "design_refs": [
+          "STORE",
+          "PROMOTION",
+          "REGISTRATION",
+          "QUERY",
+          "WEB"
+        ],
+        "kind": "integrate",
+        "deliverables": [
+          "tests/test_waitlist_acceptance.py"
+        ]
+      }
+    ]
+  }
+}

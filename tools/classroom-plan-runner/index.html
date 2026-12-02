@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ariadne · 课堂计划执行</title>
+<style>
+  :root { font: 15px/1.5 system-ui, sans-serif; color: #231f18; background: #eeebe3; }
+  body { margin: 0; }
+  main { max-width: 1180px; margin: auto; padding: clamp(1rem, 4vw, 3rem); }
+  header { margin-bottom: 1.5rem; }
+  h1 { margin: 0 0 .35rem; font: 600 clamp(1.8rem, 4vw, 2.5rem) Georgia, "SimSun", serif; }
+  h2 { margin: 0 0 .65rem; font-size: 1rem; }
+  p { margin: .4rem 0; }
+  a { color: #275647; text-underline-offset: .2em; }
+  code, textarea { font-family: ui-monospace, monospace; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  .card { background: #fffcf7; border: 1px solid #c7beac; border-radius: .6rem; padding: 1.15rem; }
+  textarea { display: block; width: 100%; height: 26rem; resize: vertical; box-sizing: border-box; padding: .75rem; border: 1px solid #c7beac; border-radius: .4rem; background: #fff; }
+  button { padding: .55rem .85rem; margin: .25rem .35rem .25rem 0; border: 1px solid #62594e; border-radius: .35rem; background: #f7f3ea; color: #231f18; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: default; }
+  button.primary { background: #285145; color: #fff; }
+  :focus-visible { outline: 2px solid #3a6680; outline-offset: 2px; }
+  #status { font-weight: 650; color: #285145; min-height: 1.5em; }
+  #status[data-error="true"] { color: #922a22; }
+  #waves { padding-inline-start: 1.3rem; }
+  #waves li { margin-bottom: .4rem; }
+  #open-run:not([hidden]) { display: inline-block; margin-top: .65rem; }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } textarea { height: 15rem; } }
+</style>
+<main>
+  <header>
+    <h1>课堂计划检查与执行</h1>
+    <p>使用固定的校园候补 Python 示例，检验修改过的依赖、保存版本并执行任务。</p>
+    <p><a id="sample-link" target="_blank" rel="noopener" hidden>打开 Ariadne 中的示例任务图 ↗</a></p>
+  </header>
+  <div class="grid">
+    <section class="card" aria-label="草稿">
+      <label for="draft"><h2>任务计划草稿 JSON</h2></label>
+      <textarea id="draft" spellcheck="false"></textarea>
+      <p>
+        <button type="button" id="check">检查计划</button>
+        <button type="button" id="test" class="primary">运行预跑测试</button>
+      </p>
+    </section>
+    <section class="card" aria-label="校验与执行">
+      <h2>任务调度与验收</h2>
+      <p id="status" role="status">正在加载示例草稿…</p>
+      <p id="fingerprint"></p>
+      <p id="test-summary"></p>
+      <p>
+        <button type="button" id="apply" class="primary" hidden>应用到任务计划</button>
+        <button type="button" id="execute" class="primary" hidden>批准并执行新版计划</button>
+      </p>
+      <a id="open-run" target="_blank" rel="noopener" hidden>打开新版运行 ↗</a>
+      <ol id="waves" aria-label="执行波次"></ol>
+    </section>
+  </div>
+</main>
+<script>
+  const draft = document.getElementById("draft");
+  const status = document.getElementById("status");
+  const hash = document.getElementById("fingerprint");
+  const summary = document.getElementById("test-summary");
+  const waveList = document.getElementById("waves");
+  const apply = document.getElementById("apply");
+  const execute = document.getElementById("execute");
+  const link = document.getElementById("open-run");
+  let receipt;
+  let saved;
+
+  function show(message, error = false) {
+    status.textContent = message;
+    status.dataset.error = String(error);
+  }
+
+  function resetActions() {
+    receipt = saved = undefined;
+    apply.hidden = execute.hidden = link.hidden = true;
+    summary.textContent = hash.textContent = "";
+    waveList.replaceChildren();
+  }
+
+  async function post(path, body) {
+    const response = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body});
+    const data = await response.json();
+    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "草稿格式有误。");
+    return data;
+  }
+
+  async function action(work) {
+    const controls = [...document.querySelectorAll("button"), draft];
+    controls.forEach(control => { control.disabled = true; });
+    try {
+      await work();
+    } catch (error) {
+      show(error.message, true);
+    } finally {
+      controls.forEach(control => { control.disabled = false; });
+    }
+  }
+
+  function preview(test) {
+    resetActions();
+    show(test ? "正在按草稿依赖运行固定示例…" : "正在校验草稿…");
+    return post("/showcase/plan/" + (test ? "execute" : "check"), draft.value).then(result => {
+      if (result.issues.length) {
+        show(result.issues.join(" "), true);
+        return;
+      }
+      show("计划检查通过");
+      hash.textContent = "TaskPlan v" + result.version + " · " + result.hash.slice(0, 19);
+      for (const wave of result.waves) {
+        const item = document.createElement("li");
+        item.textContent = wave.map(task =>
+          task.id + " " + task.title + (task.needs.length ? "（依赖 " + task.needs.join("、") + "）" : "")
+        ).join("；");
+        waveList.append(item);
+      }
+      if (test) {
+        const passed = result.results.filter(item => item.passed).length;
+        const tests = result.results.reduce((count, item) => count + item.total, 0);
+        summary.textContent = passed + " / 7 项任务通过 · " + tests + " 个预跑测试";
+        receipt = result.receipt;
+        apply.hidden = !receipt;
+        if (!receipt) show("预跑测试未全部通过。", true);
+      }
+    });
+  }
+
+  draft.addEventListener("input", () => { resetActions(); show("草稿已修改，请重新测试。"); });
+  document.getElementById("check").onclick = () => action(() => preview(false));
+  document.getElementById("test").onclick = () => action(() => preview(true));
+  apply.onclick = () => action(async () => {
+    saved = await post("/showcase/plan/apply", JSON.stringify({receipt}));
+    show("任务计划 v" + saved.version + " 已保存");
+    apply.hidden = true;
+    execute.hidden = saved.status !== "awaiting_human";
+    link.href = saved.url;
+    link.hidden = false;
+  });
+  execute.onclick = () => action(async () => {
+    show("正在按已保存计划分配任务并执行验收…");
+    const result = await post("/showcase/runs/" + saved.run_id + "/execute", JSON.stringify({plan_hash: saved.plan_hash}));
+    show(result.status === "completed" ? "新版计划已执行并通过交付验收" : "任务运行受阻，请查看新版运行。", result.status !== "completed");
+    execute.hidden = true;
+  });
+
+  fetch("/showcase/plan/sample").then(response => response.json()).then(sample => {
+    draft.value = JSON.stringify(sample.draft, null, 2);
+    const sampleLink = document.getElementById("sample-link");
+    sampleLink.href = sample.url;
+    sampleLink.hidden = false;
+    show("已载入示例。T04 新增 T03 为前置任务。");
+  }).catch(error => show(error.message, true));
+</script>
+</html>
