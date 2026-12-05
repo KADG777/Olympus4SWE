@@ -38,10 +38,11 @@ export function TaskRetryProgress({ workbench, projection, task }: {
 }) {
   const t = useT();
   const runId = projection.run_id;
-  const attemptedRetry = task.attempt > 1 || (task.attempt === 1 && task.status === "ready");
+  const attemptedRetry = projection.plan?.tasks.some(entry =>
+    entry.task_id === task.task_id && entry.in_place_recoveries > 0);
   const recentRequest = projection.events.some(event =>
     event.event_type === "task.retried_by_human" && event.payload?.task_id === task.task_id);
-  const enabled = attemptedRetry || recentRequest;
+  const enabled = Boolean(attemptedRetry || recentRequest);
   const { history, failed, retry: retryRead } = useRunEventHistory(
     runId, projection.latest_event_seq, enabled, projectRetryEvent,
   );

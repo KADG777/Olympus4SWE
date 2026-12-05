@@ -292,7 +292,9 @@ function taskDock(workbench: Workbench, state: WorkbenchState, projection: RunPr
     ),
     tabs: <Tabs workbench={workbench} active={state.activeTab} />,
     body: <>
-      <TaskRetryProgress key={projection.run_id} workbench={workbench} projection={projection} task={task} />
+      {state.view === "topology" && state.dockOpen && (
+        <TaskRetryProgress key={projection.run_id} workbench={workbench} projection={projection} task={task} />
+      )}
       <TaskBody workbench={workbench} state={state} projection={projection} task={task}
         waitingOn={dispatch?.kind === "waiting" ? dispatch.dependencies : undefined} />
     </>,
