@@ -26,6 +26,7 @@ nodes:
       - pstack/explore
     params:
       require_repro: false
+      max_steps: 4
   - name: hillclimb
     type: hillclimb_loop
     god: hephaestus
@@ -35,6 +36,7 @@ nodes:
       - pstack/hillclimb
     params:
       apply_to_workspace: false
+      max_steps: null
   - name: verify_surface
     type: verify_surface
     god: argus

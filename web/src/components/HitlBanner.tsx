@@ -350,6 +350,11 @@ export function HitlBanner({ workbench, state, onEditPlan, preparedPlanFeedback,
   const banner = blocker || gateBanner;
   const promoteGate = gateBanner?.kind === "blueprint_completed";
   const runFailed = gateBanner?.kind === "run_failed";
+  const budgetHold = gateBanner?.kind === "budget_exhausted";
+  const readyToResume = gateBanner?.kind === "ready_to_resume";
+  const recovering = workbench.recoveryPending();
+  const logs = projection.dag.nodes.find(task => task.task_id === blocker?.task_id)?.artifacts?.check_logs;
+  const hasLogs = Boolean(logs && Object.keys(logs).length);
   const canRetry = Boolean(gateBanner && Array.isArray(gateBanner.actions) && gateBanner.actions.includes("retry_workflow"));
   const hasGate = reviews.size > 0 || promoteGate || runFailed || canRetry;
   const hidden = !banner && !hasGate;
@@ -360,6 +365,7 @@ export function HitlBanner({ workbench, state, onEditPlan, preparedPlanFeedback,
     (reviews.has("approve_spec") && banner?.detail === projection.spec?.goal) ||
     (reviews.has("approve_design") && banner?.detail === projection.design?.architecture_summary);
   let detail = detailAlreadyShown ? "" : banner?.detail;
+  if (readyToResume) detail = t("继续当前运行，保留已验收任务。");
   if (blocker) {
     detail = t("受影响任务：{tasks}。原因：{reason}", {
       tasks: (blocker.affected_task_ids || []).join(t("、")),
@@ -390,16 +396,23 @@ export function HitlBanner({ workbench, state, onEditPlan, preparedPlanFeedback,
         </p>
       </div>
       <div className="hitl-actions" id="hitl-task-actions" hidden={!blocker}>
-        <button type="button" className="btn btn-primary" id="btn-banner-hint" onClick={() => workbench.hintBannerTask()}>
+        <button type="button" className="btn btn-primary" id="btn-banner-hint"
+          disabled={recovering} onClick={() => workbench.hintBannerTask()}>
           {t("注入提示")}
         </button>
         <button type="button" className="btn" id="btn-banner-inspect" onClick={() => workbench.inspectBannerTask()}>
           {t("查看定位")}
         </button>
+        {hasLogs && (
+          <button type="button" className="btn" onClick={() => workbench.inspectBannerTask("artifacts")}>
+            {t("查看任务检查日志")}
+          </button>
+        )}
         <button
           type="button"
           className="btn"
           id="btn-banner-retry"
+          disabled={recovering}
           onClick={() => void workbench.retryBannerTask()}
         >
           {t("重试任务")}
@@ -416,7 +429,12 @@ export function HitlBanner({ workbench, state, onEditPlan, preparedPlanFeedback,
           {t("接受风险")}
         </button>
       </div>
-      <div className="hitl-actions" id="hitl-gate-actions" hidden={!(promoteGate || runFailed || canRetry)}>
+      <div className="hitl-actions" id="hitl-gate-actions" hidden={!(budgetHold || promoteGate || runFailed || canRetry)}>
+        {budgetHold && (
+          <button type="button" className="btn" onClick={() => workbench.setView("waterfall")}>
+            {t("查看预算用量")}
+          </button>
+        )}
         <button
           type="button"
           className="btn btn-primary"
@@ -431,9 +449,10 @@ export function HitlBanner({ workbench, state, onEditPlan, preparedPlanFeedback,
           className="btn btn-primary"
           id="btn-retry-workflow"
           hidden={!canRetry}
+          disabled={recovering}
           onClick={() => void workbench.retryWorkflow()}
         >
-          {t("从断点重试")}
+          {t(readyToResume ? "继续派发就绪任务" : "从断点重试")}
         </button>
         <button
           type="button"

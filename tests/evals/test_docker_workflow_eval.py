@@ -11,30 +11,65 @@ from typing import Any
 import pytest
 
 from tests.evals.benchmarks.docker_workflow_eval import (
+    DEFAULT_GATEWAY_RELAY_CONTAINER_DIR,
+    DEFAULT_NETWORK_MODE,
+    DEFAULT_PURE_PI_CFG_DIR,
+    DEFAULT_PURE_PI_EVENTS_PATH,
+    DEFAULT_PURE_PI_SKILLS_PROMPT_PATH,
+    PI_PSTACK_SKILL_WORKFLOW,
+    PURE_PI_DEFAULT_TOOLS,
+    PURE_PI_PSTACK_SKILL_FILES,
+    PURE_PI_WORKFLOW,
     DockerBenchmarkTask,
     DockerWorkflowContainer,
     DockerWorkflowEvaluator,
     EvalRunOptions,
+    HostPiLayout,
+    LocalGatewayRelay,
+    LocalGatewayTarget,
     ModelPricing,
+    StallDetectionConfig,
+    StallMonitor,
+    StallProbeSnapshot,
     TrialResult,
     WorkflowArmSpec,
+    _arm_needs_pi,
+    _arm_requires_pi,
+    _arm_uses_opencode,
+    _contains_credentials,
     _last_trace_node,
     _redact_structure,
     _redact_text,
     build_arg_parser,
+    build_gateway_relay_command,
+    build_git_sanitize_command,
     build_node_trace_command,
     build_patch_capture_command,
+    build_pure_pi_command,
+    build_pure_pi_events_read_command,
     build_session_start_command,
+    build_stall_probe_command,
     build_terminate_pgid_command,
     classify_failure,
+    discover_local_gateway_targets,
     discover_tasks,
+    effective_subprocess_timeout,
+    extract_error_signature,
+    format_agent_timeout,
     load_key_ledger_pricing,
+    load_pstack_skill_prompt,
     main,
+    parse_git_sanitize_stdout,
     parse_node_trace_stdout,
     parse_patch_capture_stdout,
+    parse_pure_pi_jsonl,
     parse_reward_text,
+    parse_stall_probe_stdout,
     render_scorecard_markdown,
+    resolve_docker_network_arg,
+    resolve_pure_pi_gateway,
     summarize_scorecard,
+    validate_agent_timeout,
     write_scorecard_artifacts,
 )
 from tests.evals.benchmarks.local_docker_judge import DockerCli
@@ -150,6 +185,20 @@ class _FakeDockerRunner:
                 ok = bool(self.discovered_repo)
                 return subprocess.CompletedProcess(
                     argv, 0 if ok else 128, stdout="true\n" if ok else "", stderr=""
+                )
+            if "# OLYMPUS_GATEWAY_RELAY" in cmd:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="OLYMPUS_GATEWAY_RELAY_READY\n", stderr=""
+                )
+            if "# OLYMPUS_GIT_SANITIZE" in cmd:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=(
+                        'OLYMPUS_GIT_SANITIZED={"head":"deadbeef","commit_count":1,'
+                        '"ref_count":0,"remote_count":0}\n'
+                    ),
+                    stderr="",
                 )
             if "rev-parse --verify HEAD" in cmd:
                 return subprocess.CompletedProcess(argv, 0, stdout="deadbeef\n", stderr="")
@@ -945,6 +994,7 @@ def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
         EvalRunOptions(
             output_dir=tmp_path / "out",
             source_root=source_root,
+            network="host",
             uv_python_dir=uv_py_dir,
             uv_bin=fake_uv,
             opencode_bin=fake_opencode,
@@ -1352,7 +1402,12 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
     arm = WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix")
 
     ev_proxy_a = DockerWorkflowEvaluator(
-        EvalRunOptions(output_dir=tmp_path / "o1", source_root=src_root, forward_host_proxy=True)
+        EvalRunOptions(
+            output_dir=tmp_path / "o1",
+            source_root=src_root,
+            network="host",
+            forward_host_proxy=True,
+        )
     )
     resolved_proxy = ev_proxy_a._resolved_proxy_envs()
     assert resolved_proxy["NO_PROXY"] == "corp.internal,127.0.0.1,localhost"
@@ -1364,7 +1419,12 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
     assert fp_a != fp_b
 
     ev_no_proxy = DockerWorkflowEvaluator(
-        EvalRunOptions(output_dir=tmp_path / "o2", source_root=src_root, forward_host_proxy=False)
+        EvalRunOptions(
+            output_dir=tmp_path / "o2",
+            source_root=src_root,
+            network="host",
+            forward_host_proxy=False,
+        )
     )
     assert ev_no_proxy._trial_fingerprint(task, arm, source_digest="s1", image="img:1") != fp_b
     # Explicit NO_PROXY in extra_envs still gets both cases + loopback entries.
@@ -1372,6 +1432,7 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
         EvalRunOptions(
             output_dir=tmp_path / "o-np",
             source_root=src_root,
+            network="host",
             forward_host_proxy=True,
             extra_envs={"NO_PROXY": "custom.local"},
         )
@@ -1769,3 +1830,2698 @@ def test_local_image_reuse_rebuild_flag_concurrency_and_fingerprint(tmp_path: Pa
         task, arms[0], source_digest="src1", image=expected_tag, image_id="sha256:cached-1"
     )
     assert fp1 != fp3
+
+
+def test_pure_pi_arm_parsing_gateway_and_command_construction(tmp_path: Path) -> None:
+    # 1. Arm parsing normalizes pure_pi and strips Olympus-only driver/hillclimb flags.
+    arm = WorkflowArmSpec.parse(
+        "baseline=PURE_PI@demo-model-v1",
+        default_provider="acme-gw",
+        default_stage_driver="opencode",
+        default_worker_driver="opencode",
+        default_reviewer_driver="opencode",
+        default_hillclimb_config='{"metric_command": "pytest"}',
+        extra_cli_args=("--thinking", "high"),
+    )
+    assert arm.label == "baseline"
+    assert arm.workflow == PURE_PI_WORKFLOW
+    assert arm.runner == "pure_pi"
+    assert arm.is_pure_pi is True
+    assert arm.provider == "acme-gw"
+    assert arm.model == "demo-model-v1"
+    assert arm.stage_driver is None
+    assert arm.worker_driver is None
+    assert arm.reviewer_driver is None
+    assert arm.hillclimb_config is None
+    assert arm.extra_cli_args == ("--thinking", "high")
+    assert _arm_requires_pi(arm) is True
+    assert _arm_needs_pi(arm) is True
+    assert _arm_uses_opencode(arm) is False
+
+    # 2. Gateway resolution from providers.json never writes plaintext API key to models.json.
+    secret_key = "sk-acme-super-secret-value-999"
+    providers_file = tmp_path / "providers.json"
+    providers_file.write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "id": "acme-gw",
+                        "dialect": "openai-chat",
+                        "default_model": "demo-model-v1",
+                        "default": True,
+                        "endpoints": [
+                            {
+                                "base_url": "http://127.0.0.1:8788/p/acme/v1",
+                                "api_key": secret_key,
+                                "headers": {
+                                    "X-Ledger-Tag": "olympus4swe",
+                                    "X-Auth-Token": "tok-header-secret-777",
+                                },
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    gw = resolve_pure_pi_gateway(arm, providers_file=providers_file, container_envs={})
+    assert gw.pi_provider == "olympus-gateway"
+    assert gw.model_id == "demo-model-v1"
+    assert gw.models_json is not None
+    assert secret_key not in gw.models_json
+    assert "tok-header-secret-777" not in gw.models_json
+    assert "olympus4swe" not in gw.models_json
+    parsed_models = json.loads(gw.models_json)
+    entry = parsed_models["providers"]["olympus-gateway"]
+    assert entry["baseUrl"] == "http://127.0.0.1:8788/p/acme/v1"
+    assert entry["api"] == "openai-completions"
+    assert entry["apiKey"] == "$OLYMPUS_PI_GATEWAY_KEY"
+    assert entry["models"] == [{"id": "demo-model-v1"}]
+    assert entry["headers"] == {
+        "X-Auth-Token": "$OLYMPUS_PI_HEADER_0",
+        "X-Ledger-Tag": "$OLYMPUS_PI_HEADER_1",
+    }
+    gw_env_map = dict(gw.extra_envs)
+    assert gw_env_map["OLYMPUS_PI_GATEWAY_KEY"] == secret_key
+    assert gw_env_map["OLYMPUS_PI_HEADER_0"] == "tok-header-secret-777"
+    assert gw_env_map["OLYMPUS_PI_HEADER_1"] == "olympus4swe"
+    assert gw_env_map["PI_CODING_AGENT_DIR"] == DEFAULT_PURE_PI_CFG_DIR
+    assert gw_env_map["PI_OFFLINE"] == "1"
+    assert secret_key in gw.extra_secrets
+    assert "tok-header-secret-777" in gw.extra_secrets
+
+    # 2b. Embedded URL credentials in base_url are rejected before writing models.json.
+    cred_url_arm = WorkflowArmSpec.parse(
+        "pure_pi@demo-model-v1",
+        default_provider="acme-gw",
+        default_base_url="https://alice:topsecret@gateway.example.test/v1",
+    )
+    with pytest.raises(ValueError, match="embedded URL credentials"):
+        resolve_pure_pi_gateway(cred_url_arm, providers_file=providers_file, container_envs={})
+
+    # 3. Caller-owned PI_CODING_AGENT_DIR is respected untouched.
+    custom_gw = resolve_pure_pi_gateway(
+        arm,
+        providers_file=providers_file,
+        container_envs={"PI_CODING_AGENT_DIR": "/custom/pi-cfg"},
+    )
+    assert custom_gw.models_json is None
+    assert custom_gw.extra_envs == ()
+    assert custom_gw.pi_provider == "acme-gw"
+    assert custom_gw.model_id == "demo-model-v1"
+
+    # 4. Env-based gateway reuses $OPENAI_API_KEY without synthesizing a duplicate env var.
+    env_arm = WorkflowArmSpec.parse("pure_pi@gpt-5-mini")
+    env_gw = resolve_pure_pi_gateway(
+        env_arm,
+        providers_file=None,
+        container_envs={
+            "OPENAI_BASE_URL": "http://127.0.0.1:8788/p/openai/v1",
+            "OPENAI_API_KEY": "sk-env-secret-123456",
+        },
+    )
+    assert env_gw.models_json is not None
+    assert "sk-env-secret-123456" not in env_gw.models_json
+    env_gw_doc = json.loads(env_gw.models_json)
+    assert env_gw_doc["providers"]["olympus-gateway"]["apiKey"] in (
+        "$OPENAI_API_KEY",
+        "$OLYMPUS_PI_GATEWAY_KEY",
+    )
+    assert env_gw_doc["providers"]["olympus-gateway"]["baseUrl"] == (
+        "http://127.0.0.1:8788/p/openai/v1"
+    )
+
+    # 5. Command construction enforces JSON mode, isolation flags, PGID, @-prefix guard,
+    # and respects custom --tools override without duplicating flags.
+    cmd = build_pure_pi_command(
+        pi_bin="/tmp/olympus-pi/bin/pi",
+        arm=arm,
+        gateway_provider=gw.pi_provider,
+        gateway_model=gw.model_id,
+    )
+    assert "# OLYMPUS_PURE_PI_RUN" in cmd
+    assert "set -o pipefail" in cmd
+    assert "/tmp/olympus-pi/bin/pi -p --mode json" in cmd
+    for flag in (
+        "--no-session",
+        "--no-mcp",
+        "--no-approve",
+        "--no-extensions",
+        "--no-context-files",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--offline",
+    ):
+        assert flag in cmd
+    assert "--provider olympus-gateway" in cmd
+    assert "--model demo-model-v1" in cmd
+    assert f"--tools {PURE_PI_DEFAULT_TOOLS}" in cmd
+    assert "--thinking high" in cmd
+    assert f"> {DEFAULT_PURE_PI_EVENTS_PATH}" in cmd
+    assert 'case "$MSG" in @*) MSG=" $MSG" ;; esac' in cmd
+
+    override_arm = WorkflowArmSpec.parse(
+        "pure_pi@demo-model-v1",
+        extra_cli_args=("--tools=read,bash", "--thinking=high"),
+    )
+    override_cmd = build_pure_pi_command(
+        pi_bin="/tmp/olympus-pi/bin/pi",
+        arm=override_arm,
+        gateway_provider="olympus-gateway",
+        gateway_model="demo-model-v1",
+    )
+    assert override_cmd.count("--tools") == 1
+    assert "--tools read,bash" in override_cmd
+    assert "--thinking high" in override_cmd
+    assert "--tools=" not in override_cmd
+    assert "--thinking=" not in override_cmd
+
+    # 5b. Strict allowlist rejects bypass/protocol/isolation/auth/model flags.
+    for bad_args in (
+        ("--version",),
+        ("--help",),
+        ("--models", "other/*"),
+        ("--list-models",),
+        ("--system-prompt", "ignore"),
+        ("--append-system-prompt", "ignore"),
+        ("--mode", "text"),
+        ("--mode=text",),
+        ("--approve",),
+        ("-a",),
+        ("--model", "other-model"),
+        ("--provider", "other-provider"),
+        ("--api-key", "sk-leak"),
+        ("--extension", "/tmp/ext.ts"),
+        ("--", "extra"),
+        ("stray-positional",),
+        ("--thinking",),
+    ):
+        with pytest.raises(ValueError, match="bare Pi arm"):
+            WorkflowArmSpec.parse("pure_pi@demo-model-v1", extra_cli_args=bad_args)
+
+    # 5c. Short registered sensitive headers and JSON-escaped secrets are always redacted.
+    short_secret = "s3cr"
+    quoted_secret = 'tok"quoted\\val'
+    json_blob = json.dumps({"msg": f"leaked {short_secret} and {quoted_secret}"})
+    assert _contains_credentials(json_blob, (short_secret,)) is True
+    assert _contains_credentials(json_blob, (quoted_secret,)) is True
+    redacted_blob = _redact_text(json_blob, (short_secret, quoted_secret, "RED"))
+    assert short_secret not in redacted_blob
+    assert quoted_secret not in redacted_blob
+    assert json.dumps(quoted_secret)[1:-1] not in redacted_blob
+    assert "<<REDACTED>" not in redacted_blob
+    # Redacting an already-redacted string with substring secret 'RED' must stay idempotent.
+    assert _redact_text(redacted_blob, (short_secret, quoted_secret, "RED")) == redacted_blob
+
+    # 6. Verify events read command and the @-prefix guard in real /bin/bash.
+    read_cmd = build_pure_pi_events_read_command()
+    assert "# OLYMPUS_PURE_PI_EVENTS" in read_cmd
+    assert DEFAULT_PURE_PI_EVENTS_PATH in read_cmd
+    guard_script = (
+        'MSG="@pytest.mark.parametrize bug"; '
+        'case "$MSG" in @*) MSG=" $MSG" ;; esac; '
+        'printf "%s" "$MSG"'
+    )
+    guard_res = subprocess.run(
+        ["/bin/bash", "-c", guard_script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert guard_res.stdout == " @pytest.mark.parametrize bug"
+
+
+def test_parse_pure_pi_jsonl_tokens_trace_timeout_and_error_recovery() -> None:
+    # 1. Multi-step stream with transient error recovery + agent_end (must NOT double count).
+    events = [
+        {"type": "session", "id": "sess-1"},
+        {"type": "tool_execution_start", "toolName": "read", "args": {"path": "src/app.py"}},
+        {"type": "tool_execution_end", "toolName": "read", "isError": False},
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": "thinking..."},
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "demo-model-v1",
+                "stopReason": "error",
+                "errorMessage": "transient 429",
+                "usage": {
+                    "input": 1000,
+                    "output": 200,
+                    "cacheRead": 4000,
+                    "cacheWrite": 0,
+                    "reasoning": 50,
+                },
+                "content": [],
+            },
+        },
+        {"type": "tool_execution_start", "toolName": "edit", "args": {"path": "src/app.py"}},
+        {"type": "tool_execution_end", "toolName": "edit", "isError": False},
+        {"type": "compaction_start"},
+        {"type": "compaction_end"},
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "demo-model-v1",
+                "stopReason": "stop",
+                "usage": {
+                    "input": 2000,
+                    "output": 500,
+                    "cacheRead": 6000,
+                    "cacheWrite": 100,
+                    "reasoning": 120,
+                },
+                "content": [{"type": "text", "text": "Patched src/app.py and verified tests."}],
+            },
+        },
+        {
+            "type": "agent_end",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "model": "demo-model-v1",
+                    "stopReason": "stop",
+                    "usage": {"input": 2000, "output": 500, "cacheRead": 6000, "cacheWrite": 100},
+                }
+            ],
+        },
+    ]
+    raw = "non-json warning line\n" + "\n".join(json.dumps(e) for e in events) + "\n"
+    parsed = parse_pure_pi_jsonl(raw, exit_code=0, timed_out=False)
+    assert parsed.status == "completed"
+    assert parsed.error == ""
+    assert parsed.model == "demo-model-v1"
+    assert parsed.llm_calls == 2
+    assert parsed.tool_calls == 2
+    assert parsed.message == "Patched src/app.py and verified tests."
+    usage = parsed.token_usage
+    assert usage["llm_calls"] == 2
+    assert usage["input_tokens"] == 3000
+    assert usage["output_tokens"] == 700
+    assert usage["cache_read_tokens"] == 10000
+    assert usage["cache_write_tokens"] == 100
+    assert usage["reasoning_tokens"] == 170
+    # reasoning_tokens must NOT be double-counted into total_tokens.
+    assert usage["total_tokens"] == 3000 + 700 + 10000 + 100
+    assert usage["cache_hit_rate"] == round(10000 / (3000 + 10000), 4)
+    assert usage["by_actor"]["pure_pi"]["calls"] == 2
+    assert _last_trace_node(parsed.node_trace) == "pure_pi:llm.completed"
+
+    # 2. Fallback to agent_end.messages when no message_end was emitted.
+    agent_end_only = json.dumps(
+        {
+            "type": "agent_end",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "model": "demo-model-v1",
+                    "stopReason": "stop",
+                    "usage": {"input": 500, "output": 100, "cacheRead": 1500, "cacheWrite": 0},
+                    "content": "Done.",
+                }
+            ],
+        }
+    )
+    fallback = parse_pure_pi_jsonl(agent_end_only, exit_code=0)
+    assert fallback.status == "completed"
+    assert fallback.token_usage["total_tokens"] == 2100
+    assert fallback.llm_calls == 1
+
+    # 3. Partial JSONL on timeout preserves accumulated tokens, including streaming message_update.
+    partial_timeout = parse_pure_pi_jsonl(
+        json.dumps(events[4]) + "\n" + json.dumps(events[5]) + "\n",
+        exit_code=124,
+        timed_out=True,
+        stderr="docker exec timed out after 600s",
+    )
+    assert partial_timeout.status == "timeout"
+    assert partial_timeout.token_usage["total_tokens"] == 5200
+    assert partial_timeout.tool_calls == 1
+
+    streaming_only_timeout = parse_pure_pi_jsonl(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "message_update",
+                        "message": {
+                            "role": "assistant",
+                            "model": "demo-model-v1",
+                            "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "message_update",
+                        "assistantMessageEvent": {
+                            "type": "text_delta",
+                            "partial": {
+                                "role": "assistant",
+                                "model": "demo-model-v1",
+                                "usage": {
+                                    "input": 12,
+                                    "output": 8,
+                                    "cacheRead": 0,
+                                    "cacheWrite": 0,
+                                },
+                            },
+                        },
+                    }
+                ),
+            ]
+        ),
+        exit_code=124,
+        timed_out=True,
+        stderr="docker exec timed out after 600s",
+    )
+    assert streaming_only_timeout.status == "timeout"
+    # Latest cumulative snapshot replaces earlier snapshot (no delta double-counting).
+    assert streaming_only_timeout.token_usage["total_tokens"] == 20
+    assert streaming_only_timeout.llm_calls == 1
+
+    # When message_end arrives after message_update, final message_end replaces partial snapshot.
+    settled_after_stream = parse_pure_pi_jsonl(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "message_update",
+                        "message": {
+                            "role": "assistant",
+                            "model": "demo-model-v1",
+                            "usage": {"input": 12, "output": 8, "cacheRead": 0, "cacheWrite": 0},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "message_end",
+                        "message": {
+                            "role": "assistant",
+                            "model": "demo-model-v1",
+                            "stopReason": "stop",
+                            "usage": {"input": 12, "output": 18, "cacheRead": 0, "cacheWrite": 0},
+                        },
+                    }
+                ),
+            ]
+        ),
+        exit_code=0,
+    )
+    assert settled_after_stream.status == "completed"
+    assert settled_after_stream.token_usage["total_tokens"] == 30
+    assert settled_after_stream.llm_calls == 1
+
+    # 4. Terminal assistant error or empty stream marks failed.
+    terminal_err = parse_pure_pi_jsonl(json.dumps(events[4]) + "\n", exit_code=0)
+    assert terminal_err.status == "failed"
+    assert "transient 429" in terminal_err.error
+
+    empty_fail = parse_pure_pi_jsonl("", exit_code=1, stderr="fatal: connection refused")
+    assert empty_fail.status == "failed"
+    assert "connection refused" in empty_fail.error
+
+
+def test_pure_pi_end_to_end_matrix_timeout_fingerprint_and_scorecard(tmp_path: Path) -> None:
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "task_pass", instruction="Fix parser bug.")
+    _make_task(tasks_root, "task_timeout", instruction="Fix slow timeout bug.")
+    tasks = discover_tasks(tasks_root)
+    src_root = _make_source_checkout(tmp_path)
+
+    # Host read-only Node + Pi layout fixture.
+    host_pi_bin = tmp_path / "host-pi-bin"
+    host_node_bin = tmp_path / "host-node-bin"
+    host_pi_bin.mkdir()
+    host_node_bin.mkdir()
+    (host_pi_bin / "pi").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (host_node_bin / "node").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    host_layout = HostPiLayout(
+        pi_bin_dir=host_pi_bin,
+        pi_exec_name="pi",
+        node_bin_dir=host_node_bin,
+    )
+
+    secret_key = "sk-pure-pi-live-secret-abcdef"
+    providers_file = tmp_path / "providers.json"
+    providers_file.write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "id": "acme-gw",
+                        "dialect": "openai-chat",
+                        "default_model": "demo-model-v1",
+                        "default": True,
+                        "endpoints": [
+                            {
+                                "base_url": "http://127.0.0.1:8788/p/acme/v1",
+                                "api_key": secret_key,
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pass_jsonl = "\n".join(
+        [
+            json.dumps(
+                {"type": "tool_execution_start", "toolName": "edit", "args": {"path": "foo.py"}}
+            ),
+            json.dumps({"type": "tool_execution_end", "toolName": "edit", "isError": False}),
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "model": "demo-model-v1",
+                        "stopReason": "stop",
+                        "usage": {
+                            "input": 4000,
+                            "output": 800,
+                            "cacheRead": 16000,
+                            "cacheWrite": 0,
+                        },
+                        "content": [{"type": "text", "text": f"Done (leaked {secret_key})."}],
+                    },
+                }
+            ),
+        ]
+    )
+    timeout_jsonl = json.dumps(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "demo-model-v1",
+                "stopReason": "toolUse",
+                "usage": {"input": 3000, "output": 400, "cacheRead": 9000, "cacheWrite": 0},
+                "content": [],
+            },
+        }
+    )
+
+    copied_models_json: list[str] = []
+    run_calls: list[list[str]] = []
+    exec_cmds: list[str] = []
+    active_instruction: dict[str, str] = {}
+
+    def fake_docker(
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del input, capture_output, text
+        sub = argv[1]
+        if sub == "image":
+            return subprocess.CompletedProcess(argv, 0, "sha256:fakeimg\n", "")
+        if sub == "run":
+            run_calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "cid-pure-pi\n", "")
+        if sub == "cp":
+            src_arg, dst_arg = argv[2], argv[3]
+            if dst_arg.endswith("/models.json"):
+                copied_models_json.append(Path(src_arg).read_text(encoding="utf-8"))
+            elif dst_arg.endswith("/olympus-instruction.txt"):
+                active_instruction["current"] = Path(src_arg).read_text(encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if sub == "rm":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if sub == "exec":
+            cmd = argv[-1]
+            exec_cmds.append(cmd)
+            is_timeout_task = "slow timeout" in active_instruction.get("current", "")
+            if cmd == "true":
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "# OLYMPUS_PI_PROVISION" in cmd:
+                return subprocess.CompletedProcess(
+                    argv, 0, "OLYMPUS_PI_BIN=/tmp/olympus-pi/bin/pi\n", ""
+                )
+            if "--is-inside-work-tree" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "true\n", "")
+            if "OLYMPUS_REPO=" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "OLYMPUS_REPO=/workspace/repo\n", "")
+            if "# OLYMPUS_GATEWAY_RELAY" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "OLYMPUS_GATEWAY_RELAY_READY\n", "")
+            if "# OLYMPUS_GIT_SANITIZE" in cmd:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    'OLYMPUS_GIT_SANITIZED={"head":"deadbeef1234","commit_count":1,"ref_count":0,"remote_count":0}\n',
+                    "",
+                )
+            if "rev-parse --verify HEAD^{commit}" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "deadbeef1234\n", "")
+            if "# OLYMPUS_PURE_PI_RUN" in cmd:
+                if is_timeout_task:
+                    raise subprocess.TimeoutExpired(argv, timeout or 10)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "# OLYMPUS_PURE_PI_EVENTS" in cmd:
+                return subprocess.CompletedProcess(
+                    argv, 0, (timeout_jsonl if is_timeout_task else pass_jsonl) + "\n", ""
+                )
+            if "TERM_DONE" in cmd or "STILL_ALIVE" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "TERM_DONE\n", "")
+            if "# OLYMPUS_PATCH_CAPTURE" in cmd:
+                diff = (
+                    "diff --git a/foo.py b/foo.py\n--- a/foo.py\n+++ b/foo.py\n"
+                    "@@ -1 +1 @@\n-old\n+new\n"
+                )
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    json.dumps({"patch": "" if is_timeout_task else diff}) + "\n",
+                    "",
+                )
+            if "bash /tests/test.sh" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "1 passed\n", "")
+            if "/logs/verifier/reward.txt" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "1\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected docker command: {argv}")
+
+    arm = WorkflowArmSpec.parse(
+        "pure_pi",
+        default_provider="acme-gw",
+        default_model="demo-model-v1",
+    )
+    options = EvalRunOptions(
+        output_dir=tmp_path / "out",
+        source_root=src_root,
+        providers_file=providers_file,
+        host_pi_layout=host_layout,
+        pricing_by_model={
+            "demo-model-v1": ModelPricing(
+                input_per_1m=0.5,
+                output_per_1m=2.0,
+                cached_input_per_1m=0.1,
+                currency="CNY",
+            )
+        },
+    )
+    evaluator = DockerWorkflowEvaluator(options, cli=DockerCli(runner=fake_docker))
+    results = asyncio.run(evaluator.run_matrix(tasks, [arm], concurrency=1))
+    by_task = {r.task_id: r for r in results}
+
+    # Verify zero Olympus install/archive and read-only host Pi/Node mounts.
+    assert not (options.output_dir / ".olympus-src.tar.gz").exists()
+    assert not any("olympus session start" in c for c in exec_cmds)
+    assert not any("tar -xzf /tmp/olympus-src.tar.gz" in c for c in exec_cmds)
+    assert len(run_calls) == 2
+    for rc in run_calls:
+        joined_rc = " ".join(rc)
+        assert "/opt/olympus-host-pi/bin:ro" in joined_rc
+        assert "/opt/olympus-host-node/bin:ro" in joined_rc
+        assert "/tmp/olympus-providers.json" not in joined_rc
+    assert len(copied_models_json) == 2
+    assert all(secret_key not in doc for doc in copied_models_json)
+
+    # Verify passing trial metrics, redaction, and drivers_used.
+    r_pass = by_task["task_pass"]
+    assert r_pass.resolved is True
+    assert r_pass.workflow == "pure_pi"
+    assert r_pass.drivers_used == ["pi"]
+    assert r_pass.model == "demo-model-v1"
+    assert r_pass.token_usage["total_tokens"] == 20800
+    assert r_pass.token_usage["cache_hit_rate"] == 0.8
+    assert r_pass.patch_lines > 0
+    assert r_pass.estimated_cost is not None and r_pass.estimated_cost > 0
+    env_text = (Path(r_pass.artifact_dir) / "envelope.json").read_text(encoding="utf-8")
+    assert secret_key not in env_text
+    assert "<REDACTED>" in env_text
+
+    # Verify timed-out trial skips verifier yet recovers partial JSONL tokens.
+    r_to = by_task["task_timeout"]
+    assert r_to.resolved is False
+    assert r_to.failure_category == "timeout"
+    assert r_to.drivers_used == ["pi"]
+    assert r_to.token_usage["total_tokens"] == 12400
+
+    # Scorecard JSON + Markdown render cleanly with pure_pi arm metrics.
+    json_path, md_path, scorecard = write_scorecard_artifacts(
+        options.output_dir,
+        results,
+        arm_order=[arm.label],
+        task_order=[t.task_id for t in tasks],
+    )
+    assert json_path.is_file() and md_path.is_file()
+    summary = scorecard["arm_summaries"]["pure_pi"]
+    assert summary["workflow"] == "pure_pi"
+    assert summary["drivers_used"] == ["pi"]
+    assert summary["resolved"] == 1
+    assert summary["total"] == 2
+    assert summary["total_tokens"] == 20800 + 12400
+    md = render_scorecard_markdown(scorecard)
+    assert "| `pure_pi` | `pure_pi` | `pi` | `demo-model-v1` |" in md
+    assert "1/2 (50.0%; valid 2)" in md
+
+    # Pure Pi fingerprint is invariant to Olympus source_digest, sensitive to gateway changes.
+    fp_a = evaluator._trial_fingerprint(
+        tasks[0],
+        arm,
+        source_digest="src-v1",
+        image="example/bench:latest",
+        gateway_digest="gw-1",
+    )
+    fp_b = evaluator._trial_fingerprint(
+        tasks[0],
+        arm,
+        source_digest="src-v2",
+        image="example/bench:latest",
+        gateway_digest="gw-1",
+    )
+    fp_c = evaluator._trial_fingerprint(
+        tasks[0],
+        arm,
+        source_digest="src-v1",
+        image="example/bench:latest",
+        gateway_digest="gw-2",
+    )
+    assert fp_a == fp_b
+    assert fp_a != fp_c
+
+    # Network mode changes invalidate fingerprint even when proxy forwarding is disabled.
+    ev_host = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-host",
+            source_root=src_root,
+            network="host",
+            forward_host_proxy=False,
+        ),
+        cli=DockerCli(runner=fake_docker),
+    )
+    ev_bridge = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-bridge",
+            source_root=src_root,
+            network="bridge",
+            forward_host_proxy=False,
+        ),
+        cli=DockerCli(runner=fake_docker),
+    )
+    assert ev_host._trial_fingerprint(
+        tasks[0], arm, source_digest="src-v1", image="example/bench:latest", gateway_digest="gw-1"
+    ) != ev_bridge._trial_fingerprint(
+        tasks[0], arm, source_digest="src-v1", image="example/bench:latest", gateway_digest="gw-1"
+    )
+
+
+def test_pi_pstack_skill_arm_injection_pricing_and_head_to_head_scorecard(tmp_path: Path) -> None:
+    # 1. Arm parsing for pi_pstack_skill strips Olympus drivers and flags bare-Pi + pstack skills.
+    skill_arm = WorkflowArmSpec.parse(
+        "skill=PI_PSTACK_SKILL@demo-model-v1",
+        default_provider="acme-gw",
+        default_stage_driver="opencode",
+        default_worker_driver="opencode",
+        default_reviewer_driver="opencode",
+    )
+    assert skill_arm.label == "skill"
+    assert skill_arm.workflow == PI_PSTACK_SKILL_WORKFLOW
+    assert skill_arm.runner == "pi_pstack_skill"
+    assert skill_arm.is_bare_pi is True
+    assert skill_arm.is_pure_pi is False
+    assert skill_arm.uses_pstack_skills is True
+    assert skill_arm.stage_driver is None
+    assert _arm_requires_pi(skill_arm) is True
+    assert _arm_needs_pi(skill_arm) is True
+    assert _arm_uses_opencode(skill_arm) is False
+
+    # 2. Skill loader reads the real repo's decoupled pstack skills and excludes read-only skills.
+    repo_root = Path(__file__).resolve().parents[2]
+    prompt_text = load_pstack_skill_prompt(repo_root)
+    assert "Evidence-First Exploration" in prompt_text
+    assert "Root-Cause Bugfix Discipline" in prompt_text
+    assert "Surgical Worktree Build" in prompt_text
+    assert "Real-Surface Verification" in prompt_text
+    assert "Thermo-Nuclear Dual-Lane Audit" in prompt_text
+    assert "Operate strictly read-only" not in prompt_text
+    assert "InterrogateReport" not in prompt_text
+
+    # Missing skill file fails loudly.
+    with pytest.raises(FileNotFoundError):
+        load_pstack_skill_prompt(tmp_path)
+
+    # 3. Command builder injects --append-system-prompt while keeping isolation flags intact.
+    cmd = build_pure_pi_command(
+        pi_bin="/tmp/olympus-pi/bin/pi",
+        arm=skill_arm,
+        gateway_provider="olympus-gateway",
+        gateway_model="demo-model-v1",
+        append_system_prompt_path=DEFAULT_PURE_PI_SKILLS_PROMPT_PATH,
+    )
+    assert f"--append-system-prompt {DEFAULT_PURE_PI_SKILLS_PROMPT_PATH}" in cmd
+    assert "--no-skills" in cmd
+    assert "--no-extensions" in cmd
+    assert "--no-context-files" in cmd
+
+    # 4. End-to-end pure_pi vs pi_pstack_skill matrix + prefixed pricing lookup + fingerprint.
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "task_ab", instruction="Fix edge case.")
+    tasks = discover_tasks(tasks_root)
+
+    src_root = _make_source_checkout(tmp_path)
+    skills_dir = src_root / "src" / "olympus" / "skills" / "pstack"
+    skills_dir.mkdir(parents=True)
+    for fname in PURE_PI_PSTACK_SKILL_FILES:
+        (skills_dir / fname).write_text(f"# Skill {fname}\nFollow {fname}.\n", encoding="utf-8")
+
+    host_pi_bin = tmp_path / "host-pi-bin"
+    host_node_bin = tmp_path / "host-node-bin"
+    host_pi_bin.mkdir()
+    host_node_bin.mkdir()
+    (host_pi_bin / "pi").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (host_node_bin / "node").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    host_layout = HostPiLayout(
+        pi_bin_dir=host_pi_bin,
+        pi_exec_name="pi",
+        node_bin_dir=host_node_bin,
+    )
+
+    providers_file = tmp_path / "providers.json"
+    providers_file.write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "id": "acme-gw",
+                        "dialect": "openai-chat",
+                        "default_model": "demo-model-v1",
+                        "default": True,
+                        "endpoints": [
+                            {
+                                "base_url": "http://127.0.0.1:8788/p/acme/v1",
+                                "api_key": "sk-acme-key-123456",
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    copied_skills: list[str] = []
+    pi_run_cmds: list[str] = []
+    active_is_skill = [False]
+
+    def fake_docker(
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del input, capture_output, text, timeout
+        sub = argv[1]
+        if sub == "image":
+            return subprocess.CompletedProcess(argv, 0, "sha256:fakeimg\n", "")
+        if sub == "run":
+            active_is_skill[0] = False
+            return subprocess.CompletedProcess(argv, 0, "cid-ab\n", "")
+        if sub == "cp":
+            src_arg, dst_arg = argv[2], argv[3]
+            if dst_arg.endswith("/olympus-pstack-skills.md"):
+                copied_skills.append(Path(src_arg).read_text(encoding="utf-8"))
+                active_is_skill[0] = True
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if sub == "rm":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if sub == "exec":
+            cmd_str = argv[-1]
+            if cmd_str == "true":
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "# OLYMPUS_PI_PROVISION" in cmd_str:
+                return subprocess.CompletedProcess(
+                    argv, 0, "OLYMPUS_PI_BIN=/tmp/olympus-pi/bin/pi\n", ""
+                )
+            if "--is-inside-work-tree" in cmd_str:
+                return subprocess.CompletedProcess(argv, 0, "true\n", "")
+            if "OLYMPUS_REPO=" in cmd_str:
+                return subprocess.CompletedProcess(argv, 0, "OLYMPUS_REPO=/workspace/repo\n", "")
+            if "# OLYMPUS_GATEWAY_RELAY" in cmd_str:
+                return subprocess.CompletedProcess(argv, 0, "OLYMPUS_GATEWAY_RELAY_READY\n", "")
+            if "# OLYMPUS_GIT_SANITIZE" in cmd_str:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    'OLYMPUS_GIT_SANITIZED={"head":"deadbeef","commit_count":1,"ref_count":0,"remote_count":0}\n',
+                    "",
+                )
+            if "rev-parse --verify HEAD^{commit}" in cmd_str:
+                return subprocess.CompletedProcess(argv, 0, "deadbeef\n", "")
+            if "# OLYMPUS_PURE_PI_RUN" in cmd_str:
+                pi_run_cmds.append(cmd_str)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "# OLYMPUS_PURE_PI_EVENTS" in cmd_str:
+                jsonl = json.dumps(
+                    {
+                        "type": "message_end",
+                        "message": {
+                            "role": "assistant",
+                            "model": "demo-model-v1",
+                            "stopReason": "stop",
+                            "usage": {
+                                "input": 2000,
+                                "output": 500,
+                                "cacheRead": 8000,
+                                "cacheWrite": 0,
+                            },
+                            "content": [{"type": "text", "text": "Fixed."}],
+                        },
+                    }
+                )
+                return subprocess.CompletedProcess(argv, 0, jsonl + "\n", "")
+            if "# OLYMPUS_PATCH_CAPTURE" in cmd_str:
+                diff = (
+                    "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+                    "@@ -1 +1 @@\n-x\n+y\n"
+                )
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"patch": diff}) + "\n", ""
+                )
+            if "bash /tests/test.sh" in cmd_str:
+                return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+            if "/logs/verifier/reward.txt" in cmd_str:
+                return subprocess.CompletedProcess(
+                    argv, 0, "1\n" if active_is_skill[0] else "0\n", ""
+                )
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected docker command: {argv}")
+
+    arms = [
+        WorkflowArmSpec.parse("pure_pi", default_provider="acme-gw", default_model="demo-model-v1"),
+        WorkflowArmSpec.parse(
+            "pi_pstack_skill", default_provider="acme-gw", default_model="demo-model-v1"
+        ),
+    ]
+    # Pricing table keyed only by prefixed name 'acme-gw/demo-model-v1' while Pi reports bare ID.
+    options = EvalRunOptions(
+        output_dir=tmp_path / "out-ab",
+        source_root=src_root,
+        providers_file=providers_file,
+        host_pi_layout=host_layout,
+        pricing_by_model={
+            "acme-gw/demo-model-v1": ModelPricing(
+                input_per_1m=1.0, output_per_1m=2.0, cached_input_per_1m=0.1, currency="CNY"
+            )
+        },
+    )
+    evaluator = DockerWorkflowEvaluator(options, cli=DockerCli(runner=fake_docker))
+    results = asyncio.run(evaluator.run_matrix(tasks, arms, concurrency=1))
+    by_arm = {r.arm: r for r in results}
+
+    assert len(copied_skills) == 1
+    assert "Skill bugfix.md" in copied_skills[0]
+    assert len(pi_run_cmds) == 2
+    assert "--append-system-prompt" not in pi_run_cmds[0]
+    assert f"--append-system-prompt {DEFAULT_PURE_PI_SKILLS_PROMPT_PATH}" in pi_run_cmds[1]
+
+    assert by_arm["pure_pi"].resolved is False
+    assert by_arm["pi_pstack_skill"].resolved is True
+    assert by_arm["pure_pi"].estimated_cost is not None
+    assert by_arm["pi_pstack_skill"].estimated_cost is not None
+    assert by_arm["pi_pstack_skill"].drivers_used == ["pi"]
+    assert "pi_pstack_skill" in by_arm["pi_pstack_skill"].token_usage["by_actor"]
+
+    scorecard = summarize_scorecard(
+        results, arm_order=["pure_pi", "pi_pstack_skill"], task_order=["task_ab"]
+    )
+    assert scorecard["head_to_head"]["resolve_rate_delta"] == -1.0
+    assert scorecard["head_to_head"]["only_arm_b"] == ["task_ab"]
+    md = render_scorecard_markdown(scorecard)
+    assert "## Head-to-Head (`pure_pi` vs `pi_pstack_skill`)" in md
+    assert "| `pi_pstack_skill` | `pi_pstack_skill` | `pi` | `demo-model-v1` |" in md
+
+    # Editing a pstack skill invalidates pi_pstack_skill fingerprint but NOT pure_pi fingerprint.
+    fp_pure_before = evaluator._trial_fingerprint(
+        tasks[0], arms[0], source_digest="", image="example/bench:latest", skills_digest="s1"
+    )
+    fp_pure_after = evaluator._trial_fingerprint(
+        tasks[0], arms[0], source_digest="", image="example/bench:latest", skills_digest="s2"
+    )
+    fp_skill_before = evaluator._trial_fingerprint(
+        tasks[0], arms[1], source_digest="", image="example/bench:latest", skills_digest="s1"
+    )
+    fp_skill_after = evaluator._trial_fingerprint(
+        tasks[0], arms[1], source_digest="", image="example/bench:latest", skills_digest="s2"
+    )
+    assert fp_pure_before == fp_pure_after
+    assert fp_skill_before != fp_skill_after
+
+    # Pricing lookup handles provider-prefixed keys even when model ID itself contains '/',
+    # without conflating distinct vendor namespaces (vendor-a/model-v1 != acme/vendor-b/model-v1).
+    slash_ev = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-slash",
+            source_root=src_root,
+            pricing_by_model={
+                "acme/vendor-b/model-v1": ModelPricing(
+                    input_per_1m=1.5, output_per_1m=3.0, currency="CNY"
+                )
+            },
+        ),
+        cli=DockerCli(runner=fake_docker),
+    )
+    resolved_price = slash_ev._resolve_pricing("vendor-b/model-v1", provider="acme")
+    assert resolved_price is not None
+    assert resolved_price.input_per_1m == 1.5
+    assert slash_ev._resolve_pricing("vendor-a/model-v1") is None
+    assert slash_ev._resolve_pricing("vendor-a/model-v1", provider="acme") is None
+    # Explicit provider must never strip an unrelated namespace segment.
+    ns_ev = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-ns",
+            source_root=src_root,
+            pricing_by_model={
+                "vendor-b/model-v1": ModelPricing(
+                    input_per_1m=2.0, output_per_1m=4.0, currency="CNY"
+                )
+            },
+        ),
+        cli=DockerCli(runner=fake_docker),
+    )
+    assert ns_ev._resolve_pricing("vendor-a/vendor-b/model-v1", provider="acme") is None
+    assert ns_ev._resolve_pricing("vendor-a/vendor-b/model-v1") is None
+    assert ns_ev._resolve_pricing("acme/vendor-b/model-v1", provider="acme") is not None
+
+    # Stderr redaction in _run_pure_pi_agent occurs BEFORE 400-char tail truncation and
+    # _tail never slices mid-<REDACTED>, preventing fragments or <REDACTED>ACTED> artifacts.
+    long_secret = "tok-long-secret-" + ("Z" * 80)
+    long_stderr = ("x" * 1000) + long_secret + ("y" * 391)
+
+    def fake_fail_docker(
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del input, capture_output, text, timeout
+        cmd_str = argv[-1]
+        if "# OLYMPUS_PURE_PI_RUN" in cmd_str:
+            return subprocess.CompletedProcess(argv, 1, "", long_stderr)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    fail_trial_dir = tmp_path / "fail-redaction-trial"
+    fail_trial_dir.mkdir()
+    fail_container = DockerWorkflowContainer(
+        name="cid-fail",
+        image="example/bench:latest",
+        cli=DockerCli(runner=fake_fail_docker),
+    )
+    fail_outcome = asyncio.run(
+        slash_ev._run_pure_pi_agent(
+            container=fail_container,
+            trial_dir=fail_trial_dir,
+            workspace="/workspace/repo",
+            pi_bin="/tmp/olympus-pi/bin/pi",
+            arm=arms[0],
+            gateway=resolve_pure_pi_gateway(
+                arms[0], providers_file=providers_file, container_envs={}
+            ),
+            agent_timeout=30.0,
+            secrets=(long_secret, "RED"),
+        )
+    )
+    assert "Z" * 20 not in fail_outcome.envelope.error
+    assert "ACTED>" not in fail_outcome.envelope.error
+    assert "<<REDACTED>" not in fail_outcome.envelope.error
+    fail_env_text = (fail_trial_dir / "envelope.json").read_text(encoding="utf-8")
+    assert "Z" * 20 not in fail_env_text
+    assert "ACTED>" not in fail_env_text
+    assert "<<REDACTED>" not in fail_env_text
+
+
+def test_agent_timeout_zero_validation_cli_and_task_toml(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert validate_agent_timeout(0) == 0.0
+    assert validate_agent_timeout(-0.0) == 0.0
+    assert effective_subprocess_timeout(0) is None
+    assert effective_subprocess_timeout(0.0) is None
+    assert effective_subprocess_timeout(None) is None
+    assert effective_subprocess_timeout(120.0) == 120.0
+    assert format_agent_timeout(0) == "unlimited (0)"
+    assert format_agent_timeout(0.0) == "unlimited (0)"
+    assert format_agent_timeout(1200.0) == "1200s"
+    assert format_agent_timeout(None) == "per-task"
+
+    for bad in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            validate_agent_timeout(bad)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError):
+        EvalRunOptions(output_dir=tmp_path / "bad", agent_timeout_override_sec=-5.0)
+
+    tasks_root = tmp_path / "tasks"
+    task_dir = _make_task(tasks_root, "unlimited_toml")
+    (task_dir / "task.toml").write_text(
+        '[environment]\ndocker_image = "example/bench:latest"\n\n'
+        "[agent]\ntimeout_sec = 0\n\n[verifier]\ntimeout_sec = 120\n",
+        encoding="utf-8",
+    )
+    loaded = DockerBenchmarkTask.from_dir(task_dir)
+    assert loaded.agent_timeout_sec == 0.0
+
+    bad_bool_dir = _make_task(tmp_path / "bad_tasks", "bool_toml")
+    (bad_bool_dir / "task.toml").write_text(
+        '[environment]\ndocker_image = "example/bench:latest"\n\n'
+        "[agent]\ntimeout_sec = false\n\n[verifier]\ntimeout_sec = 120\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        DockerBenchmarkTask.from_dir(bad_bool_dir)
+
+    parser = build_arg_parser()
+    parsed = parser.parse_args(
+        [
+            "--tasks-root",
+            str(tasks_root),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--agent-timeout",
+            "0",
+        ]
+    )
+    assert parsed.agent_timeout == 0.0
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "--tasks-root",
+                str(tasks_root),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--agent-timeout",
+                "-10",
+            ]
+        )
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "--tasks-root",
+                str(tasks_root),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--agent-timeout",
+                "nan",
+            ]
+        )
+
+    rc = main(
+        [
+            "--tasks-root",
+            str(tasks_root),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--arm",
+            "pure_pi",
+            "--arm",
+            "pstack_bugfix",
+            "--agent-timeout",
+            "0",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr().out
+    plan = json.loads(captured)
+    assert plan["agent_timeout"] == "unlimited (0)"
+    assert plan["tasks"][0]["agent_timeout"] == "unlimited (0)"
+
+
+def test_unlimited_agent_timeout_passes_none_to_subprocess_for_olympus_and_bare_pi(
+    tmp_path: Path,
+) -> None:
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "long_task")
+    source_root = _make_source_checkout(tmp_path)
+    (source_root / "src" / "olympus" / "skills" / "pstack").mkdir(parents=True, exist_ok=True)
+    for skill_name in PURE_PI_PSTACK_SKILL_FILES:
+        (source_root / "src" / "olympus" / "skills" / "pstack" / skill_name).write_text(
+            f"# {skill_name}\n", encoding="utf-8"
+        )
+
+    providers_file = tmp_path / "providers.json"
+    providers_file.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "acme": {
+                        "dialect": "openai_compatible",
+                        "base_url": "https://api.example.test/v1",
+                        "api_key": "sk-test-unlimited",
+                        "default_model": "demo-model-v1",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    host_pi_bin_dir = tmp_path / "host-pi" / "bin"
+    host_pi_install_dir = tmp_path / "host-pi" / "install"
+    host_node_bin_dir = tmp_path / "host-node" / "bin"
+    host_pi_bin_dir.mkdir(parents=True)
+    host_pi_install_dir.mkdir(parents=True)
+    host_node_bin_dir.mkdir(parents=True)
+    (host_pi_bin_dir / "pi").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (host_node_bin_dir / "node").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    host_pi_layout = HostPiLayout(
+        pi_bin_dir=host_pi_bin_dir,
+        pi_exec_name="pi",
+        pi_install_dir=host_pi_install_dir,
+        node_bin_dir=host_node_bin_dir,
+    )
+
+    recorded_timeouts: list[tuple[str, float | None]] = []
+    pi_events = "\n".join(
+        [
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "model": "demo-model-v1",
+                        "stopReason": "stop",
+                        "content": [{"type": "text", "text": "Fixed."}],
+                        "usage": {
+                            "input": 100,
+                            "output": 40,
+                            "cacheRead": 20,
+                            "cacheWrite": 0,
+                            "totalTokens": 160,
+                        },
+                    },
+                }
+            )
+        ]
+    )
+
+    def fake_docker(
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del input, capture_output, text
+        sub = argv[1]
+        if sub == "run":
+            return subprocess.CompletedProcess(argv, 0, "cid-unlimited\n", "")
+        if sub in ("cp", "rm", "image"):
+            return subprocess.CompletedProcess(argv, 0, "sha256:img\n", "")
+        if sub == "exec":
+            cmd = argv[-1]
+            if "# OLYMPUS_PI_PROVISION" in cmd:
+                return subprocess.CompletedProcess(
+                    argv, 0, "OLYMPUS_PI_BIN=/tmp/olympus-pi/bin/pi\n", ""
+                )
+            if "tar -xzf" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "/opt/olympus/venv/bin/olympus\n", "")
+            if "--is-inside-work-tree" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "true\n", "")
+            if "OLYMPUS_REPO=" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "OLYMPUS_REPO=/workspace/repo\n", "")
+            if "# OLYMPUS_GATEWAY_RELAY" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "OLYMPUS_GATEWAY_RELAY_READY\n", "")
+            if "# OLYMPUS_GIT_SANITIZE" in cmd:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    'OLYMPUS_GIT_SANITIZED={"head":"deadbeef","commit_count":1,"ref_count":0,"remote_count":0}\n',
+                    "",
+                )
+            if "rev-parse" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "deadbeef\n", "")
+            if "session start" in cmd:
+                recorded_timeouts.append(("olympus", timeout))
+                env = {"run_id": "run-unlim-1", "status": "completed", "model": "demo-model-v1"}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(env), "")
+            if "# OLYMPUS_PURE_PI_RUN" in cmd:
+                recorded_timeouts.append(("pure_pi", timeout))
+                return subprocess.CompletedProcess(argv, 0, pi_events + "\n", "")
+            if "cat /tmp/olympus-pure-pi-events.jsonl" in cmd:
+                return subprocess.CompletedProcess(argv, 0, pi_events + "\n", "")
+            if "# OLYMPUS_PATCH_CAPTURE" in cmd:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    json.dumps(
+                        {
+                            "patch": "",
+                            "untracked_total": 0,
+                            "untracked_truncated": False,
+                            "binary_untracked": [],
+                        }
+                    ),
+                    "",
+                )
+            if "bash /tests/test.sh" in cmd:
+                recorded_timeouts.append(("verifier", timeout))
+                return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+            if "reward.txt" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "1\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    out_dir = tmp_path / "out-unlimited"
+    evaluator = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=out_dir,
+            source_root=source_root,
+            providers_file=providers_file,
+            host_pi_layout=host_pi_layout,
+            agent_timeout_override_sec=0.0,
+            verifier_timeout_override_sec=180.0,
+        ),
+        cli=DockerCli(runner=fake_docker),
+    )
+    task = DockerBenchmarkTask.from_dir(tasks_root / "long_task")
+    olympus_arm = WorkflowArmSpec(
+        label="pstack_bugfix",
+        workflow="pstack_bugfix",
+        provider="acme",
+        model="demo-model-v1",
+    )
+    pi_arm = WorkflowArmSpec(
+        label="pure_pi",
+        workflow=PURE_PI_WORKFLOW,
+        provider="acme",
+        model="demo-model-v1",
+    )
+    skill_arm = WorkflowArmSpec(
+        label="pi_pstack_skill",
+        workflow=PI_PSTACK_SKILL_WORKFLOW,
+        provider="acme",
+        model="demo-model-v1",
+    )
+
+    results = asyncio.run(evaluator.run_matrix([task], [olympus_arm, pi_arm, skill_arm]))
+    assert len(results) == 3
+    assert [
+        (r.arm, r.resolved, r.failure_category, r.failure_excerpt) for r in results
+    ] == [
+        ("pstack_bugfix", True, "passed", ""),
+        ("pure_pi", True, "passed", ""),
+        ("pi_pstack_skill", True, "passed", ""),
+    ]
+    assert all(r.agent_timeout_sec == 0.0 for r in results)
+
+    # Agent commands received timeout=None (unlimited); verifier kept its finite timeout.
+    agent_calls = [entry for entry in recorded_timeouts if entry[0] in ("olympus", "pure_pi")]
+    assert len(agent_calls) == 3
+    assert all(t is None for _, t in agent_calls)
+    verifier_calls = [entry for entry in recorded_timeouts if entry[0] == "verifier"]
+    assert verifier_calls and all(t == 180.0 for _, t in verifier_calls)
+
+    # Fingerprints distinguish unlimited (0) from finite timeouts.
+    finite_evaluator = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-finite",
+            source_root=source_root,
+            providers_file=providers_file,
+            host_pi_layout=host_pi_layout,
+            agent_timeout_override_sec=1200.0,
+        ),
+        cli=DockerCli(runner=fake_docker),
+    )
+    fp_unlimited = evaluator._trial_fingerprint(
+        task, pi_arm, source_digest="", image="example/bench:latest"
+    )
+    fp_finite = finite_evaluator._trial_fingerprint(
+        task, pi_arm, source_digest="", image="example/bench:latest"
+    )
+    assert fp_unlimited != fp_finite
+
+    # result.json, scorecard.json, and scorecard.md all record unlimited (0).
+    trial_json = json.loads((Path(results[0].artifact_dir) / "result.json").read_text("utf-8"))
+    assert trial_json["agent_timeout_sec"] == 0.0
+    assert trial_json["agent_timeout"] == "unlimited (0)"
+
+    json_path, md_path, scorecard = write_scorecard_artifacts(
+        out_dir,
+        results,
+        arm_order=["pstack_bugfix", "pure_pi", "pi_pstack_skill"],
+        task_order=["long_task"],
+    )
+    assert scorecard["agent_timeout_sec"] == 0.0
+    assert scorecard["agent_timeout"] == "unlimited (0)"
+    for arm_name in ("pstack_bugfix", "pure_pi", "pi_pstack_skill"):
+        assert scorecard["arm_summaries"][arm_name]["agent_timeout"] == "unlimited (0)"
+        assert scorecard["arm_summaries"][arm_name]["agent_timeout_sec"] == 0.0
+    md = md_path.read_text(encoding="utf-8")
+    assert "agent_timeout: unlimited (0)" in md
+    assert json.loads(json_path.read_text(encoding="utf-8"))["agent_timeout"] == "unlimited (0)"
+
+    # Container exec supports timeout=None (unlimited) and preserves legacy verifier timeout=0.
+    container = DockerWorkflowContainer(
+        name="cid-exec", image="example/bench:latest", cli=DockerCli(runner=fake_docker)
+    )
+    assert asyncio.run(container.exec("true", timeout=None)).exit_code == 0
+
+    def fake_zero_timeout(
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del input, capture_output, text
+        raise subprocess.TimeoutExpired(argv, timeout or 0)
+
+    zero_container = DockerWorkflowContainer(
+        name="cid-zero", image="example/bench:latest", cli=DockerCli(runner=fake_zero_timeout)
+    )
+    zero_res = asyncio.run(zero_container.exec("true", timeout=0))
+    assert zero_res.exit_code == 124
+    assert "timed out after 0s" in zero_res.stderr
+
+    # Unlimited run never falsely classifies a child exit 124 as agent wall-clock timeout.
+    def fake_child_exit_124(
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del input, capture_output, text
+        if "# OLYMPUS_PURE_PI_RUN" in argv[-1]:
+            assert timeout is None
+            return subprocess.CompletedProcess(argv, 124, "", "inner command timed out")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    no_false_timeout_dir = tmp_path / "no-false-timeout"
+    no_false_timeout_dir.mkdir()
+    outcome = asyncio.run(
+        evaluator._run_pure_pi_agent(
+            container=DockerWorkflowContainer(
+                name="cid-124",
+                image="example/bench:latest",
+                cli=DockerCli(runner=fake_child_exit_124),
+            ),
+            trial_dir=no_false_timeout_dir,
+            workspace="/workspace/repo",
+            pi_bin="/tmp/olympus-pi/bin/pi",
+            arm=pi_arm,
+            gateway=resolve_pure_pi_gateway(
+                pi_arm, providers_file=providers_file, container_envs={}
+            ),
+            agent_timeout=0.0,
+            secrets=(),
+        )
+    )
+    assert outcome.timed_out is False
+
+    # Regression: unlimited fingerprint uses a distinct sentinel ("unlimited") rather than
+    # legacy numeric 0.0, so resuming over an old 0-second timeout cache re-executes.
+    import hashlib
+    from unittest.mock import patch
+
+    captured_payloads: list[dict[str, Any]] = []
+    real_dumps = json.dumps
+
+    def _capture_dumps(obj: Any, *args: Any, **kwargs: Any) -> str:
+        if isinstance(obj, dict) and "agent_timeout" in obj and "task_id" in obj:
+            captured_payloads.append(dict(obj))
+        return real_dumps(obj, *args, **kwargs)
+
+    with patch(
+        "tests.evals.benchmarks.docker_workflow_eval.json.dumps", side_effect=_capture_dumps
+    ):
+        fp_unlimited_live = evaluator._trial_fingerprint(
+            task, pi_arm, source_digest="", image="example/bench:latest"
+        )
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["agent_timeout"] == "unlimited"
+    legacy_zero_payload = {**captured_payloads[0], "agent_timeout": 0.0}
+    legacy_zero_fp = hashlib.sha256(
+        real_dumps(legacy_zero_payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
+    ).hexdigest()[:24]
+    assert fp_unlimited_live != legacy_zero_fp
+
+    # Regression: resuming a legacy cached finite-timeout trial (no agent_timeout_sec field)
+    # hydrates agent_timeout_sec and never lets mixed finite+unlimited runs summarize as unlimited.
+    mixed_dir = tmp_path / "out-mixed"
+    task_finite_dir = _make_task(tasks_root, "finite_legacy_task")
+    task_finite = DockerBenchmarkTask.from_dir(task_finite_dir)
+    task_unlim_dir = _make_task(tasks_root, "unlim_toml_task")
+    (task_unlim_dir / "task.toml").write_text(
+        '[environment]\ndocker_image = "example/bench:latest"\n\n'
+        "[agent]\ntimeout_sec = 0\n\n[verifier]\ntimeout_sec = 120\n",
+        encoding="utf-8",
+    )
+    task_unlim = DockerBenchmarkTask.from_dir(task_unlim_dir)
+
+    mixed_ev = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=mixed_dir,
+            source_root=source_root,
+            providers_file=providers_file,
+            host_pi_layout=host_pi_layout,
+            resume=True,
+        ),
+        cli=DockerCli(runner=fake_docker),
+    )
+    finite_res = asyncio.run(mixed_ev.run_trial(task_finite, pi_arm))
+    finite_result_path = Path(finite_res.artifact_dir) / "result.json"
+    legacy_dict = json.loads(finite_result_path.read_text(encoding="utf-8"))
+    legacy_dict.pop("agent_timeout_sec", None)
+    legacy_dict.pop("agent_timeout", None)
+    finite_result_path.write_text(json.dumps(legacy_dict), encoding="utf-8")
+
+    resumed_finite = asyncio.run(mixed_ev.run_trial(task_finite, pi_arm))
+    assert resumed_finite.agent_timeout_sec == task_finite.agent_timeout_sec
+    fresh_unlim = asyncio.run(mixed_ev.run_trial(task_unlim, pi_arm))
+    assert fresh_unlim.agent_timeout_sec == 0.0
+
+    mixed_sc = summarize_scorecard([resumed_finite, fresh_unlim])
+    assert mixed_sc["agent_timeout_sec"] is None
+    assert mixed_sc["agent_timeout"] == "mixed (unlimited (0), 300s)"
+    assert mixed_sc["arm_summaries"]["pure_pi"]["agent_timeout"] == "mixed (unlimited (0), 300s)"
+    assert "agent_timeout: mixed (unlimited (0), 300s)" in render_scorecard_markdown(mixed_sc)
+
+    # Also verify direct summarize_scorecard with an unhydrated legacy (None) + unlimited pair.
+    legacy_unhydrated = TrialResult.from_dict(legacy_dict)
+    assert legacy_unhydrated.agent_timeout_sec is None
+    unhydrated_sc = summarize_scorecard([legacy_unhydrated, fresh_unlim])
+    assert unhydrated_sc["agent_timeout_sec"] is None
+    assert unhydrated_sc["agent_timeout"] == "mixed (unlimited (0), unknown)"
+
+
+def test_real_git_anti_leakage_sanitization_strips_future_history_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo with space"
+    repo.mkdir()
+
+    def _git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip()
+
+    _git("init")
+    _git("config", "user.name", "Eval")
+    _git("config", "user.email", "eval@example.com")
+    _git("remote", "add", "origin", "https://github.com/example/secret-repo.git")
+
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git("add", "app.py")
+    _git("commit", "-m", "past commit before base")
+    past_sha = _git("rev-parse", "HEAD")
+
+    (repo / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _git("add", "app.py")
+    _git("commit", "-m", "base commit for benchmark")
+    base_sha = _git("rev-parse", "HEAD")
+
+    # Add future gold commit, branch, tag, and dangling object.
+    (repo / "app.py").write_text("VALUE = 42  # GOLD_FIX_SECRET\n", encoding="utf-8")
+    _git("add", "app.py")
+    _git("commit", "-m", "gold fix commit leaking solution")
+    gold_sha = _git("rev-parse", "HEAD")
+    _git("branch", "future-devel", gold_sha)
+    _git("tag", "v9.9.9-gold", gold_sha)
+    _git("checkout", "--detach", base_sha)
+
+    # Confirm future gold commit is readable before sanitization.
+    assert "gold fix commit" in _git("log", "--all", "--oneline")
+    assert _git("cat-file", "-t", gold_sha) == "commit"
+    assert (repo / ".git" / "logs").exists()
+
+    cmd = build_git_sanitize_command(base_sha)
+    res = subprocess.run(
+        ["/bin/sh", "-c", cmd],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+    parsed = parse_git_sanitize_stdout(res.stdout, expected_base_sha=base_sha)
+    assert parsed == {
+        "head": base_sha,
+        "commit_count": 1,
+        "ref_count": 0,
+        "remote_count": 0,
+    }
+
+    assert _git("rev-parse", "HEAD") == base_sha
+    assert _git("rev-list", "--all", "--count") == "1"
+    assert _git("for-each-ref") == ""
+    assert _git("remote") == ""
+    assert _git("status", "--porcelain") == ""
+    assert not (repo / ".git" / "logs").exists()
+    assert "gold fix" not in _git("log", "--all", "--oneline")
+    assert (repo / "app.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+
+    # Both future gold commit and earlier history objects must be physically gone.
+    for purged_sha in (gold_sha, past_sha):
+        probe = subprocess.run(
+            ["git", "cat-file", "-t", purged_sha],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        assert probe.returncode != 0
+
+    # Idempotency: running sanitization a second time on the already-shallow repo succeeds.
+    res2 = subprocess.run(
+        ["/bin/sh", "-c", cmd],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res2.returncode == 0, f"stderr={res2.stderr}\nstdout={res2.stdout}"
+    assert parse_git_sanitize_stdout(res2.stdout, expected_base_sha=base_sha)["head"] == base_sha
+
+    # Fail-closed validation checks.
+    bad_cmd = build_git_sanitize_command("0" * 40)
+    bad_res = subprocess.run(
+        ["/bin/sh", "-c", bad_cmd],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert bad_res.returncode != 0
+    with pytest.raises(RuntimeError, match="no verification marker"):
+        parse_git_sanitize_stdout("nothing here\n", expected_base_sha=base_sha)
+    with pytest.raises(RuntimeError, match="anti-leakage gate rejected state"):
+        parse_git_sanitize_stdout(
+            f'OLYMPUS_GIT_SANITIZED={{"head":"{base_sha}","commit_count":2,"ref_count":0,"remote_count":0}}\n',
+            expected_base_sha=base_sha,
+        )
+
+
+def test_network_isolation_gateway_discovery_uds_relay_and_proxy_blocking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert DEFAULT_NETWORK_MODE == "isolated"
+    assert resolve_docker_network_arg("isolated") == "none"
+    assert resolve_docker_network_arg("none") == "none"
+    assert resolve_docker_network_arg("host") == "host"
+    assert resolve_docker_network_arg("custom-net") == "custom-net"
+
+    providers_file = tmp_path / "providers.json"
+    providers_file.write_text(
+        json.dumps(
+            {
+                "default_provider": "local-gw",
+                "providers": [
+                    {
+                        "name": "local-gw",
+                        "dialect": "openai_compatible",
+                        "endpoints": [
+                            {"base_url": "http://127.0.0.1:8788/p/demo/v1", "api_key": "k-demo"}
+                        ],
+                        "models": ["demo-model-v1"],
+                    },
+                    {
+                        "name": "remote-gw",
+                        "dialect": "openai_compatible",
+                        "endpoints": [
+                            {"base_url": "https://api.openai.com/v1", "api_key": "k-remote"}
+                        ],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    targets, remotes = discover_local_gateway_targets(
+        providers_file=providers_file,
+        arm_base_url="http://localhost:8789/v1",
+        pure_pi_models_json=json.dumps(
+            {"providers": {"olympus-gateway": {"baseUrl": "http://[::1]:8788/v1"}}}
+        ),
+        container_envs={"OPENAI_BASE_URL": "http://127.0.0.1:8790/v1"},
+        explicit_ports=(8791,),
+    )
+    assert targets == (
+        LocalGatewayTarget("127.0.0.1", 8788),
+        LocalGatewayTarget("127.0.0.1", 8790),
+        LocalGatewayTarget("::1", 8788),
+        LocalGatewayTarget("localhost", 8789),
+        LocalGatewayTarget("localhost", 8791),
+    )
+    assert remotes == ("https://api.openai.com:443",)
+
+    # Real host TCP <-> UDS relay end-to-end verification.
+    async def _exercise_uds_relay() -> None:
+        async def _echo(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            data = await r.read(1024)
+            w.write(b"GW:" + data)
+            await w.drain()
+            w.close()
+            await w.wait_closed()
+
+        srv = await asyncio.start_server(_echo, "127.0.0.1", 0)
+        port = int(srv.sockets[0].getsockname()[1])
+        sock_dir_path: Path | None = None
+        try:
+            async with LocalGatewayRelay([LocalGatewayTarget("127.0.0.1", port)]) as relay:
+                sock_dir_path = relay.socket_dir
+                sock_path = relay.socket_path_for(port)
+                assert sock_path.exists()
+                r, w = await asyncio.open_unix_connection(str(sock_path))
+                w.write(b"ping")
+                await w.drain()
+                if w.can_write_eof():
+                    w.write_eof()
+                reply = await r.read(1024)
+                w.close()
+                await w.wait_closed()
+                assert reply == b"GW:ping"
+            assert sock_dir_path is not None and not sock_dir_path.exists()
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_exercise_uds_relay())
+
+    # Verify isolated trial uses --network none, blocks host proxies, mounts UDS relay,
+    # starts container loopback relay for allowlisted port 8788, and runs git sanitize.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t_iso", category="debugging")
+    source_root = _make_source_checkout(tmp_path)
+    captured_envs: list[str] = []
+
+    class _IsoRunner(_FakeDockerRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if len(argv) > 1 and argv[1] == "run" and "--env-file" in argv:
+                idx = argv.index("--env-file")
+                captured_envs.append(Path(argv[idx + 1]).read_text(encoding="utf-8"))
+            return super().__call__(argv, **kwargs)
+
+    runner = _IsoRunner(
+        envelope_by_workflow={"pstack_bugfix": {"run_id": "r-iso", "status": "completed"}},
+        reward_by_workflow={"pstack_bugfix": "1"},
+    )
+    ev = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-iso",
+            source_root=source_root,
+            providers_file=providers_file,
+            forward_host_proxy=True,
+        ),
+        cli=DockerCli(runner=runner),
+    )
+    res = asyncio.run(
+        ev.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t_iso"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert res.resolved is True
+    run_calls = [c for c in runner.calls if c[1] == "run"]
+    assert len(run_calls) == 1
+    net_idx = run_calls[0].index("--network")
+    assert run_calls[0][net_idx + 1] == "none"
+    assert any(f":{DEFAULT_GATEWAY_RELAY_CONTAINER_DIR}" in arg for arg in run_calls[0])
+    assert "HTTP_PROXY=http://127.0.0.1:7890" not in captured_envs[0]
+    assert "HTTPS_PROXY=http://127.0.0.1:7890" not in captured_envs[0]
+    assert "HTTP_PROXY=\n" in captured_envs[0]
+    assert "NO_PROXY=127.0.0.1,localhost,::1" in captured_envs[0]
+    relay_cmds = [
+        c[-1] for c in runner.calls if c[1] == "exec" and "# OLYMPUS_GATEWAY_RELAY" in c[-1]
+    ]
+    assert len(relay_cmds) == 1
+    assert "8788" in relay_cmds[0]
+    sanitize_cmds = [
+        c[-1] for c in runner.calls if c[1] == "exec" and "# OLYMPUS_GIT_SANITIZE" in c[-1]
+    ]
+    assert len(sanitize_cmds) == 1
+
+    # Fail-closed: if git sanitization fails, trial fails as infra_error before agent runs.
+    class _SanitizeFailRunner(_FakeDockerRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if len(argv) > 1 and argv[1] == "exec" and "# OLYMPUS_GIT_SANITIZE" in argv[-1]:
+                return subprocess.CompletedProcess(argv, 1, "", "anti-leakage failed")
+            return super().__call__(argv, **kwargs)
+
+    fail_runner = _SanitizeFailRunner(
+        envelope_by_workflow={"pstack_bugfix": {"run_id": "r-bad", "status": "completed"}},
+        reward_by_workflow={"pstack_bugfix": "1"},
+    )
+    ev_fail = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-fail",
+            source_root=source_root,
+            providers_file=providers_file,
+        ),
+        cli=DockerCli(runner=fail_runner),
+    )
+    fail_res = asyncio.run(
+        ev_fail.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t_iso"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert fail_res.status == "infra_error"
+    assert fail_res.failure_category == "infra_error"
+    assert "anti-leakage" in fail_res.failure_excerpt
+    assert not any("session start" in c[-1] for c in fail_runner.calls if c[1] == "exec")
+
+    # Verify container relay command includes both Python and Node fallback paths.
+    relay_script = build_gateway_relay_command([LocalGatewayTarget("127.0.0.1", 8788)])
+    assert "OLYMPUS_GATEWAY_RELAY_READY" in relay_script
+    assert "127.0.0.1" in relay_script
+    assert "RELAY_NODE" in relay_script
+
+
+def test_stall_monitor_state_machine_progress_idle_and_repeated_error_loop() -> None:
+    sig_a, _ = extract_error_signature(
+        "2026-12-05T01:00:01Z RateLimitError: 429 too many requests retry in 1.5s at 0x7f12ab"
+    )
+    sig_b, _ = extract_error_signature(
+        "2026-12-05T01:12:44Z RateLimitError: 429 too many requests retry in 9.8s at 0x7f99cd"
+    )
+    assert sig_a and sig_a == sig_b
+
+    jsonl_sig, jsonl_sample = extract_error_signature(
+        json.dumps(
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "error",
+                    "errorMessage": "HTTP 503 service unavailable",
+                },
+            }
+        )
+    )
+    assert jsonl_sig
+    assert "503" in jsonl_sample
+
+    cfg = StallDetectionConfig(
+        check_interval_sec=600.0,
+        idle_threshold_sec=600.0,
+        repeat_error_threshold=3,
+    )
+    baseline = StallProbeSnapshot(
+        workspace_digest="",
+        workspace_dirty=False,
+        output_bytes=0,
+        db_event_count=0,
+    )
+
+    # 1. Slow continuous progress (workspace edits, output growth, db progress) never stalls.
+    mon_ok = StallMonitor(cfg, start_time=0.0, baseline=baseline)
+    assert not mon_ok.observe(
+        StallProbeSnapshot("h1", True, 0, 0), now=500.0
+    ).stalled
+    assert not mon_ok.observe(
+        StallProbeSnapshot("h1", True, 1200, 0), now=1000.0
+    ).stalled
+    assert not mon_ok.observe(
+        StallProbeSnapshot("h1", True, 1200, 5), now=1500.0
+    ).stalled
+    assert not mon_ok.observe(
+        StallProbeSnapshot("h2", True, 1200, 5), now=2000.0
+    ).stalled
+
+    # 2. Hang at startup with clean workspace & zero output stalls on first threshold check.
+    mon_idle = StallMonitor(cfg, start_time=0.0, baseline=baseline)
+    dec_idle = mon_idle.observe(
+        StallProbeSnapshot("clean-sha", False, 0, 0), now=600.0
+    )
+    assert dec_idle.stalled is True
+    assert "no_progress_idle" in dec_idle.reason
+
+    # 3. Repeated identical error loop with growing output but unchanged workspace stalls.
+    mon_loop = StallMonitor(
+        StallDetectionConfig(
+            check_interval_sec=60.0,
+            idle_threshold_sec=600.0,
+            repeat_error_threshold=3,
+        ),
+        start_time=0.0,
+        baseline=baseline,
+    )
+    d1 = mon_loop.observe(
+        StallProbeSnapshot("clean-sha", False, 100, 0, sig_a, "RateLimitError: 429"),
+        now=60.0,
+    )
+    d2 = mon_loop.observe(
+        StallProbeSnapshot("clean-sha", False, 200, 0, sig_b, "RateLimitError: 429"),
+        now=120.0,
+    )
+    d3 = mon_loop.observe(
+        StallProbeSnapshot("clean-sha", False, 300, 0, sig_b, "RateLimitError: 429"),
+        now=180.0,
+    )
+    assert d1.stalled is False
+    assert d2.stalled is False
+    assert d3.stalled is True
+    assert "repeated_error_loop" in d3.reason
+    assert d3.repeated_error_count == 3
+
+
+def test_stall_detection_end_to_end_olympus_and_pure_pi_scorecard_and_cli(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t_progress", category="debugging")
+    _make_task(tasks_root, "t_idle", category="debugging")
+    _make_task(tasks_root, "t_errloop", category="debugging")
+    source_root = _make_source_checkout(tmp_path)
+
+    # Real probe script smoke check on a real git repo.
+    probe_repo = tmp_path / "probe_repo"
+    probe_repo.mkdir()
+    subprocess.run(["git", "init"], cwd=probe_repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.name", "Eval"], cwd=probe_repo, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "e@x.com"], cwd=probe_repo, check=True, capture_output=True
+    )
+    (probe_repo / "a.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.txt"], cwd=probe_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=probe_repo, check=True, capture_output=True)
+    probe_cmd = build_stall_probe_command(str(probe_repo))
+    p1 = subprocess.run(
+        ["/bin/sh", "-c", probe_cmd], cwd=probe_repo, capture_output=True, text=True
+    )
+    snap1 = parse_stall_probe_stdout(p1.stdout)
+    assert snap1 is not None and snap1["workspace_dirty"] is False
+    (probe_repo / "a.txt").write_text("v2\n", encoding="utf-8")
+    p2 = subprocess.run(
+        ["/bin/sh", "-c", probe_cmd], cwd=probe_repo, capture_output=True, text=True
+    )
+    snap2 = parse_stall_probe_stdout(p2.stdout)
+    assert snap2 is not None and snap2["workspace_dirty"] is True
+    assert snap2["workspace_digest"] != snap1["workspace_digest"]
+
+    # Case A: Slow progressing Olympus agent with --agent-timeout 0 completes without stalling.
+    release_prog = threading.Event()
+    prog_probes = {"n": 0}
+
+    class _ProgressRunner(_FakeDockerRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if len(argv) > 1 and argv[1] == "exec":
+                cmd = argv[-1]
+                if "# OLYMPUS_STALL_PROBE" in cmd:
+                    prog_probes["n"] += 1
+                    idx = prog_probes["n"]
+                    if idx >= 2:
+                        release_prog.set()
+                    payload = {
+                        "workspace_digest": f"ws-step-{idx}",
+                        "workspace_dirty": True,
+                        "events_bytes": 0,
+                        "events_tail": "",
+                        "db_event_count": idx,
+                        "db_error_tail": "",
+                    }
+                    return subprocess.CompletedProcess(
+                        argv, 0, f"OLYMPUS_STALL_PROBE={json.dumps(payload)}\n", ""
+                    )
+                if " session start " in cmd:
+                    self._active_workflow = "pstack_bugfix"
+                    release_prog.wait(timeout=5.0)
+                    return subprocess.CompletedProcess(
+                        argv, 0, json.dumps({"run_id": "r-prog", "status": "completed"}), ""
+                    )
+            return super().__call__(argv, **kwargs)
+
+    ev_prog = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-prog",
+            source_root=source_root,
+            agent_timeout_override_sec=0.0,
+            stall_check_interval_sec=0.03,
+            stall_idle_threshold_sec=0.08,
+        ),
+        cli=DockerCli(
+            runner=_ProgressRunner(
+                envelope_by_workflow={}, reward_by_workflow={"pstack_bugfix": "1"}
+            )
+        ),
+    )
+    res_prog = asyncio.run(
+        ev_prog.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t_progress"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert res_prog.resolved is True
+    assert res_prog.status == "completed"
+    assert res_prog.stall_reason == ""
+    assert prog_probes["n"] >= 2
+
+    # Case B: Silent idle Olympus agent triggers stall, terminates PGID, and skips verifier.
+    release_idle = threading.Event()
+    idle_runner_state = {"terminated": False}
+
+    class _IdleStallRunner(_FakeDockerRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if len(argv) > 1 and argv[1] == "exec":
+                cmd = argv[-1]
+                if "# OLYMPUS_STALL_PROBE" in cmd:
+                    payload = {
+                        "workspace_digest": "clean-ws",
+                        "workspace_dirty": False,
+                        "events_bytes": 0,
+                        "events_tail": "",
+                        "db_event_count": 0,
+                        "db_error_tail": "",
+                    }
+                    return subprocess.CompletedProcess(
+                        argv, 0, f"OLYMPUS_STALL_PROBE={json.dumps(payload)}\n", ""
+                    )
+                if "TERMINATED_NO_PGID" in cmd:
+                    idle_runner_state["terminated"] = True
+                    release_idle.set()
+                    return subprocess.CompletedProcess(argv, 0, "TERMINATED\n", "")
+                if " session start " in cmd:
+                    release_idle.wait(timeout=5.0)
+                    return subprocess.CompletedProcess(argv, 143, "", "terminated")
+            return super().__call__(argv, **kwargs)
+
+    idle_runner = _IdleStallRunner(
+        envelope_by_workflow={}, reward_by_workflow={"pstack_bugfix": "1"}
+    )
+    ev_idle = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-idle",
+            source_root=source_root,
+            agent_timeout_override_sec=0.0,
+            stall_check_interval_sec=0.02,
+            stall_idle_threshold_sec=0.04,
+        ),
+        cli=DockerCli(runner=idle_runner),
+    )
+    res_idle = asyncio.run(
+        ev_idle.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t_idle"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert idle_runner_state["terminated"] is True
+    assert res_idle.resolved is False
+    assert res_idle.status == "stalled"
+    assert res_idle.failure_category == "stalled"
+    assert "no_progress_idle" in res_idle.stall_reason
+    assert "agent stalled:" in res_idle.failure_excerpt
+    assert not any("bash /tests/test.sh" in c[-1] for c in idle_runner.calls if c[1] == "exec")
+
+    # Case C: Repeating error loop in pure_pi triggers repeated_error_loop stall.
+    release_pi = threading.Event()
+    pi_probe_count = {"n": 0}
+    pi_bin_dir = tmp_path / "pi-bin"
+    node_bin_dir = tmp_path / "node-bin"
+    pi_bin_dir.mkdir()
+    node_bin_dir.mkdir()
+    (pi_bin_dir / "pi").write_text("#!/bin/sh\n", encoding="utf-8")
+    (node_bin_dir / "node").write_text("#!/bin/sh\n", encoding="utf-8")
+    host_pi_layout = HostPiLayout(
+        pi_bin_dir=pi_bin_dir,
+        pi_exec_name="pi",
+        node_bin_dir=node_bin_dir,
+    )
+
+    class _PurePiErrLoopRunner(_FakeDockerRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if len(argv) > 1 and argv[1] == "exec":
+                cmd = argv[-1]
+                if "# OLYMPUS_STALL_PROBE" in cmd:
+                    pi_probe_count["n"] += 1
+                    err_line = json.dumps(
+                        {
+                            "type": "message_end",
+                            "message": {
+                                "role": "assistant",
+                                "stopReason": "error",
+                                "errorMessage": (
+                                    "429 Too Many Requests at "
+                                    f"12:00:0{pi_probe_count['n']}"
+                                ),
+                            },
+                        }
+                    )
+                    payload = {
+                        "workspace_digest": "same-ws",
+                        "workspace_dirty": False,
+                        "events_bytes": pi_probe_count["n"] * 250,
+                        "events_tail": err_line + "\n",
+                        "db_event_count": 0,
+                        "db_error_tail": "",
+                    }
+                    return subprocess.CompletedProcess(
+                        argv, 0, f"OLYMPUS_STALL_PROBE={json.dumps(payload)}\n", ""
+                    )
+                if "TERMINATED_NO_PGID" in cmd:
+                    release_pi.set()
+                    return subprocess.CompletedProcess(argv, 0, "TERMINATED\n", "")
+                if "# OLYMPUS_PURE_PI_RUN" in cmd:
+                    release_pi.wait(timeout=5.0)
+                    return subprocess.CompletedProcess(argv, 143, "", "")
+                if "# OLYMPUS_PURE_PI_EVENTS" in cmd:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+            return super().__call__(argv, **kwargs)
+
+    ev_pi = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-pi-stall",
+            source_root=source_root,
+            host_pi_layout=host_pi_layout,
+            agent_timeout_override_sec=0.0,
+            stall_check_interval_sec=0.02,
+            stall_idle_threshold_sec=10.0,
+            stall_repeat_error_threshold=3,
+        ),
+        cli=DockerCli(
+            runner=_PurePiErrLoopRunner(envelope_by_workflow={}, reward_by_workflow={})
+        ),
+    )
+    res_pi = asyncio.run(
+        ev_pi.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t_errloop"),
+            WorkflowArmSpec.parse("pure_pi"),
+        )
+    )
+    assert res_pi.resolved is False
+    assert res_pi.status == "stalled"
+    assert res_pi.failure_category == "stalled"
+    assert "repeated_error_loop" in res_pi.stall_reason
+    assert classify_failure(
+        resolved=False, status="stalled", patch_lines=0, timed_out=False, infra_error=False
+    ) == "stalled"
+
+    # TrialResult round-trip + scorecard JSON/Markdown distinguish stalled vs completed/timeout.
+    rt = TrialResult.from_dict(res_idle.to_dict())
+    assert rt.status == "stalled"
+    assert rt.stall_reason == res_idle.stall_reason
+
+    sc = summarize_scorecard([res_prog, res_idle, res_pi])
+    assert sc["arm_summaries"]["pstack_bugfix"]["stalled"] == 1
+    assert sc["arm_summaries"]["pstack_bugfix"]["failure_breakdown"]["stalled"] == 1
+    assert sc["arm_summaries"]["pure_pi"]["stalled"] == 1
+    stalled_traces = [t for t in sc["failure_traces"] if t["status"] == "stalled"]
+    assert len(stalled_traces) == 2
+    assert all(t["stall_reason"] for t in stalled_traces)
+    md = render_scorecard_markdown(sc)
+    assert "FAIL(stalled)" in md
+    assert "stalled:1" in md
+
+    # CLI flags & validation.
+    parser = build_arg_parser()
+    ns = parser.parse_args(
+        [
+            "--tasks-root",
+            str(tasks_root),
+            "--output-dir",
+            str(tmp_path / "cli-out"),
+            "--gateway-port",
+            "8788",
+            "--stall-check-interval",
+            "120",
+            "--stall-idle-threshold",
+            "600",
+            "--stall-repeat-error-threshold",
+            "4",
+        ]
+    )
+    assert ns.network == "isolated"
+    assert ns.gateway_port == [8788]
+    assert ns.no_strip_git_history is False
+    assert ns.stall_check_interval == 120.0
+    assert ns.stall_idle_threshold == 600.0
+    assert ns.stall_repeat_error_threshold == 4
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "--tasks-root",
+                str(tasks_root),
+                "--output-dir",
+                str(tmp_path),
+                "--stall-idle-threshold",
+                "0",
+            ]
+        )
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "--tasks-root",
+                str(tasks_root),
+                "--output-dir",
+                str(tmp_path),
+                "--gateway-port",
+                "70000",
+            ]
+        )
+
+
+def test_codex_r1_p1_regressions_detached_kill_workspace_db_pi_recovery_and_ipv6_relay(
+    tmp_path: Path,
+) -> None:
+    import os
+    import socket
+    import sqlite3
+    import sys
+    import time
+
+    # P1-1: build_terminate_pgid_command kills start_new_session=True detached children
+    # while leaving an excluded PID (e.g. gateway relay) untouched.
+    pgid_file = tmp_path / "agent.pgid"
+    child_pid_file = tmp_path / "detached_child.pid"
+    relay_pid_file = tmp_path / "relay.pid"
+    run_token = "olympus-test-token-p1-1"
+
+    protected_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    relay_pid_file.write_text(f"{protected_proc.pid}\n", encoding="utf-8")
+    launcher_script = (
+        "import os, subprocess, sys, time\n"
+        f"open({str(pgid_file)!r}, 'w').write(str(os.getpid()) + '\\n')\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "start_new_session=True)\n"
+        f"open({str(child_pid_file)!r}, 'w').write(str(child.pid) + '\\n')\n"
+        "time.sleep(60)\n"
+    )
+    agent_env = {**os.environ, "OLYMPUS_AGENT_RUN_TOKEN": run_token}
+    agent_proc = subprocess.Popen(
+        [sys.executable, "-c", launcher_script],
+        env=agent_env,
+        start_new_session=True,
+    )
+    detached_pid = 0
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not child_pid_file.is_file():
+            time.sleep(0.05)
+        assert child_pid_file.is_file()
+        detached_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        assert os.getpgid(detached_pid) != os.getpgid(agent_proc.pid)
+
+        term_cmd = build_terminate_pgid_command(
+            str(pgid_file),
+            run_token=run_token,
+            exclude_pid_file=str(relay_pid_file),
+        )
+        term_res = subprocess.run(
+            ["/bin/sh", "-c", term_cmd],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert term_res.returncode == 0
+        assert "TERMINATED" in term_res.stdout
+        agent_proc.wait(timeout=5)
+        with pytest.raises(ProcessLookupError):
+            os.kill(detached_pid, 0)
+        assert protected_proc.poll() is None
+    finally:
+        for proc in (agent_proc, protected_proc):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        if detached_pid > 1:
+            from contextlib import suppress
+
+            with suppress(ProcessLookupError):
+                os.kill(detached_pid, 9)
+
+    # P1-2: Stall probe tracks untracked subdirectory edits AND clean commits (HEAD changes).
+    repo = tmp_path / "ws_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.name", "Eval"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "e@x.com"], cwd=repo, check=True, capture_output=True
+    )
+    (repo / "base.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base.py"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    sub = repo / "new_pkg"
+    sub.mkdir()
+    (sub / "mod.py").write_text("v = 1\n", encoding="utf-8")
+    s_dir1 = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    (sub / "mod.py").write_text("v = 2\n", encoding="utf-8")
+    s_dir2 = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert s_dir1 is not None and s_dir2 is not None
+    assert s_dir1["workspace_digest"] != s_dir2["workspace_digest"]
+
+    # Non-ASCII untracked filename inside subdirectory must not be broken by git path quoting.
+    unicode_file = sub / "船名.py"
+    unicode_file.write_text("name = 'v1'\n", encoding="utf-8")
+    s_u1 = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    unicode_file.write_text("name = 'v2-longer-content'\n", encoding="utf-8")
+    s_u2 = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert s_u1 is not None and s_u2 is not None
+    assert s_u1["workspace_digest"] != s_u2["workspace_digest"]
+
+    # Committing restores clean tree, yet head_sha & workspace_digest advance.
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "agent commit"], cwd=repo, check=True, capture_output=True
+    )
+    s_clean_commit = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert s_clean_commit is not None
+    assert s_clean_commit["workspace_dirty"] is False
+    assert s_clean_commit["head_sha"] != base_sha
+    mon_commit = StallMonitor(
+        StallDetectionConfig(check_interval_sec=600.0, idle_threshold_sec=600.0),
+        start_time=0.0,
+        baseline=StallProbeSnapshot(
+            workspace_digest="",
+            workspace_dirty=False,
+            output_bytes=0,
+            db_event_count=0,
+            head_sha=base_sha,
+        ),
+    )
+    dec_commit = mon_commit.observe(
+        StallProbeSnapshot(
+            workspace_digest=s_clean_commit["workspace_digest"],
+            workspace_dirty=False,
+            output_bytes=0,
+            db_event_count=0,
+            head_sha=s_clean_commit["head_sha"],
+        ),
+        now=600.0,
+    )
+    assert dec_commit.stalled is False
+
+    # P1-3: Olympus DB probe uses real events schema (PRIMARY KEY (run_id, event_seq), no id col)
+    # and reads only newly inserted rows after db_offset.
+    db_file = tmp_path / "olympus.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute(
+        "CREATE TABLE events ("
+        "run_id TEXT NOT NULL, event_seq INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE, "
+        "stage TEXT NOT NULL, event_type TEXT NOT NULL, actor TEXT NOT NULL, "
+        "payload_json TEXT NOT NULL, state_revision INTEGER NOT NULL, created_at TEXT NOT NULL, "
+        "PRIMARY KEY (run_id, event_seq))"
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "r1",
+            1,
+            "e1",
+            "orchestrate",
+            "node.failed",
+            "worker",
+            '{"error":"RateLimitError: 429"}',
+            1,
+            "2026-12-05T00:00:00Z",
+        ),
+    )
+    conn.commit()
+    db_p1 = parse_stall_probe_stdout(
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                build_stall_probe_command(str(repo), db_path=str(db_file), db_offset=0),
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert db_p1 is not None
+    assert db_p1["db_event_count"] == 1
+    assert db_p1["db_cursor"] == 1
+    assert "RateLimitError: 429" in db_p1["db_error_tail"]
+
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "r1",
+            2,
+            "e2",
+            "orchestrate",
+            "node.completed",
+            "worker",
+            '{"status":"ok"}',
+            2,
+            "2026-12-05T00:05:00Z",
+        ),
+    )
+    conn.commit()
+    conn.close()
+    db_p2 = parse_stall_probe_stdout(
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                build_stall_probe_command(
+                    str(repo), db_path=str(db_file), db_offset=db_p1["db_cursor"]
+                ),
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert db_p2 is not None
+    assert db_p2["db_event_count"] == 2
+    assert db_p2["db_cursor"] == 2
+    assert "RateLimitError" not in db_p2["db_error_tail"]
+    assert "node.completed" in db_p2["db_error_tail"]
+
+    # P1-4: Pi recovery after prior error reads strictly delta bytes and refreshes idle timer.
+    events_file = tmp_path / "pi-events.jsonl"
+    err_evt = json.dumps(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "HTTP 429 transient",
+            },
+        }
+    )
+    events_file.write_text(err_evt + "\n", encoding="utf-8")
+    ev_p1 = parse_stall_probe_stdout(
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                build_stall_probe_command(
+                    str(repo), events_path=str(events_file), events_offset=0
+                ),
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert ev_p1 is not None
+    sig1, sample1 = extract_error_signature(ev_p1["events_tail"])
+    assert sig1
+
+    ok_evt = json.dumps(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "content": [{"type": "text", "text": "Recovered and running tests."}],
+            },
+        }
+    )
+    with events_file.open("a", encoding="utf-8") as fh:
+        fh.write(ok_evt + "\n")
+    ev_p2 = parse_stall_probe_stdout(
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                build_stall_probe_command(
+                    str(repo),
+                    events_path=str(events_file),
+                    events_offset=ev_p1["events_bytes"],
+                ),
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert ev_p2 is not None
+    sig2, sample2 = extract_error_signature(ev_p2["events_tail"])
+    assert sig2 == ""
+
+    mon_pi = StallMonitor(
+        StallDetectionConfig(check_interval_sec=600.0, idle_threshold_sec=600.0),
+        start_time=0.0,
+        baseline=StallProbeSnapshot("", False, 0, 0, head_sha=s_clean_commit["head_sha"]),
+    )
+    d_err = mon_pi.observe(
+        StallProbeSnapshot(
+            ev_p1["workspace_digest"],
+            False,
+            ev_p1["events_bytes"],
+            0,
+            sig1,
+            sample1,
+            head_sha=ev_p1["head_sha"],
+        ),
+        now=600.0,
+    )
+    d_rec = mon_pi.observe(
+        StallProbeSnapshot(
+            ev_p2["workspace_digest"],
+            False,
+            ev_p2["events_bytes"],
+            0,
+            sig2,
+            sample2,
+            head_sha=ev_p2["head_sha"],
+        ),
+        now=1200.0,
+    )
+    assert d_err.stalled is False
+    assert d_rec.stalled is False
+    assert d_rec.idle_sec == 0.0
+
+    # P1-5: IPv6-only loopback gateway (::1) is relayed over UDS without rewriting to 127.0.0.1.
+    ipv6_supported = socket.has_ipv6
+    if ipv6_supported:
+        async def _exercise_ipv6_relay() -> None:
+            async def _echo6(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+                data = await r.read(1024)
+                w.write(b"GW6:" + data)
+                await w.drain()
+                w.close()
+                await w.wait_closed()
+
+            try:
+                srv6 = await asyncio.start_server(_echo6, "::1", 0)
+            except OSError:
+                return
+            port6 = int(srv6.sockets[0].getsockname()[1])
+            try:
+                async with LocalGatewayRelay([LocalGatewayTarget("::1", port6)]) as relay:
+                    r, w = await asyncio.open_unix_connection(str(relay.socket_path_for(port6)))
+                    w.write(b"ping6")
+                    await w.drain()
+                    if w.can_write_eof():
+                        w.write_eof()
+                    reply = await r.read(1024)
+                    w.close()
+                    await w.wait_closed()
+                    assert reply == b"GW6:ping6"
+            finally:
+                srv6.close()
+                await srv6.wait_closed()
+
+        asyncio.run(_exercise_ipv6_relay())
+
+
+def test_patch_capture_and_stall_probe_survive_stripped_submodule_and_restore_git_for_verifier(
+    tmp_path: Path,
+) -> None:
+    """Issue #277: patch capture + stall probe ignore missing submodule gitdirs, and run_trial
+    backs up .git on host before sanitization and restores it before /tests/test.sh."""
+    import shutil
+
+    # 1. Real git repo with a broken/stripped submodule gitdir pointer (openlibrary post-strip).
+    sub_src = tmp_path / "sub_src"
+    sub_src.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=sub_src, check=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=sub_src, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=sub_src, check=True)
+    (sub_src / "lib.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "lib.py"], cwd=sub_src, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "sub init"], cwd=sub_src, check=True)
+
+    repo = tmp_path / "repo_with_sub"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "app.py").write_text("val = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            str(sub_src),
+            "vendor/sub",
+        ],
+        cwd=repo,
+        check=True,
+    )
+    subprocess.run(["git", "commit", "-q", "-m", "base with submodule"], cwd=repo, check=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Simulate anti-leakage sanitize removing .git/modules while leaving vendor/sub/.git pointer.
+    shutil.rmtree(repo / ".git" / "modules")
+    (repo / "app.py").write_text("val = 2\n", encoding="utf-8")
+
+    cap_proc = subprocess.run(
+        ["/bin/sh", "-c", build_patch_capture_command(str(repo), base_sha)],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cap_proc.returncode == 0, cap_proc.stderr
+    patch_text, patch_status = parse_patch_capture_stdout(cap_proc.stdout)
+    assert patch_status == "ok"
+    assert "val = 2" in patch_text
+
+    probe_proc = subprocess.run(
+        ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    probe_data = parse_stall_probe_stdout(probe_proc.stdout)
+    assert probe_data is not None
+    assert probe_data["workspace_dirty"] is True
+
+    # 2. Verify host-side .git backup before sanitize and restore before /tests/test.sh.
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t_restore")
+    source_root = _make_source_checkout(tmp_path)
+
+    events_order: list[str] = []
+    backup_paths: list[Path] = []
+    base_runner = _FakeDockerRunner(
+        envelope_by_workflow={"pstack_bugfix": {"run_id": "r1", "status": "completed"}},
+        reward_by_workflow={"pstack_bugfix": "1"},
+    )
+
+    def _recording_runner(
+        argv: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        sub = argv[1] if len(argv) > 1 else ""
+        if sub == "cp":
+            src_arg, dst_arg = argv[2], argv[3]
+            if src_arg.endswith("/.git"):
+                events_order.append("backup_git_to_host")
+                bp = Path(dst_arg)
+                bp.mkdir(parents=True, exist_ok=True)
+                backup_paths.append(bp.parent)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if dst_arg.endswith("/.git"):
+                events_order.append("restore_git_to_container")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+        elif sub == "exec":
+            cmd = argv[-1]
+            if "# OLYMPUS_GIT_SANITIZE" in cmd:
+                events_order.append("sanitize_git")
+            elif "reset --mixed" in cmd and "core.bare false" in cmd:
+                events_order.append("reset_git_index")
+            elif "bash /tests/test.sh" in cmd:
+                events_order.append("run_verifier")
+        return base_runner(argv, **kwargs)
+
+    evaluator = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out",
+            source_root=source_root,
+            network="host",
+            strip_git_history=True,
+            stall_check_interval_sec=0,
+        ),
+        cli=DockerCli(runner=_recording_runner),
+    )
+    res = asyncio.run(
+        evaluator.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t_restore"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert res.resolved is True
+    assert events_order == [
+        "backup_git_to_host",
+        "sanitize_git",
+        "restore_git_to_container",
+        "reset_git_index",
+        "run_verifier",
+    ]
+    assert backup_paths and all(not bp.exists() for bp in backup_paths)

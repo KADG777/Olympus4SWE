@@ -22,6 +22,7 @@ from olympus.core.contracts import (
     ApprovalDecision,
     ApprovalRecord,
     ApprovalTarget,
+    BudgetPolicy,
     CheckKind,
     DeliveryCheck,
     DesignSpec,
@@ -96,6 +97,166 @@ def browser():
             yield launched
         finally:
             launched.close()
+
+
+def test_execution_dispatch_states_and_retry_preserve_accepted_tasks(workbench, browser):
+    store, run_id, url = workbench
+    plan = store.get_run(run_id)["plan"]
+    store.save_plan(run_id, plan.model_copy(update={"tasks": [
+        task.model_copy(update={"status": TaskStatus.READY}) if task.task_id == "T05" else task
+        for task in plan.tasks
+    ]}))
+    page = browser.new_page()
+    expect = playwright.expect
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    dag = page.locator("#dag-graph")
+    expect(dag.locator('[data-task-id="T05"]')).to_contain_text("就绪待派发")
+    expect(dag.locator('[data-task-id="T07"]')).to_contain_text("等待前置验收")
+    expect(dag.locator('[data-task-id="T06"]')).to_contain_text("依赖受阻")
+    expect(dag.locator('[data-task-id="T03-R1"]')).to_have_attribute("data-status", "blocked")
+    summary = page.get_by_role("group", name="任务调度摘要")
+    expect(summary.get_by_text("失败或阻断任务", exact=True).locator("..")).to_have_text(
+        "失败或阻断任务1"
+    )
+
+    dag.locator('[data-task-id="T07"]').click()
+    expect(page.locator("#dock-title")).to_contain_text("T07")
+    expect(page.get_by_text("当前等待验收", exact=True).locator("..")).to_contain_text("T05")
+    page.get_by_role("button", name="查看任务检查日志").click()
+    expect(page.locator("#dock-title")).to_contain_text("T03-R1")
+    expect(page.get_by_role("tab", name="产物与审查")).to_have_attribute("aria-selected", "true")
+    expect(page.locator("#dock-body [data-task-check-log]").first).to_be_focused()
+
+    held = []
+    page.route(f"{url}/api/runs/{run_id}/command", lambda route: held.append(route))
+    retry = page.get_by_role("button", name="重试任务", exact=True)
+    with page.expect_request(lambda request: request.method == "POST"
+                             and request.url.endswith("/command")) as request:
+        retry.click()
+    assert request.value.post_data_json["task_id"] == "T03-R1"
+    expect(retry).to_be_disabled()
+    with page.expect_response(lambda response: response.request.method == "POST"
+                              and response.url.endswith("/command")) as response:
+        held[0].continue_()
+    assert response.value.ok, response.value.text()
+    names = {task.task_id: task for task in store.get_run(run_id)["plan"].tasks}
+    assert names["T01"].status == TaskStatus.ACCEPTED and names["T01"].attempt == 1
+    assert names["T03-R1"].status == TaskStatus.READY
+    expect(dag.locator('[data-task-id="T06"]')).to_contain_text("等待前置验收")
+
+
+def test_execution_budget_pause_opens_usage_instead_of_retry(workbench, browser):
+    store, demo_id, url = workbench
+    spec = store.get_run(demo_id)["spec"]
+    run_id = store.create_run(title="预算暂停", budget_policy=BudgetPolicy(max_llm_calls=1))
+    plan = TaskPlan(
+        spec_id=spec.spec_id, spec_hash=spec.content_hash,
+        tasks=[TaskNode(task_id="T01", title="实现入口", objective="验证调度暂停",
+                        write_scope=["entry.py"], acceptance_checks=[
+                            AcceptanceCheck(id="smoke", kind=CheckKind.COMMAND,
+                                            description="检查入口", command="python -c 'pass'"),
+                        ])],
+    )
+    store.save_spec(run_id, spec)
+    store.save_plan(run_id, plan)
+    for target, artifact_id, fingerprint in (
+        (ApprovalTarget.GOAL_SPEC, spec.spec_id, spec.content_hash),
+        (ApprovalTarget.TASK_PLAN, plan.plan_id, plan.content_hash),
+    ):
+        store.record_approval(ApprovalRecord(
+            run_id=run_id, target=target, target_id=artifact_id, target_hash=fingerprint,
+            approver="fixture", decision=ApprovalDecision.APPROVED,
+        ))
+    store.reserve_llm_call(run_id, actor="fixture", purpose="budget-check")
+    store.settle_llm_call(run_id, actor="fixture", input_tokens=5, output_tokens=3)
+    store.set_run_status(run_id, RunStatus.AWAITING_HUMAN)
+    page = browser.new_page()
+    expect = playwright.expect
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    expect(page.locator("#run-kicker")).to_contain_text("预算暂停")
+    expect(page.locator('#dag-graph [data-task-id="T01"]')).to_contain_text("预算暂停")
+    expect(page.get_by_role("button", name="从断点重试")).to_be_hidden()
+    page.get_by_role("button", name="查看预算用量").click()
+    expect(page.locator("#view-waterfall")).to_be_visible()
+    expect(page.get_by_text("模型用量", exact=True)).to_be_visible()
+
+
+def test_live_retry_progress_pairs_leases_and_archived_evidence(workbench, browser):
+    store, run_id, url = workbench
+    task_id = "T03-R1"
+    plan = store.get_run(run_id)["plan"]
+    store.save_plan(run_id, plan.model_copy(update={"tasks": [
+        task.model_copy(update={"lease_generation": 2}) if task.task_id == task_id else task
+        for task in plan.tasks
+    ]}))
+
+    def emit(kind, generation, **payload):
+        return store.append_event(
+            run_id=run_id, stage="orchestrate", event_type=kind, actor="fixture",
+            payload={"task_id": task_id, "lease_generation": generation, **payload},
+        ).event_seq
+
+    emit("task.leased", 2, attempt=2)
+    failure = emit("task.blocked", 2)
+    artifacts = store.db_path.parent / ".olympus" / "runs" / run_id / "artifacts" / task_id
+    secret = "sk-fixture-do-not-render-this-value"
+    for attempt, code, message in ((2, 1, "Duplicate promotion detected"),
+                                   (3, 0, "Promotion issued once")):
+        folder = artifacts / f"attempt-{attempt}"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "check-smoke.log").write_text(
+            f"command: python -m unittest\nexit_code: {code}\n--- stdout ---\n"
+            f"{message}\n{secret}\n", encoding="utf-8",
+        )
+
+    page = browser.new_page()
+    expect = playwright.expect
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    page.get_by_role("button", name="注入提示", exact=True).click()
+    dialog = page.locator("#hitl-dialog")
+    hint = "在同一事务内检查候补是否已递补"
+    dialog.get_by_role("textbox").fill(hint)
+    with page.expect_request(lambda request: request.method == "POST"
+                             and request.url.endswith("/command")) as request:
+        dialog.get_by_role("button", name="确认提交", exact=True).click()
+    assert request.value.post_data_json["hint"] == hint
+    card = page.locator("#task-retry-progress")
+    expect(card.get_by_role("status")).to_have_text("等待重新派发")
+    expect(card.get_by_role("button", name=f"查看事件 {failure}")).to_be_visible()
+    emit("task.accepted", 2)  # A late event for the old lease cannot complete the retry.
+    expect(card.get_by_role("status")).to_have_text("等待重新派发")
+
+    leased = store.acquire_task_lease(run_id, task_id)
+    assert leased.attempt == 3 and leased.lease_generation == 3
+    expect(card.get_by_role("status")).to_have_text("正在重新执行")
+    emit("task.accepted", 2)
+    verifying = emit("task.verifying", 3)
+    expect(card.get_by_role("status")).to_have_text("正在核验本次尝试")
+    expect(card.get_by_role("button", name=f"查看事件 {verifying}")).to_be_visible()
+
+    store.update_task_with_lease(
+        run_id=run_id, task_id=task_id, expected_lease_generation=3, actor="fixture",
+        event_type="task.accepted",
+        mutator=lambda task: task.model_copy(update={"status": TaskStatus.ACCEPTED}),
+    )
+    accepted = store.list_events(run_id, after_seq=verifying)[-1].event_seq
+    expect(card.get_by_role("status")).to_have_text("本次重试已验收")
+    # Force the retry sequence out of the projection's recent-event window.
+    for _ in range(81):
+        emit("task.unrelated", 3, task_id="T05")
+    page.reload()
+    page.locator(f'#dag-graph [data-task-id="{task_id}"]').click()
+    expect(card.get_by_role("status")).to_have_text("本次重试已验收")
+    card.get_by_text("查看重试前后的检查证据").click()
+    previous = card.get_by_role("region", name="第 2 次尝试")
+    current = card.get_by_role("region", name="第 3 次尝试")
+    expect(previous.get_by_text("smoke", exact=True).locator("..")).to_contain_text("未通过")
+    expect(current.get_by_text("smoke", exact=True).locator("..")).to_contain_text("通过")
+    previous.get_by_text("检查日志 · smoke").click()
+    expect(previous.get_by_text("Duplicate promotion detected", exact=False)).to_be_visible()
+    expect(card.get_by_text(secret)).to_have_count(0)
+    card.get_by_role("button", name=f"查看事件 {accepted}").first.click()
+    expect(page).to_have_url(re.compile(rf"event={accepted}#events$"))
 
 
 def test_spec_version_history_matches_prior_saves_and_exports_at_the_cursor(workbench, browser):
@@ -1749,8 +1910,13 @@ def test_plan_editor_validates_and_submits_a_draft_through_revision(export_plan,
     expect(auth).to_be_checked()
     auth.uncheck()
     expect(editor.get_by_text("移除依赖", exact=True)).to_be_visible()
+    impact = editor.get_by_role("region", name="执行波次变化（预估）")
+    expect(impact).to_contain_text("EXPORT")
+    expect(impact).to_contain_text("波次 1 → 0")
+    expect(editor.get_by_text("编排检查通过", exact=True)).to_be_visible()
     editor.get_by_role("button", name="撤销").click()
     expect(auth).to_be_checked()
+    expect(impact).to_have_count(0)
     editor.get_by_role("button", name="重做").click()
     expect(auth).not_to_be_checked()
 
@@ -1769,10 +1935,14 @@ def test_plan_editor_validates_and_submits_a_draft_through_revision(export_plan,
 
     source = canvas.locator('[data-task-id="NOTES"] .react-flow__handle.source')
     target = export_card.locator(".react-flow__handle.target")
-    start, end = source.bounding_box(), target.bounding_box()
-    assert start and end
-    page.mouse.move(start["x"] + start["width"] / 2, start["y"] + start["height"] / 2)
+    source.hover()
+    start = source.bounding_box()
+    assert start
     page.mouse.down()
+    page.mouse.move(start["x"] + start["width"] / 2 - 10, start["y"] + start["height"] / 2, steps=3)
+    expect(canvas.locator(".react-flow__connection")).to_have_count(1)
+    end = target.bounding_box()
+    assert end
     page.mouse.move(end["x"] + end["width"] / 2, end["y"] + end["height"] / 2, steps=10)
     page.mouse.up()
     expect(editor.get_by_role("checkbox", name="NOTES · 整理内部记录")).to_be_checked()
@@ -1790,6 +1960,7 @@ def test_plan_editor_validates_and_submits_a_draft_through_revision(export_plan,
     cycles.fill("6")
     prepare = editor.get_by_role("button", name="填入修订意见")
     expect(prepare).to_be_disabled()
+    expect(editor.get_by_text("编排检查通过", exact=True)).to_have_count(0)
     cycles.fill("2")
     editor.get_by_role("button", name="Agent 初稿").click()
     expect(auth).to_be_checked()

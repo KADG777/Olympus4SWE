@@ -30,6 +30,12 @@ export function PlanEditor({ runId, base, stale, onClose, onPrepareFeedback }: {
   const model = original ? originalModel : draftModel;
   const changes = useMemo(() => planDraftChanges(base, history.tasks), [base, history.tasks]);
   const canPrepare = !stale && changes.length > 0 && draftModel.problems.length === 0;
+  const movedTasks = canPrepare ? history.tasks.flatMap(task => {
+    const before = originalModel.layers.get(task.task_id);
+    const after = draftModel.layers.get(task.task_id);
+    return before !== undefined && after !== undefined && before !== after
+      ? [{ task, before, after }] : [];
+  }) : [];
 
   useEffect(() => {
     dialog.current?.showModal();
@@ -191,6 +197,19 @@ export function PlanEditor({ runId, base, stale, onClose, onPrepareFeedback }: {
               ))}
             </ul>}
         </section>
+        {!original && movedTasks.length > 0 && (
+          <section className="plan-editor-diff" aria-labelledby="plan-editor-wave-impact">
+            <h3 className="card-title" id="plan-editor-wave-impact">{t("执行波次变化（预估）")}</h3>
+            <ul className="spec-list">
+              {movedTasks.map(({ task, before, after }) => (
+                <li key={task.task_id}>
+                  <strong>{task.task_id} · {task.title}</strong>{" "}
+                  <Badge>{t("波次 {before} → {after}", { before, after })}</Badge>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
       </div>
 
       <footer className="plan-editor-foot">
@@ -198,6 +217,7 @@ export function PlanEditor({ runId, base, stale, onClose, onPrepareFeedback }: {
           ? t("提交后的修订会由 Agent 重新生成，生成的计划需要重新审批。")
           : t("对蓝图的改动保存在当前草稿中，可复制修改配置。")}</p>
         <div className="plan-editor-actions">
+          {!original && canPrepare && <Badge variant="ok">{t("编排检查通过")}</Badge>}
           {copyMessage && <span role="status">{copyMessage}</span>}
           <button className="btn" type="button" disabled={changes.length === 0}
             onClick={() => void copyChanges()}>{t("复制修改配置")}</button>
