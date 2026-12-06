@@ -46,8 +46,8 @@ function TaskCardComponent({ data }: NodeProps<TaskCardNode>) {
       title={title || undefined}
       onClick={() => select(view.id)}
       onKeyDown={onKeyDown}
-      onMouseEnter={() => hover(view.id)}
-      onMouseLeave={() => hover(null)}
+      onMouseEnter={editable ? undefined : () => hover(view.id)}
+      onMouseLeave={editable ? undefined : () => hover(null)}
       onFocus={onFocus}
       onBlur={() => focus(null)}
     >

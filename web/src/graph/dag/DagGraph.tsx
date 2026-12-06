@@ -79,7 +79,7 @@ export function DagGraph(props: DagGraphProps & { controller: IslandController }
         position: positions.get(view.id) || current.positions.get(view.id) || { x: 0, y: 0 },
         width: NODE_W,
         height,
-        handles: editable ? undefined : handlesFor(height),
+        handles: handlesFor(height),
         draggable: editable,
         connectable: editable,
         selectable: false,

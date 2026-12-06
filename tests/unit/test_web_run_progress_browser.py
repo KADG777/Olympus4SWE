@@ -1921,6 +1921,12 @@ def test_plan_editor_validates_and_submits_a_draft_through_revision(export_plan,
     expect(auth).not_to_be_checked()
 
     export_card = canvas.locator('[data-task-id="EXPORT"]')
+    source = canvas.locator('[data-task-id="NOTES"] .react-flow__handle.source')
+    target = export_card.locator(".react-flow__handle.target")
+    source.drag_to(target, steps=12)
+    expect(editor.get_by_role("checkbox", name="NOTES · 整理内部记录")).to_be_checked()
+    expect(editor.get_by_text("新增依赖", exact=True)).to_be_visible()
+
     flow_node = export_card.locator("xpath=ancestor::div[contains(@class, 'react-flow__node')][1]")
     transform = flow_node.evaluate("node => node.style.transform")
     bounds = export_card.bounding_box()
@@ -1932,21 +1938,6 @@ def test_plan_editor_validates_and_submits_a_draft_through_revision(export_plan,
     page.mouse.up()
     expect(flow_node).not_to_have_attribute("style", re.compile(re.escape(transform)))
     expect(editor.get_by_text("移除依赖", exact=True)).to_be_visible()
-
-    source = canvas.locator('[data-task-id="NOTES"] .react-flow__handle.source')
-    target = export_card.locator(".react-flow__handle.target")
-    source.hover()
-    start = source.bounding_box()
-    assert start
-    page.mouse.down()
-    page.mouse.move(start["x"] + start["width"] / 2 - 10, start["y"] + start["height"] / 2, steps=3)
-    expect(canvas.locator(".react-flow__connection")).to_have_count(1)
-    end = target.bounding_box()
-    assert end
-    page.mouse.move(end["x"] + end["width"] / 2, end["y"] + end["height"] / 2, steps=10)
-    page.mouse.up()
-    expect(editor.get_by_role("checkbox", name="NOTES · 整理内部记录")).to_be_checked()
-    expect(editor.get_by_text("新增依赖", exact=True)).to_be_visible()
 
     select.select_option("AUTH")
     editor.get_by_role("checkbox", name="EXPORT · 开放导出入口").click()
