@@ -249,9 +249,15 @@ export async function runExists(runId: string): Promise<boolean> {
   }
 }
 
+export async function fetchWorkflowCatalog(signal?: AbortSignal): Promise<WorkflowsResponse> {
+  const response = await fetch("/api/workflows", { signal });
+  if (!response.ok) throw new ApiError(tr("加载工作流库失败"), response.status);
+  return json<WorkflowsResponse>(response);
+}
+
 export async function fetchWorkbenchOptions(): Promise<WorkbenchOptions> {
   const [workflows, providers, demos] = await Promise.all([
-    fetch("/api/workflows").then((response) => json<WorkflowsResponse>(response)),
+    fetchWorkflowCatalog(),
     fetch("/api/providers").then((response) => json<ProvidersResponse>(response)),
     fetch("/api/demos").then((response) => json<DemosResponse>(response)),
   ]);

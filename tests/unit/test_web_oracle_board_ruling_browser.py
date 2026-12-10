@@ -274,6 +274,56 @@ def test_issue_oracle_benchmark_sample_disclosure_and_advanced_overrides(board_s
     page.close()
 
 
+@pytest.mark.parametrize(
+    ("override", "expected"), [("", "full_sdlc_tdd"), ("investigate", "investigate")]
+)
+def test_workflow_library_does_not_override_issue_oracle(board_server, browser, override, expected):
+    store, _, url = board_server
+    page = browser.new_page()
+    expect = playwright.expect
+    submissions = []
+    page.on("request", lambda request: submissions.append(request.post_data_json)
+            if request.method == "POST" and request.url == f"{url}/api/runs" else None)
+    page.goto(f"{url}/?lang=zh")
+    page.locator("#btn-issue-oracle").click()
+    form = page.get_by_role("dialog", name="发起 Oracle", exact=True)
+    form.locator("#new-run-input").fill("核对搜索逻辑和已有测试。")
+    summary = form.locator("#new-run-workflow-meta")
+    if override:
+        form.locator("#new-run-advanced summary").click()
+        form.locator("#new-run-workflow").select_option(override)
+        expect(summary).to_contain_text("采用手动指定的工作流")
+        expect(summary).to_contain_text("只读运行")
+    else:
+        expect(summary).to_contain_text("任务类型自动选择")
+        expect(summary).to_contain_text("可能修改代码")
+
+    expect(summary).to_contain_text(expected)
+    form.get_by_role("button", name="打开工作流库", exact=True).click()
+    library = page.get_by_role("dialog", name="工作流库", exact=True)
+    preview = library.get_by_role("combobox", name="预览工作流")
+    expect(preview).to_have_value(expected)
+    preview.select_option("pstack_craft")
+    library.get_by_role("combobox", name="定位工作流节点").select_option("architect")
+    library.get_by_role("button", name="关闭工作流库", exact=True).click()
+
+    expect(library).to_be_hidden()
+    expect(form).to_be_visible()
+    expect(form.locator("#new-run-input")).to_have_value("核对搜索逻辑和已有测试。")
+    expect(form.locator("#new-run-workflow")).to_have_value(override)
+    expect(summary).to_contain_text(expected)
+    assert not submissions
+    with page.expect_response(
+        lambda response: response.url == f"{url}/api/runs" and response.request.method == "POST"
+    ) as started:
+        form.locator("#new-run-submit").click()
+    assert started.value.ok, started.value.text()
+    assert len(submissions) == 1
+    assert submissions[0].get("workflow_name", "") == override
+    assert store.get_run(started.value.json()["run_id"])["workflow_name"] == expected
+    page.close()
+
+
 def test_quick_ruling_drawer_clarify_approve_conflict_resync_without_opening_tabs(
     tmp_path: Path, browser
 ):

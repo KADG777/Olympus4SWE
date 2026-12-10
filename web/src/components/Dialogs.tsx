@@ -4,11 +4,10 @@ import type { TaskType, WorkspaceMode } from "../api/types";
 import { localized, useT } from "../i18n";
 import {
   TASK_TYPE_LABELS,
-  WORKFLOW_SELECT_LABELS,
-  WORKFLOW_SUMMARY,
   WORKSPACE_MODE_LABELS,
 } from "../lib/labels";
 import { isValidSingleFolderSegment, joinDirPath, splitDirPath } from "../lib/paths";
+import { workflowExecutionNote, workflowOptionLabel } from "../lib/workflowCatalog";
 import type { NewRunForm, Workbench, WorkbenchState } from "../state/workbench";
 import { DirectoryPicker } from "./DirectoryPicker";
 
@@ -109,7 +108,9 @@ const EMPTY_FORM: NewRunForm = {
   input: "",
 };
 
-export function NewRunDialog({ workbench, state }: { workbench: Workbench; state: WorkbenchState }) {
+export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
+  workbench: Workbench; state: WorkbenchState; onBrowseWorkflows: (initialName?: string) => void;
+}) {
   const t = useT();
   const [form, setForm] = useState<NewRunForm>(EMPTY_FORM);
   const [greenfieldParent, setGreenfieldParent] = useState("");
@@ -175,23 +176,17 @@ export function NewRunDialog({ workbench, state }: { workbench: Workbench; state
   };
 
   const effectiveScopeMode = form.demoId ? "brownfield" : form.workspaceMode;
-  const autoWorkflow =
-    options?.defaultWorkflows?.[`${effectiveScopeMode}:${form.taskType}`] ||
-    workflows[0]?.name ||
-    "";
+  const autoWorkflow = options?.defaultWorkflows?.[`${effectiveScopeMode}:${form.taskType}`] ?? "";
   const demo = demos.find((item) => item.id === form.demoId);
-  const effectiveWorkflowName =
-    form.workflow || (demo?.default_workflow ? demo.default_workflow : autoWorkflow);
+  const defaultWorkflow = demo?.default_workflow || autoWorkflow;
+  const effectiveWorkflowName = form.workflow || defaultWorkflow;
   const effectiveWorkflow = workflows.find((workflow) => workflow.name === effectiveWorkflowName);
-  const workflowSummaryText =
-    WORKFLOW_SUMMARY[effectiveWorkflowName] || effectiveWorkflow?.description || "";
-  const workflowWriteNote = effectiveWorkflow
-    ? effectiveWorkflow.stop_after === "execute"
-      ? t("沙盒执行 + 验收")
-      : t("止步于 {stage}", { stage: effectiveWorkflow.stop_after || "plan" })
-    : effectiveWorkflowName === "product_blueprint"
-      ? t("仅规划，不改代码")
-      : t("沙盒执行 + 验收");
+  const workflowReason = form.workflow ? t("采用手动指定的工作流。") : demo?.default_workflow
+    ? t("采用 Benchmark 样本指定的工作流。")
+    : t("按「{scope}」工作区和「{task}」任务类型自动选择。", {
+      scope: t(WORKSPACE_MODE_LABELS[effectiveScopeMode]),
+      task: t(TASK_TYPE_LABELS[form.taskType]),
+    });
 
   const demoNote = demo
     ? [
@@ -222,10 +217,7 @@ export function NewRunDialog({ workbench, state }: { workbench: Workbench; state
       workspaceMode: "brownfield",
       title: preset.title || "",
       input: preset.raw_input || "",
-      workflow:
-        preset.default_workflow && workflows.some((wf) => wf.name === preset.default_workflow)
-          ? preset.default_workflow
-          : "",
+      workflow: "",
     });
   };
 
@@ -569,12 +561,6 @@ export function NewRunDialog({ workbench, state }: { workbench: Workbench; state
               </button>
             ))}
           </div>
-          <p className="oracle-workflow-summary" id="new-run-workflow-meta">
-            {form.workflow ? t("Workflow override:") : t("Auto workflow:")}{" "}
-            <strong>{effectiveWorkflowName}</strong>
-            {` · ${workflowWriteNote}`}
-            {workflowSummaryText ? ` — ${workflowSummaryText}` : ""}
-          </p>
         </section>
 
         <section className="oracle-step" aria-label={t("Step 3: Intent")}>
@@ -639,21 +625,12 @@ export function NewRunDialog({ workbench, state }: { workbench: Workbench; state
             <div className="dialog-disclosure-body">
               <div className="form-grid">
                 <div className="form-field">
-                  <label className="dialog-label" htmlFor="new-run-workflow">
-                    {t("工作流覆盖")}
-                  </label>
-                  <select
-                    id="new-run-workflow"
-                    className="field"
-                    value={form.workflow}
-                    onChange={(event) => set({ workflow: event.target.value })}
-                  >
-                    <option value="">{t("Auto ({name})", { name: autoWorkflow })}</option>
-                    {workflows.map((workflow) => (
-                      <option value={workflow.name} key={workflow.name}>
-                        {WORKFLOW_SELECT_LABELS[workflow.name] ||
-                          `${workflow.name} · ${workflow.topology || "topology"}`}
-                      </option>
+                  <label className="dialog-label" htmlFor="new-run-workflow">{t("工作流覆盖")}</label>
+                  <select id="new-run-workflow" className="field" value={form.workflow}
+                    onChange={event => set({ workflow: event.target.value })}>
+                    <option value="">{defaultWorkflow ? t("Auto ({name})", { name: defaultWorkflow }) : t("自动选择")}</option>
+                    {workflows.map(workflow => (
+                      <option value={workflow.name} key={workflow.name}>{workflowOptionLabel(workflow)}</option>
                     ))}
                   </select>
                 </div>
@@ -759,6 +736,20 @@ export function NewRunDialog({ workbench, state }: { workbench: Workbench; state
           </p>
         ) : null}
 
+        <div className="oracle-workflow-summary" id="new-run-workflow-meta" aria-live="polite">
+          <div className="oracle-workflow-summary-head">
+            <strong>{t("将执行的工作流")}</strong>
+            <button type="button" className="btn btn-quiet"
+              onClick={() => onBrowseWorkflows(effectiveWorkflowName || undefined)}>{t("打开工作流库")}</button>
+          </div>
+          {effectiveWorkflowName ? <>
+            <p className="oracle-workflow-name">
+              <code>{effectiveWorkflowName}</code>
+              {effectiveWorkflow && <span>{workflowExecutionNote(effectiveWorkflow)}</span>}
+            </p>
+            <p className="card-note">{workflowReason}</p>
+          </> : <p className="card-note">{t("由服务端按工作区与任务类型自动选择。")}</p>}
+        </div>
         <div className="dialog-actions">
           <button type="button" className="btn btn-quiet" onClick={closeDialog}>
             {t("取消")}

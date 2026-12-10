@@ -99,6 +99,51 @@ def browser():
             launched.close()
 
 
+def test_builtin_workflow_previews_follow_declared_routes(workbench, browser):
+    _, run_id, url = workbench
+    workflows = httpx.get(f"{url}/api/workflows").json()["workflows"]
+    page = browser.new_page()
+    expect = playwright.expect
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    page.get_by_role("button", name="返回 Oracle Board").click()
+    page.get_by_role("button", name="工作流库", exact=True).click()
+    dialog = page.get_by_role("dialog", name="工作流库", exact=True)
+    picker = dialog.get_by_role("combobox", name="预览工作流")
+    nodes = dialog.get_by_role("combobox", name="定位工作流节点")
+    graph = dialog.get_by_role("group", name="工作流拓扑图")
+
+    for workflow in workflows:
+        picker.select_option(workflow["name"])
+        entry = workflow["graph"]["start"][0]
+        graph.locator(f'[data-module-id="{entry}"]').click()
+        expect(nodes).to_have_value(entry)
+        expect(dialog.get_by_text("流程入口", exact=True)).to_be_visible()
+        expect(dialog.get_by_text("节点类型", exact=True)).to_be_visible()
+
+    picker.select_option("pstack_bugfix")
+    nodes.select_option("interrogate")
+    dialog.get_by_role("button", name="实现变更 条件分支").click()
+    expect(nodes).to_have_value("build")
+    nodes.select_option("interrogate")
+    expect(dialog.get_by_role("button", name="验证交付 条件分支")).to_be_visible()
+    picker.select_option("investigate")
+    expect(dialog.get_by_text("只读运行", exact=True)).to_be_visible()
+    expect(dialog.get_by_text("调查证据", exact=True)).to_be_visible()
+    picker.select_option("full_sdlc_tdd")
+    expect(dialog.get_by_text("计划确认", exact=True).first).to_be_visible()
+
+
+def test_design_view_links_workflow_nodes_when_design_is_missing(workbench, browser):
+    _, run_id, url = workbench
+    page = browser.new_page()
+    expect = playwright.expect
+    page.goto(f"{url}/?run={run_id}&lang=zh#design")
+    expect(page.get_by_text("此运行尚未保存 DesignSpec。", exact=True)).to_be_visible()
+    page.get_by_role("combobox", name="定位工作流节点").select_option("design")
+    page.get_by_role("button", name="查看节点事件", exact=True).click()
+    expect(page.locator("#dock-title")).to_contain_text("design")
+
+
 def test_execution_dispatch_states_and_retry_preserve_accepted_tasks(workbench, browser):
     store, run_id, url = workbench
     plan = store.get_run(run_id)["plan"]

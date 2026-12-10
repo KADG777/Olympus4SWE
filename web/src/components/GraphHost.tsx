@@ -291,5 +291,5 @@ export function DagGraphHost(props: DagGraphProps) {
 
 export function ArchitectureGraphHost(props: ArchitectureGraphProps) {
   const t = useT();
-  return <LazyGraphHost props={props} kind="architecture" name={t("模块依赖图")} pick={pickArchitecture} />;
+  return <LazyGraphHost props={props} kind="architecture" name={props.ariaLabel ?? t("模块依赖图")} pick={pickArchitecture} />;
 }

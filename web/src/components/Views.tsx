@@ -9,12 +9,14 @@ import { DesignSpecCard, GoalSpecCard } from "./spec";
 import { ModelUsagePanel } from "./ModelUsagePanel";
 import { ToolUsagePanel } from "./ToolUsagePanel";
 import { Badge, Notice } from "./ui";
+import { WorkflowTopology } from "./WorkflowTopology";
 
 export function DesignView({ state, workbench }: { state: WorkbenchState; workbench: Workbench }) {
   const t = useT();
   const projection = state.projection;
   const spec = projection?.spec;
   const design = projection?.design;
+  const workflowGraph = projection?.workflow.graph;
   const focus = state.designFocus;
   const initialModuleId = focus && focus.runId === projection?.run_id && focus.designHash === design?.content_hash
     ? focus.moduleId : undefined;
@@ -32,11 +34,7 @@ export function DesignView({ state, workbench }: { state: WorkbenchState; workbe
         </Badge>
       </header>
       <div className="design-grid" id="design-body">
-        {!projection ? null : !spec && !design ? (
-          <Notice level="info">
-            {t("当前运行尚未生成 GoalSpec / DesignSpec。先新建编排提交需求，或批准当前关口后继续推进。")}
-          </Notice>
-        ) : (
+        {projection && (
           <>
             {design ? <DesignSpecCard design={design} projection={projection}
               active={state.view === "design" && state.runId === projection.run_id}
@@ -47,13 +45,26 @@ export function DesignView({ state, workbench }: { state: WorkbenchState; workbe
                 workbench.selectTask(id);
                 document.getElementById("dock-title")?.focus();
               }} /> : (
-                <Notice action={
-                  <button type="button" className="btn" onClick={() => workbench.openBoard()}>
-                    {t("查看其他运行")}
-                  </button>
-                }>
-                  {t("此运行尚未保存 DesignSpec。请选择有设计规格的运行查看模块依赖图。")}
-                </Notice>
+                <>
+                  <Notice action={
+                    <button type="button" className="btn" onClick={() => workbench.openBoard()}>
+                      {t("查看其他运行")}
+                    </button>
+                  }>
+                    {t(workflowGraph?.nodes.some(node => node.kind === "design_spec")
+                      ? "此运行尚未保存 DesignSpec。"
+                      : workflowGraph?.nodes.length
+                        ? "此工作流不生成 DesignSpec，可查看流程的步骤与流转关系。"
+                        : "此运行尚未记录架构规格或工作流拓扑。")}
+                  </Notice>
+                  {state.view === "design" && workflowGraph && workflowGraph.nodes.length > 0 && (
+                    <WorkflowTopology key={projection.run_id} graph={workflowGraph} graphKey={projection.run_id}
+                      statuses={projection.workflow.node_statuses} onInspect={id => {
+                        workbench.setView("topology");
+                        workbench.selectWorkflowNode(id);
+                      }} />
+                  )}
+                </>
               )}
             {spec ? <GoalSpecCard spec={spec} projection={projection} /> : null}
           </>

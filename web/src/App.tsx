@@ -16,6 +16,7 @@ import { ThreadRail } from "./components/ThreadRail";
 import { TopologyView } from "./components/TopologyView";
 import { DesignView, MatrixView, WaterfallView } from "./components/Views";
 import { WorkspaceDialog } from "./components/WorkspaceDialog";
+import { WorkflowLibrary } from "./components/WorkflowLibrary";
 import { useT } from "./i18n";
 import type { RunEvidence } from "./lib/runComparison";
 import { useWorkbench, type Workbench } from "./state/workbench";
@@ -68,6 +69,7 @@ export function App({ workbench }: { workbench: Workbench }) {
   const state = useWorkbench(workbench);
   const cockpit = useRef<HTMLDivElement>(null);
   const [replay, setReplay] = useState<{ runId: string; horizon: number; seq?: number } | null>(null);
+  const [workflowLibrary, setWorkflowLibrary] = useState<{ initialName?: string } | null>(null);
   const projection = state.projection?.run_id === state.runId ? state.projection : null;
   const eventSeq = state.eventFocus?.runId === state.runId ? state.eventFocus?.seq : undefined;
 
@@ -131,6 +133,7 @@ export function App({ workbench }: { workbench: Workbench }) {
             footerSlot={<PantheonDock workbench={workbench} state={state} />}
             onQuickRule={(runId) => workbench.openQuickDrawer(runId)}
             onCompareEvidence={openCompareEvidence}
+            onBrowseWorkflows={() => setWorkflowLibrary({})}
           />
         ) : (
           <main id="stage" className="scroller">
@@ -172,7 +175,10 @@ export function App({ workbench }: { workbench: Workbench }) {
       )}
       <QuickRulingDrawer workbench={workbench} state={state} />
       <WorkspaceDialog workbench={workbench} state={state} />
-      <NewRunDialog workbench={workbench} state={state} />
+      <NewRunDialog workbench={workbench} state={state}
+        onBrowseWorkflows={initialName => setWorkflowLibrary({ initialName })} />
+      {workflowLibrary && <WorkflowLibrary initialName={workflowLibrary.initialName}
+        onClose={() => setWorkflowLibrary(null)} />}
       <HitlDialog workbench={workbench} state={state} />
       <Toast state={state} />
     </>

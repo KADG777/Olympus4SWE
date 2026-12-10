@@ -118,6 +118,24 @@
 .architecture-endpoints small { color: var(--text-muted); font-size: inherit; }
 .architecture-endpoints > span { color: var(--accent); font-size: var(--text-base); }
 .architecture-links { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.workflow-topology .architecture-links .btn {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  white-space: normal;
+}
+.workflow-topology .architecture-links small { color: var(--text-muted); }
+.workflow-topology-legend {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-2);
+}
+.workflow-topology-legend > span {
+  inline-size: 1.5rem;
+  border-block-start: 2px dashed var(--rule-hard);
+}
+.workflow-topology .ag-edge[data-conditional="true"] .ag-edge-path { stroke-dasharray: 5 4; }
 .architecture-tasks { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 .architecture-task.btn {
   display: grid;

@@ -43,8 +43,15 @@ export const retryMessage = (): string => tr("调用超时，正在自动重试"
 export const retryNextStep = (): string => tr("等待本次调用返回");
 
 export const WORKFLOW_LABELS = localized<Record<string, string>>({
+  deliberative_blueprint: "多方论证蓝图",
+  direct_agent: "直接执行",
   product_blueprint: "产品蓝图",
   full_sdlc_tdd: "全流程 TDD",
+  investigate: "只读调查",
+  pstack_arena: "多方案竞赛",
+  pstack_bugfix: "故障修复",
+  pstack_craft: "证据驱动开发",
+  pstack_hillclimb: "指标迭代优化",
   repo_fast_patch: "快速补丁",
 });
 
@@ -66,6 +73,8 @@ export const NODE_LABELS = localized<Record<string, string>>({
   intake: "输入分流",
   align: "需求对齐",
   critic: "多维评审",
+  deliberate_design: "架构方案论证",
+  gate_direction: "架构方向确认",
   gate_spec: "需求确认",
   design: "白盒架构",
   validate_design: "架构校验",
@@ -74,6 +83,15 @@ export const NODE_LABELS = localized<Record<string, string>>({
   validate_plan: "计划校验",
   gate_plan: "计划确认",
   execute: "并发执行",
+  direct_turn: "执行 Agent",
+  explore: "调查与收集证据",
+  architect: "架构草图",
+  build: "实现变更",
+  arena_race: "并行生成候选方案",
+  hillclimb: "迭代优化",
+  hygiene: "整理变更",
+  interrogate: "复核变更",
+  verify_surface: "验证交付",
 });
 
 export const WORKFLOW_STATUS_TEXT = localized<Record<string, string>>({

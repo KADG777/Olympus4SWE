@@ -14,6 +14,7 @@ export interface OracleBoardProps {
   onQuickRule?: (runId: string) => void;
   footerSlot?: ReactNode;
   onCompareEvidence: (runId: string, evidence: RunEvidence) => void;
+  onBrowseWorkflows: () => void;
 }
 
 const MAX_COMPARE_RUNS = 4;
@@ -57,6 +58,7 @@ export function OracleBoard({
   onQuickRule,
   footerSlot,
   onCompareEvidence,
+  onBrowseWorkflows,
 }: OracleBoardProps) {
   const t = useT();
   const [pickingRuns, setPickingRuns] = useState(false);
@@ -148,6 +150,9 @@ export function OracleBoard({
           <button type="button" className="btn" aria-pressed={pickingRuns}
             onClick={() => { setPickingRuns(!pickingRuns); setChosenIds([]); }}>
             {t(pickingRuns ? "取消对比选择" : "比较运行")}
+          </button>
+          <button type="button" className="btn" onClick={onBrowseWorkflows}>
+            {t("工作流库")}
           </button>
           <button
             type="button"

@@ -62,7 +62,7 @@ function ModuleCard({ id, data }: NodeProps<ModuleNode>) {
 const moduleTypes: NodeTypes = { module: ModuleCard };
 const dependencyTypes: EdgeTypes = { orthogonal: OrthogonalEdge };
 
-export function ArchitectureGraph({ runId, nodes, edges, showDependencies, selection, onSelect, controller }:
+export function ArchitectureGraph({ runId, nodes, edges, ariaLabel, showDependencies, selection, onSelect, controller }:
   ArchitectureGraphProps & { controller: IslandController }) {
   const t = useT();
   const prefix = useMarkerPrefix();
@@ -99,11 +99,12 @@ export function ArchitectureGraph({ runId, nodes, edges, showDependencies, selec
         points: current.routes.get(edge.id) ?? [],
         tone, markerId: prefix + "-" + tone,
         lineage: relatedEdges.size > 0 && !focused ? "dim" : undefined,
+        attrs: edge.conditional ? { conditional: "true" } : undefined,
       },
     };
   }) : [];
   return <GraphCanvas graph="architecture" layout={current}
     height={frameHeight(current?.height ?? 0, 280, 480)} minFitZoom={0.56}
-    ariaLabel={t("模块与接口关系图")} nodes={moduleNodes} edges={dependencyEdges}
+    ariaLabel={ariaLabel ?? t("模块与接口关系图")} nodes={moduleNodes} edges={dependencyEdges}
     nodeTypes={moduleTypes} edgeTypes={dependencyTypes} markerPrefix={prefix} controller={controller} />;
 }
