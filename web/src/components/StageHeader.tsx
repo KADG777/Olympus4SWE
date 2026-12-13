@@ -3,6 +3,7 @@ import { Fragment } from "react";
 import { localized, useT } from "../i18n";
 import type { Workbench, WorkbenchState } from "../state/workbench";
 import { statusMeta, VIEWS, type View } from "../lib/labels";
+import { highlightProgress } from "../lib/readingPosition";
 import { Badge, StatCells } from "./ui";
 
 const VIEW_LABELS: Record<View, string> = localized({
@@ -13,20 +14,47 @@ const VIEW_LABELS: Record<View, string> = localized({
   events: "事件浏览",
 });
 
-const STAGE_GLYPHS: Record<string, string> = { done: "✓", active: "▶", blocked: "✕", skipped: "—" };
-
-/**
- * The backend ships these stage labels as Chinese literals
- * (`projection._build_stage_pipeline`). Map by the stable stage id so the English
- * locale reads in English, and fall back to whatever the backend sent.
- */
-const STAGE_LABEL_SOURCES: Record<string, string> = {
-  align: "要求",
-  design: "设计",
-  plan: "分解",
-  execute: "执行",
-  verify: "验收",
+const STAGE_STATUS: Record<string, string> = {
+  done: "✓ 已完成", active: "▶ 运行中", blocked: "✕ 中断/阻塞", skipped: "— 已跳过",
 };
+
+// Prometheus' torch, Athena's temple, a branching thread, Hephaestus' hammer and Argus' eye.
+const STAGES: Record<string, { label: string; icon: string; view: View; target: string }> = {
+  align: {
+    label: "需求", view: "design", target: "run-spec-detail",
+    icon: "M12 2c0 4-5 5-5 8a5 5 0 0 0 10 0V7l-2 2c1-3-1-6-3-7ZM6 15h12m-9 0 2 7h2l2-7",
+  },
+  design: {
+    label: "设计", view: "design", target: "run-design-detail",
+    icon: "M2 8l10-5 10 5H2ZM5 11v7m5-7v7m4-7v7m5-7v7M3 21h18",
+  },
+  plan: {
+    label: "编排", view: "topology", target: "topology-title",
+    icon: "M2 9h6v6H2zM16 3h6v6h-6zM16 15h6v6h-6zM8 12h4m4-6h-4v12h4",
+  },
+  execute: {
+    label: "执行", view: "waterfall", target: "waterfall-title",
+    icon: "m9 5 4-3 9 9-4 4-3-3L6 21a2 2 0 0 1-3-3l9-9z",
+  },
+  verify: {
+    label: "验收", view: "topology", target: "delivery-title",
+    icon: "M2 12Q12-3 22 12 12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z",
+  },
+};
+
+function focusStage(target: HTMLElement) {
+  const heading = target.querySelector<HTMLElement>("h2, h3") ?? target;
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+  const stage = document.getElementById("stage");
+  const header = stage?.querySelector(".stage-head");
+  if (stage && header && getComputedStyle(header).position === "sticky") {
+    stage.scrollBy({ top: target.getBoundingClientRect().top - header.getBoundingClientRect().bottom - 12 });
+  } else {
+    target.scrollIntoView({ block: "start" });
+  }
+  highlightProgress(heading);
+}
 
 export function StageHeader({ workbench, state, onReplay }: {
   workbench: Workbench; state: WorkbenchState; onReplay: () => void;
@@ -43,6 +71,37 @@ export function StageHeader({ workbench, state, onReplay }: {
   const canReopen = Boolean(projection && projection.status === "completed");
   const hasFailedDeliveryCriteria = (projection?.delivery_acceptance?.counts.failed ?? 0) > 0;
   const stages = projection?.stage_pipeline || [];
+
+  function jumpToStage(id: string, status: string) {
+    const destination = STAGES[id];
+    if (!projection || projection.run_id !== state.runId || !destination) return;
+    if (status === "skipped") {
+      workbench.toast(t("此运行已跳过{stage}阶段。", { stage: t(destination.label) }));
+      return;
+    }
+    const showInput = id === "align" && !projection.spec;
+    if (id === "plan" && projection.plan?.content_hash) {
+      workbench.openTaskGraph(projection.plan.content_hash);
+    } else {
+      workbench.setView(showInput ? "topology" : destination.view);
+    }
+    // setView commits synchronously. Only focus content visible for this run.
+    const target = document.getElementById(showInput ? "intent-card" : destination.target);
+    if (target?.getClientRects().length) {
+      focusStage(target);
+      return;
+    }
+    if (id === "design") {
+      const design = document.getElementById("design-title");
+      if (design) focusStage(design);
+      return;
+    }
+    const phase = document.querySelector<HTMLElement>(`#workflow-graph [data-stage-id="${id}"]`);
+    const fallback = phase ?? document.getElementById("run-progress-title");
+    if (fallback) focusStage(fallback);
+    workbench.toast(t("当前还没有{stage}阶段的产物。", { stage: t(destination.label) }));
+  }
+
   return (
     <header className="stage-head">
       <div className="stage-title-row">
@@ -115,14 +174,23 @@ export function StageHeader({ workbench, state, onReplay }: {
       <div className="stage-bar-row">
         <nav className="stage-pipeline" id="stage-pipeline" aria-label={t("阶段进度")}>
           {stages.map((stage, index) => {
-            const source = stage.id ? STAGE_LABEL_SOURCES[stage.id] : undefined;
-            const label = source ? t(source) : stage.label;
+            const destination = STAGES[stage.id];
+            const label = destination ? t(destination.label) : stage.label;
+            const status = t(STAGE_STATUS[stage.status] ?? "◷ 等待");
             return (
               <Fragment key={stage.id || index}>
-                <span className="stage-step" data-status={stage.status}>
-                  {`${STAGE_GLYPHS[stage.status] || "◷"} ${label}`}
-                </span>
-                {index < stages.length - 1 ? <span className="stage-step-arrow">→</span> : null}
+                <button type="button" className="stage-step" data-status={stage.status}
+                  disabled={!destination || projection?.run_id !== state.runId}
+                  title={`${label} · ${status}`} aria-label={`${label} · ${status}`}
+                  onClick={() => jumpToStage(stage.id, stage.status)}>
+                  {destination && <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"
+                    fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                    <path d={destination.icon} />
+                  </svg>}
+                  {label}
+                  <span className="stage-step-status" aria-hidden="true">{status[0]}</span>
+                </button>
+                {index < stages.length - 1 ? <span className="stage-step-arrow" aria-hidden="true">→</span> : null}
               </Fragment>
             );
           })}
