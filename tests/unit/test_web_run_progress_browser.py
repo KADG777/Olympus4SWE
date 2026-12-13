@@ -1431,6 +1431,48 @@ def _save_architecture_graph_fixture(store):
     return run_id, design
 
 
+@pytest.mark.parametrize("width", [1440, 320])
+def test_stage_navigation_focuses_visible_output_without_writes(workbench, browser, width):
+    store, campus, url = workbench
+    run_id, _ = _save_architecture_graph_fixture(store)
+    page = browser.new_page(viewport={"width": width, "height": 860})
+    expect = playwright.expect
+    writes = []
+    page.on("request", lambda request: writes.append(request.method)
+            if request.url.startswith(f"{url}/api/") and request.method != "GET" else None)
+    page.goto(f"{url}/?run={run_id}&lang=zh#events")
+    stages = page.get_by_role("navigation", name="阶段进度")
+    expect(stages.get_by_role("button")).to_have_count(5)
+    assert stages.get_by_role("button").evaluate_all(
+        "buttons => new Set(buttons.map(button => button.offsetTop)).size === 1"
+    )
+    for label, view, selector in [
+        ("需求", "design", "#run-spec-detail > .card-head h3"),
+        ("设计", "design", "#run-design-detail > .card-head h3"),
+        ("编排", "topology", "#topology-title"),
+        ("执行", "waterfall", "#waterfall-title"),
+        ("验收", "topology", "#delivery-title"),
+    ]:
+        button = stages.get_by_role("button", name=label)
+        button.focus()
+        button.press("Enter")
+        heading = page.locator(selector)
+        expect(heading).to_be_focused()
+        expect(heading).to_be_in_viewport()
+        assert page.url.endswith(f"#{view}")
+        assert heading.evaluate("""el => {
+            const header = document.querySelector('.stage-head');
+            return el.getBoundingClientRect().top >= header.getBoundingClientRect().bottom - 1;
+        }""")
+    page.goto(f"{url}/?run={campus}&lang=en#topology")
+    page.locator("#stage-pipeline").get_by_role("button", name="Design").click()
+    expect(page.locator("#design-title")).to_be_focused()
+    expect(page.locator("#design-body").get_by_role("status")).to_contain_text(
+        "This run has no saved DesignSpec.",
+    )
+    assert not writes
+
+
 def test_board_compares_only_selected_runs_and_opens_recorded_evidence(workbench, browser):
     store, _, url = workbench
     first = store.create_run(title="Repaired reservation", workflow_name="full_sdlc_tdd")
@@ -1937,6 +1979,9 @@ def test_plan_review_explains_export_batches_and_opens_evidence(export_plan, bro
 
     graph = page.get_by_role("heading", name="任务依赖图")
     expect(graph).to_be_hidden()
+    page.locator("#stage-pipeline").get_by_role("button", name="编排").click()
+    expect(graph).to_be_focused()
+    expect(review).to_be_visible()
     expect(review.locator("pre")).to_be_hidden()
     deps.get_by_role("button", name="定位 影响交付的依赖").click()
     expect(review.get_by_text("/tasks/0/depends_on/0", exact=True)).to_be_focused()

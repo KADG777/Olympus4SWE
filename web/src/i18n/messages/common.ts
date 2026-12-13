@@ -178,6 +178,10 @@ export const EN: Record<string, string> = {
 
   // stage pipeline labels sent by the backend (`projection._build_stage_pipeline`)
   "要求": "Requirements",
+  "需求": "Requirements",
+  "编排": "Plan",
+  "此运行已跳过{stage}阶段。": "This run skipped the {stage} stage.",
+  "当前还没有{stage}阶段的产物。": "No output is available for the {stage} stage yet.",
   "设计": "Design",
   "分解": "Plan",
   "执行": "Execute",
