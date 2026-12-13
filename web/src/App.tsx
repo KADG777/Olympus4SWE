@@ -4,6 +4,7 @@ import { useBoardStream } from "./api/useBoardStream";
 import { useRunStream } from "./api/useRunStream";
 import { HitlDialog, NewRunDialog, Toast } from "./components/Dialogs";
 import { EventBrowser } from "./components/EventBrowser";
+import { ExecutionAnalysis } from "./components/ExecutionAnalysis";
 import { CollaborationView } from "./components/CollaborationView";
 import { DeliberationPanel } from "./components/DeliberationPanel";
 import { HitlBanner } from "./components/HitlBanner";
@@ -153,6 +154,10 @@ export function App({ workbench }: { workbench: Workbench }) {
               <CollaborationView key={projection.run_id} projection={projection} workbench={workbench} />
             )}
             <WaterfallView state={state} workbench={workbench} onReplay={openReplay} />
+            {state.view === "analysis" && projection && (
+              <ExecutionAnalysis key={projection.run_id} run={projection} runs={state.allRuns}
+                onEvidence={openCompareEvidence} workbench={workbench} />
+            )}
             {state.view === "events" && projection && (
               <EventBrowser key={`${projection.run_id}:${eventSeq ?? ""}`} projection={projection}
                 workbench={workbench} onReplay={openReplay} initialSeq={eventSeq} />

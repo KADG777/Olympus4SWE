@@ -13,6 +13,7 @@ export type ComparisonHistory = {
   retry: EventCount;
   rejection: EventCount;
   deliverySeq?: number;
+  product?: { seq: number; passed: boolean };
 };
 
 export function isTerminalRun(status: string) {
@@ -54,6 +55,11 @@ export function comparisonHistory(events: readonly RunEvent[], projection: RunPr
         break;
       case "delivery.checks_completed":
         summary.deliverySeq = event.event_seq;
+        break;
+      case "product.verified":
+        summary.product = typeof payload.passed === "boolean"
+          ? { seq: event.event_seq, passed: payload.passed } : undefined;
+        break;
     }
   }
   return summary;
