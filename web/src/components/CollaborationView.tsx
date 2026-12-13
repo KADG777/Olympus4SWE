@@ -8,6 +8,7 @@ import { publicEvidenceSummary } from "../lib/evidenceId";
 import { formatDurationMs, statusMeta, type Variant } from "../lib/labels";
 import type { Workbench } from "../state/workbench";
 import { Olympian } from "./Olympian";
+import { DecisionCenter, focusResolution } from "./DecisionCenter";
 import { Badge, Notice } from "./ui";
 import "../styles/collaboration.css";
 
@@ -177,6 +178,7 @@ export function CollaborationView({ projection: run, workbench }: { projection: 
   const t = useT();
   const { history, failed, loading, retry } = useRunEventHistory(run.run_id, run.latest_event_seq, true, collaborationEvent);
   const [selection, select] = useState<Selection | null>(null);
+  const [decisions, setDecisions] = useState(false);
   const initial = useRef<number | null>(null);
   const last = useRef<MapData | null>(null);
   const ready = history?.through === run.latest_event_seq;
@@ -213,23 +215,26 @@ export function CollaborationView({ projection: run, workbench }: { projection: 
   const waiting = run.status === "awaiting_human" && (run.hitl_banner || Object.keys(run.approval_reviews ?? {}).length);
   return <section className="view coop" data-pane="collaboration" aria-labelledby="coop-title">
     <header className="view-head">
-      <h2 className="view-title" id="coop-title">{t("智能体协作地图")}</h2>
+      <div className="coop-tags">
+        <h2 className="view-title" id="coop-title">{t("智能体协作地图")}</h2>
+        <div className="architecture-switch">
+          <button type="button" className="btn" aria-pressed={!decisions}
+            onClick={() => setDecisions(false)}>{t("协作关系")}</button>
+          <button type="button" className="btn" aria-pressed={decisions}
+            onClick={() => setDecisions(true)}>{t("升级与决策")}</button>
+        </div>
+      </div>
       <div className="view-head-meta">
-        {waiting ? <button type="button" className="btn coop-wait" onClick={() => {
-          const banner = document.getElementById("hitl-banner");
-          const target = banner?.querySelector<HTMLElement>("[data-review-action] h3") ?? banner;
-          if (!target) return;
-          target.tabIndex = -1;
-          target.focus({ preventScroll: true });
-          target.scrollIntoView({ block: "center" });
-        }}>{t("待人工处理")} ↗</button> : null}
+        {!decisions && waiting ? <button type="button" className="btn coop-wait"
+          onClick={focusResolution}>{t("待人工处理")} ↗</button> : null}
         {data.peak > 0 && <Badge>{t("已观测峰值并行")} {data.peak}</Badge>}
         {history && <Badge>{t("已读取至事件 #{n}", { n: history.through })}</Badge>}
       </div>
     </header>
     {loading && <p role="status">{t("正在读取完整历史…")}</p>}
     {failed && <Notice level="warn">{t("未能读取完整历史。")} <button type="button" className="btn" onClick={retry}>{t("重试")}</button></Notice>}
-    {(fresh || last.current) && (participants.length || items.length ? <>
+    {decisions ? <DecisionCenter run={run} workbench={workbench} rows={ready ? history?.rows : undefined} /> :
+      (fresh || last.current) && (participants.length || items.length ? <>
       <p className="view-note">{t("点选角色或任务查看证据。连线表示事件记录中的参与关系，同一角色的调用合并统计。")}</p>
       {missing.length > 0 && <div className="coop-tags coop-quiet">
         <small>{t("本次未记录参与")}</small>

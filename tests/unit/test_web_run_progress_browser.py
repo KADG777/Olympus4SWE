@@ -2075,6 +2075,98 @@ def test_execution_analysis_missing_intervals_and_history_retry(workbench, brows
     assert panel.evaluate("el => el.scrollWidth <= el.clientWidth")
 
 
+def test_decision_center_separates_approval_from_escalation(workbench, browser):
+    from olympus.core.global_contracts import EscalationPacket
+
+    _, run_id, url = workbench
+    page = browser.new_page(viewport={"width": 375, "height": 850})
+    writes = []
+    page.on("request", lambda req: writes.append(req.method) if req.method != "GET" else None)
+    page.goto(f"{url}/?run={run_id}&lang=zh#collaboration")
+    page.get_by_role("button", name="升级与决策").click()
+    panel = page.locator(".decisions")
+    expect = playwright.expect
+    expect(panel.locator(".decision-now")).to_contain_text("T03-R1")
+    expect(panel.locator(".decision-trail button")).to_have_count(1)
+    expect(panel.locator(".decision-trail")).to_contain_text("任务执行受阻")
+    panel.get_by_role("button", name="定位处理入口").click()
+    expect(page.locator("#hitl-banner")).to_be_focused()
+    panel.get_by_role("button", name=re.compile("^审批 ·")).click()
+    expect(panel.locator(".decision-log")).to_contain_text("zeus")
+    panel.locator(".escalation-roles").get_by_role("button", name="Hermes").click()
+    expect(panel.locator(".decision-log")).to_contain_text("当前范围没有处置记录")
+    panel.locator(".escalation-roles").get_by_role("button", name="Zeus").click()
+    expect(panel.locator(".decision-log .coop-event")).to_have_count(2)
+    expect(panel.locator(".escalation-ticket")).to_have_count(0)
+    packet = EscalationPacket(
+        delegation_id="test", zeus_thread_id="test", run_id=run_id, status="awaiting_user",
+        scope="user_inbox", risk_tier="high", category="blocked", question_summary="请确认修复范围",
+        ruling_payload={"text": "hidden-payload"},
+    ).model_dump(mode="json")
+
+    def load(data):
+        panel.locator('input[type="file"]').set_input_files({
+            "name": "packet.json", "mimeType": "application/json",
+            "buffer": json.dumps(data).encode(),
+        })
+
+    for invalid in (
+        [packet, packet], {**packet, "run_id": "other"}, {**packet, "scope": "zeus_internal"},
+    ):
+        load(invalid)
+        expect(panel.get_by_role("alert")).to_be_visible()
+        expect(panel.locator(".escalation-ticket")).to_have_count(0)
+    load(packet)
+    expect(panel.locator(".escalation-ticket")).to_contain_text("请确认修复范围")
+    expect(panel.locator('[data-active="true"]')).to_contain_text("人工")
+    expect(panel).not_to_contain_text("hidden-payload")
+    assert panel.evaluate("el => el.scrollWidth <= el.clientWidth")
+    load([{**packet, "scope": "zeus_internal", "status": "bounced_hermes", "risk_tier": "medium",
+           "question_summary": "sk-hidden-summary"},
+          {**packet, "escalation_id": "esc-11223344aabb", "status": "applied",
+           "resolution_source": "user"}])
+    expect(panel.locator('[data-active="true"]')).to_contain_text("Hermes")
+    expect(panel).not_to_contain_text("hidden-summary")
+    panel.get_by_role("combobox", name="选择升级工单").select_option("1")
+    expect(panel.locator(".escalation-ticket")).to_contain_text("裁决已应用")
+    expect(panel.locator('[data-active="true"]')).to_have_count(0)
+    panel.get_by_role("button", name="清除快照").click()
+    expect(panel.locator(".escalation-ticket")).to_have_count(0)
+    panel.get_by_role("button", name="查看任务产物").click()
+    expect(page.locator('#dock [data-tab="artifacts"]')).to_have_attribute("aria-selected", "true")
+    assert not writes
+
+
+def test_decision_center_tracks_recovery_across_live_events(export_plan, browser):
+    store, run_id, url, plan = export_plan
+
+    def emit(kind, **payload):
+        return store.append_event(
+            run_id=run_id, stage="verify", actor="chronos", event_type=kind, payload=payload,
+        ).event_seq
+
+    emit("task.blocked", task_id="AUTH", attempt=1)
+    store.save_plan(run_id, plan.model_copy(update={"version": 2}))
+    emit("task.accepted", task_id="AUTH", attempt=2)
+    emit("review.verdict_recorded", task_id="post-dag", passed=False, summary="Check failed")
+    page = browser.new_page(viewport={"width": 1440, "height": 960})
+    page.goto(f"{url}/?run={run_id}&lang=en#collaboration")
+    page.get_by_role("button", name="Escalations & decisions").click()
+    panel = page.locator(".decisions")
+    expect = playwright.expect
+    expect(panel.locator(".decision-log")).to_contain_text("Earlier plan")
+    expect(panel.locator(".decision-log .coop-event").filter(has_text="AUTH")).to_have_count(1)
+    expect(panel.locator(".decision-trail button")).to_have_count(1)
+    emit("post_dag.repair_applied")
+    emit("product.verified", passed=True)
+    final = emit("review.verdict_recorded", task_id="post-dag", passed=True)
+    trail = panel.locator(".decision-trail button")
+    expect(trail).to_have_count(4, timeout=10000)
+    expect(trail.last).to_contain_text(f"#{final}")
+    trail.last.click()
+    expect(page).to_have_url(re.compile(rf"event={final}#events$"))
+
+
 def test_collaboration_uses_linked_events_and_opens_evidence(export_plan, browser):
     store, run_id, url, plan = export_plan
 
