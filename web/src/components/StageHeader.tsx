@@ -10,6 +10,7 @@ const VIEW_LABELS: Record<View, string> = localized({
   topology: "工作流",
   design: "架构规格",
   matrix: "追踪矩阵",
+  collaboration: "协作视图",
   waterfall: "执行瀑布",
   events: "事件浏览",
 });
