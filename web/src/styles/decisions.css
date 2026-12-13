@@ -1,0 +1,122 @@
+.decisions {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-4);
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.decision-now, .decision-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: var(--space-4);
+  align-items: start;
+}
+.decision-now {
+  background: var(--surface-paper);
+  border: 1px solid var(--rule);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+  align-items: center;
+  font-size: var(--text-sm);
+}
+.decision-now[data-blocked="true"] { border-inline-start-color: var(--bad); }
+.decision-now > .coop-tags { justify-content: end; }
+.decision-trail {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding-block-start: var(--space-3);
+  border-block-start: 1px solid var(--rule);
+}
+.decision-trail .btn {
+  display: grid;
+  gap: 2px;
+  height: auto;
+  padding-block: var(--space-2);
+  white-space: normal;
+  min-width: 0;
+  font-size: var(--text-sm);
+  border-block-start: 2px solid var(--live);
+}
+.decision-trail .btn[data-failure="true"] { color: var(--bad); border-block-start-color: var(--bad); }
+.decision-now p, .escalation p { margin: 0; }
+.decision-now > div:first-child, .escalation-ticket {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.decision-grid .coop-detail { min-width: 0; flex-wrap: nowrap; }
+.decision-grid .coop-tags .btn, .coop .architecture-switch .btn { padding-inline: var(--space-2); }
+.decision-log .btn[aria-pressed="true"] {
+  color: var(--accent-fg);
+  border-color: var(--accent);
+}
+.decision-log .coop-event {
+  position: relative;
+  margin-inline-start: var(--space-4);
+  padding-inline: var(--space-3);
+}
+.decision-log .coop-event::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: calc(0px - var(--space-3));
+  inset-block: calc(0px - var(--space-2));
+  border-inline-start: 1px solid var(--rule-hard);
+}
+.decision-log .coop-event::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: calc(-3px - var(--space-3));
+  width: 7px;
+  height: 7px;
+  border-radius: var(--shape-circle);
+  background: var(--rule-hard);
+}
+.decision-log .coop-event[data-rejected="true"]::after { background: var(--bad); }
+.decision-log .coop-event span { min-width: 0; }
+.escalation { font-size: var(--text-sm); }
+.escalation-roles > button {
+  font: inherit;
+  color: inherit;
+  text-align: start;
+  cursor: pointer;
+  width: 100%;
+  background: transparent;
+  border: 1px solid transparent;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2);
+  border-radius: var(--radius);
+}
+.escalation-roles > button:is(:hover, [aria-pressed="true"]) {
+  border-color: var(--accent);
+  background: var(--surface-raised);
+}
+.escalation-roles > button[data-active="true"] {
+  background: var(--surface-bg);
+  outline: 1px solid var(--warn);
+}
+.escalation-roles .olympian { width: 46px; height: 46px; }
+.escalation-roles > button:first-child .olympian { color: var(--live); }
+.escalation-roles > button:last-child .olympian { color: var(--ok); }
+.escalation-roles small { display: block; }
+.escalation-roles small:last-child { color: var(--accent-fg); }
+@media (prefers-reduced-motion: no-preference) {
+  .escalation-roles button:hover .olympian-head { animation: coop-nod .6s ease; }
+}
+.escalation-roles strong { margin-inline-end: var(--space-2); }
+.escalation-ticket, .escalation .view-note {
+  padding: var(--space-3);
+  background: var(--surface-bg);
+  border-radius: var(--radius);
+}
+.escalation-ticket select { width: 100%; min-width: 0; }
+.escalation [role="alert"] { color: var(--bad); }
+@container (max-width: 760px) {
+  .decision-grid, .decision-now { grid-template-columns: minmax(0, 1fr); }
+  .decision-now > .coop-tags { justify-content: start; }
+}
