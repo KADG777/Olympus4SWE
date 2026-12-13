@@ -1994,6 +1994,87 @@ def export_plan(workbench):
     return store, run_id, url, plan
 
 
+def test_execution_analysis_pairs_attempts_and_links_only_safe_evidence(workbench, browser):
+    store, _, url = workbench
+    run_id = store.create_run(title="Retry analysis", workflow_name="full_sdlc_tdd")
+    second = store.create_run(title="Earlier run", workflow_name="product_blueprint")
+    anchor = datetime(2026, 1, 1, tzinfo=UTC)
+    revision = store.get_run(run_id)["state_revision"]
+
+    def record(kind, seconds, task, **payload):
+        with sqlite3.connect(store.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            event = store.append_event_in_tx(
+                conn, run_id=run_id, stage="budget" if kind == "budget.settled" else "orchestrate",
+                actor=f"hephaestus:{task}", event_type=kind, state_revision=revision,
+                payload=payload if kind == "budget.settled" else {"task_id": task, **payload},
+            )
+            conn.execute(
+                "UPDATE events SET created_at = ? WHERE run_id = ? AND event_seq = ?",
+                ((anchor + timedelta(seconds=seconds)).isoformat(), run_id, event.event_seq),
+            )
+            return event.event_seq
+
+    record("task.leased", 0, "T1", attempt=1, lease_generation=1)
+    record("task.leased", 1, "T2", attempt=1, lease_generation=1)
+    record("budget.settled", 1, "T2", input_tokens=120, output_tokens=10)
+    record("task.blocked", 2, "T1", lease_generation=1)
+    record("task.retried_by_human", 2, "T1", hint="sk-hidden-hint")
+    record("task.leased", 2, "T1", attempt=2, lease_generation=2)
+    record("budget.settled", 2, "T1", input_tokens=8, output_tokens=4,
+           cache_read_tokens=2, cache_write_tokens=1, reasoning_tokens=2)
+    record("agent.tool_finished", 2, "T1", tool="grep", status="error", arguments="sk-hidden")
+    error = record("agent.tool_finished", 2, "T1", tool="grep", status="error")
+    record("agent.tool_finished", 2, "T1", tool="sk-hidden-tool", status="unknown")
+    record("task.verifying", 3, "T2", lease_generation=1)
+    record("task.verifying", 4, "T1", lease_generation=2)
+    record("task.accepted", 5, "T1", lease_generation=2)
+    record("product.verified", 6, "T1", passed=False)
+    product = record("product.verified", 7, "T1", passed=True)
+
+    page = browser.new_page(viewport={"width": 1440, "height": 950})
+    writes = []
+    page.on("request", lambda req: writes.append(req.method)
+            if req.url.startswith(f"{url}/api/") and req.method != "GET" else None)
+    page.goto(f"{url}/?run={run_id}&lang=zh")
+    page.get_by_role("link", name="执行分析").click()
+    panel = page.get_by_role("region", name="执行分析")
+    expect = playwright.expect
+    expect(panel).to_contain_text("首次并行 +1.0 s")
+    expect(panel).to_contain_text("并行时间占比 50%")
+    expect(panel.locator(".analysis-attempt")).to_contain_text("人工重试")
+    expect(panel.locator(".analysis-attempt")).to_contain_text("2.0 s · 15 Token")
+    expect(panel.locator(".analysis-attempt")).to_contain_text("任务已验收")
+    expect(panel).not_to_contain_text("sk-hidden")
+    first = panel.locator("button.analysis-row").first
+    expect(first).to_contain_text("4.0 s")
+    panel.get_by_role("button", name="Token", exact=True).click()
+    expect(first).to_contain_text("T2")
+    first.click()
+    expect(panel.locator("h3", has_text="T2")).to_be_visible()
+    panel.get_by_role("combobox").select_option(second)
+    panel.get_by_role("button", name="运行对比").click()
+    expect(page.locator("#run-compare-dialog")).to_contain_text("Earlier run")
+    expect(page.locator("#run-compare-dialog")).to_contain_text("产品实机验证通过")
+    expect(page.locator("#run-compare-dialog")).to_contain_text(f"#{product}")
+    page.get_by_role("button", name="返回执行分析").click()
+    panel.locator("summary", has_text="查看异常事件").click()
+    panel.get_by_role("button", name=f"#{error} ↗", exact=True).click()
+    expect(page).to_have_url(re.compile(rf"event={error}#events$"))
+    assert not writes
+
+
+def test_execution_analysis_missing_intervals_and_history_retry(workbench, browser):
+    _, run_id, url = workbench
+    page = browser.new_page(viewport={"width": 375, "height": 850})
+    page.route("**/events?after_seq=0", lambda route: route.abort(), times=1)
+    page.goto(f"{url}/?run={run_id}&lang=en#analysis")
+    panel = page.get_by_role("region", name="Execution analysis")
+    panel.get_by_role("button", name="Retry", exact=True).click()
+    playwright.expect(panel).to_contain_text("No complete intervals")
+    assert panel.evaluate("el => el.scrollWidth <= el.clientWidth")
+
+
 def test_collaboration_uses_linked_events_and_opens_evidence(export_plan, browser):
     store, run_id, url, plan = export_plan
 

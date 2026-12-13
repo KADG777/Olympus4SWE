@@ -11,6 +11,7 @@ import "../styles/run-comparison.css";
 
 const rows = [
   "运行耗时", "已结算调用", "总 Token", "缓存命中率", "已启动的任务重试", "逃生舱拦截", "已通过的交付标准",
+  "最近实机验证记录",
 ] as const;
 
 type ComparisonColumn = {
@@ -29,7 +30,8 @@ function elapsedLabel(ms: number) {
   return hours ? `${hours} h ${minutes % 60} min` : `${minutes} min ${Math.floor(ms / 1000) % 60} s`;
 }
 
-export function RunComparison({ runs, onClose, onEvidence }: {
+export function RunComparison({ runs, onClose, onEvidence, returnLabel }: {
+  returnLabel?: string;
   runs: readonly RunSummary[];
   onClose: () => void;
   onEvidence: (runId: string, evidence: RunEvidence) => void;
@@ -105,9 +107,15 @@ export function RunComparison({ runs, onClose, onEvidence }: {
       countEvents(history?.retry),
       countEvents(history?.rejection),
       counts && total > 0 ? {
-        value: `${number.format(counts.passed)} / ${number.format(total)} · ${percent.format(counts.passed / total)}`,
+        value: counts.unverified === total ? t("未验证")
+          : `${number.format(counts.passed)} / ${number.format(total)} · ${percent.format(counts.passed / total)}`,
         note: counts.unverified ? t("{count} 项未验证", { count: counts.unverified }) : undefined,
         evidence: history?.deliverySeq ? { view: "events", seq: history.deliverySeq } : { view: "delivery" },
+      } : undefined,
+      history?.product ? {
+        value: t(history.product.passed ? "产品实机验证通过" : "产品实机验证未通过"),
+        note: "#" + history.product.seq,
+        evidence: { view: "events", seq: history.product.seq },
       } : undefined,
     ];
   }
@@ -119,7 +127,7 @@ export function RunComparison({ runs, onClose, onEvidence }: {
         <h2 id="run-compare-title" className="dialog-title">{t("运行对比")}</h2>
         <p className="dialog-desc">{t("耗时包含等待。比较效率前，请核对工作流、需求范围和完成状态。")}</p>
       </div>
-      <form method="dialog"><button type="submit" className="btn">{t("返回看板")}</button></form>
+      <form method="dialog"><button type="submit" className="btn">{returnLabel ?? t("返回看板")}</button></form>
     </header>
     <div className="compare-scroll scroller" tabIndex={0} role="region" aria-label={t("运行指标对照")}>
       <table className="compare-table" aria-label={t("运行指标对照")}

@@ -15,15 +15,21 @@ function count(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
+export function settledTokens(event: RunEvent) {
+  const p = event.payload ?? {};
+  if (event.event_type !== "budget.settled" || p.unknown === true) return;
+  const amounts = [p.input_tokens, p.output_tokens, p.cache_read_tokens ?? 0, p.cache_write_tokens ?? 0].map(count);
+  // Reasoning is already part of output.
+  if (amounts.every(n => n !== undefined)) return amounts.reduce((sum, n) => sum + n, 0);
+}
+
 // Retain only public identifiers, typed measures and the reference needed for version matching.
 export function collaborationEvent(event: RunEvent) {
   const { record, label, category } = eventEvidence(event);
   const p = event.payload ?? {};
   const type = record.event_type;
   const hash = type === "approval.recorded" ? p.target_hash : p.content_hash;
-  const amounts = [p.input_tokens, p.output_tokens, p.cache_read_tokens, p.cache_write_tokens].map(count);
-  const tokens = type === "budget.settled" && p.unknown !== true && amounts.slice(0, 2).every(n => n !== undefined)
-    ? amounts.reduce<number>((sum, value) => sum + (value ?? 0), 0) : undefined;
+  const tokens = settledTokens(event);
   return {
     ...record, label, category, tokens, time: timelineEvent(event),
     hash: typeof hash === "string" ? hash : undefined,
