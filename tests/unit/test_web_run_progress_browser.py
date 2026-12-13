@@ -133,6 +133,44 @@ def test_builtin_workflow_previews_follow_declared_routes(workbench, browser):
     expect(dialog.get_by_text("计划确认", exact=True).first).to_be_visible()
 
 
+def test_compare_catalog_workflows_on_mobile(workbench, browser):
+    _, run_id, url = workbench
+    workflows = httpx.get(f"{url}/api/workflows").json()["workflows"]
+    page = browser.new_page(viewport={"width": 375, "height": 852})
+    expect = playwright.expect
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    page.get_by_role("button", name="返回 Oracle Board").click()
+    page.get_by_role("button", name="工作流库", exact=True).click()
+    dialog = page.locator("#workflow-library-dialog")
+    dialog.get_by_label("预览工作流").select_option("full_sdlc_tdd")
+    dialog.get_by_role("button", name="工作流对照").click()
+    table = dialog.get_by_role("table", name="工作流对照")
+    left, right = table.get_by_label("左侧工作流"), table.get_by_label("右侧工作流")
+    expect(left).to_have_value("full_sdlc_tdd")
+    expect(right).to_have_value("product_blueprint")
+    expect(right.locator('option[value="full_sdlc_tdd"]')).to_be_disabled()
+    expect(table.locator("tbody tr")).to_have_count(8)
+    expect(table).to_contain_text("仅规划，不改代码")
+    expect(table.get_by_role("button", name="用于本次任务")).to_have_count(0)
+    differences = dialog.get_by_role("checkbox", name="只看差异")
+    differences.check()
+    expect(table.locator("tbody tr")).to_have_count(6)
+    expect(table.get_by_role("rowheader", name="人工审批")).to_have_count(0)
+    differences.uncheck()
+    for flow in workflows:
+        if flow["name"] == "full_sdlc_tdd":
+            continue
+        right.select_option(flow["name"])
+        expect(table.locator("thead code").last).to_have_text(flow["name"])
+        assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth")
+    right.select_option("investigate")
+    expect(table).to_contain_text("调查报告")
+    table.get_by_role("button", name="预览拓扑").last.click()
+    expect(dialog.get_by_label("预览工作流")).to_have_value("investigate")
+    expect(dialog.get_by_role("group", name="工作流拓扑图")).to_be_visible()
+    page.close()
+
+
 def test_design_view_links_workflow_nodes_when_design_is_missing(workbench, browser):
     _, run_id, url = workbench
     page = browser.new_page()

@@ -305,6 +305,11 @@ def test_workflow_library_does_not_override_issue_oracle(board_server, browser, 
     expect(preview).to_have_value(expected)
     preview.select_option("pstack_craft")
     library.get_by_role("combobox", name="定位工作流节点").select_option("architect")
+    library.get_by_role("button", name="工作流对照").click()
+    library.get_by_label("右侧工作流").select_option("investigate")
+    library.get_by_role("button", name="交换两侧").click()
+    expect(library.get_by_label("左侧工作流")).to_have_value("investigate")
+    expect(library.get_by_role("table")).to_contain_text("架构草图")
     library.get_by_role("button", name="关闭工作流库", exact=True).click()
 
     expect(library).to_be_hidden()
@@ -321,6 +326,103 @@ def test_workflow_library_does_not_override_issue_oracle(board_server, browser, 
     assert len(submissions) == 1
     assert submissions[0].get("workflow_name", "") == override
     assert store.get_run(started.value.json()["run_id"])["workflow_name"] == expected
+    page.close()
+
+
+def test_compare_workflows_requires_explicit_choice_and_submit(board_server, browser):
+    store, _, url = board_server
+    page = browser.new_page()
+    expect = playwright.expect
+    writes = []
+    page.on("request", lambda req: writes.append(req.url) if req.method == "POST" else None)
+    page.goto(f"{url}/?lang=zh")
+    page.locator("#btn-issue-oracle").click()
+    form = page.locator("#new-run-dialog")
+    summary = form.locator("#new-run-workflow-meta")
+    form.locator("#new-run-input").fill("只查搜索失败的原因，暂不改代码")
+    expect(summary.locator(".workflow-choice").first).to_contain_text("investigate")
+    expect(summary.locator(".oracle-workflow-name")).to_contain_text("full_sdlc_tdd")
+    expect(summary.get_by_role("alert")).to_contain_text("需求限制了代码写入")
+    expect(form.locator("#new-run-submit")).to_be_disabled()
+    expect(summary).to_contain_text("需求确认 · 架构确认 · 计划确认")
+    compare = summary.get_by_role("button", name="查看方案差异")
+    library = page.locator("#workflow-library-dialog")
+    compare.click()
+    expect(library.get_by_label("左侧工作流")).to_have_value("investigate")
+    expect(library.get_by_label("右侧工作流")).to_have_value("product_blueprint")
+    expect(library.get_by_role("table")).to_contain_text("无任务 DAG")
+    library.get_by_label("右侧工作流").select_option("full_sdlc_tdd")
+    library.get_by_role("button", name="用于本次任务").click()
+    expect(form.locator("#new-run-workflow")).to_have_value("investigate")
+    expect(summary).to_contain_text("采用手动指定")
+    summary.get_by_role("button", name="恢复默认").click()
+    expect(form.locator("#new-run-workflow")).to_have_value("")
+    form.locator("[data-scope-mode='spec_only']").click()
+    compare.click()
+    library.get_by_label("右侧工作流").select_option("full_sdlc_tdd")
+    expect(library).to_contain_text("请先选择执行工作区")
+    library.get_by_label("右侧工作流").select_option("pstack_hillclimb")
+    expect(library).to_contain_text("需另行提供基准配置")
+    expect(library.get_by_role("button", name="用于本次任务")).to_have_count(0)
+    library.get_by_role("button", name="关闭工作流库").click()
+    form.locator("[data-scope-mode='brownfield']").click()
+    summary.get_by_role("button", name="采用首选").click()
+    expect(form.locator("#new-run-submit")).to_be_enabled()
+    assert not writes
+    with page.expect_response(
+        lambda res: res.url == f"{url}/api/runs" and res.request.method == "POST"
+    ) as started:
+        form.locator("#new-run-submit").click()
+    assert started.value.ok, started.value.text()
+    assert store.get_run(started.value.json()["run_id"])["workflow_name"] == "investigate"
+    assert len(writes) == 1
+    page.close()
+
+
+def test_workflow_advice_compares_candidates_and_keeps_manual_choice(board_server, browser):
+    _, _, url = board_server
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    expect = playwright.expect
+    writes = []
+    page.on("request", lambda req: writes.append(req.url) if req.method == "POST" else None)
+    page.goto(f"{url}/?lang=zh")
+    page.locator("#btn-issue-oracle").click()
+    form = page.locator("#new-run-dialog")
+    summary = form.locator("#new-run-workflow-meta")
+    intent = form.locator("#new-run-input")
+    intent.fill("实现搜索接口，只查询已发布的文章")
+    expect(summary.locator(".workflow-choice").first).to_contain_text("full_sdlc_tdd")
+    expect(form.locator("#new-run-submit")).to_be_enabled()
+    intent.fill("先给社区网站设计架构，暂不编写代码")
+    expect(summary.locator(".workflow-choice").first).to_contain_text("product_blueprint")
+    expect(form.locator("#new-run-submit")).to_be_disabled()
+    intent.fill("我想开发一个支持图文发布、收藏、搜索和个人草稿的社区网站。")
+    choices = summary.locator(".workflow-choice code")
+    expect(choices).to_have_text(["full_sdlc_tdd", "product_blueprint"])
+    expect(summary).to_contain_text("多个业务模块")
+    expect(summary).to_contain_text("3 道关口")
+    expect(summary).to_contain_text("可能修改代码")
+    summary.get_by_role("button", name="采用备选").click()
+    expect(form.locator("#new-run-workflow")).to_have_value("product_blueprint")
+    expect(summary.locator("dl")).to_contain_text("仅规划，不改代码")
+    summary.get_by_role("button", name="查看方案差异").click()
+    library = page.locator("#workflow-library-dialog")
+    expect(library.get_by_label("左侧工作流")).to_have_value("full_sdlc_tdd")
+    expect(library.get_by_label("右侧工作流")).to_have_value("product_blueprint")
+    expect(library.locator("tfoot td").last).to_contain_text("当前选择")
+    library.get_by_role("button", name="关闭工作流库").click()
+    intent.fill("只做规划，先比较多方案的架构取舍")
+    expect(choices).to_have_text(["deliberative_blueprint", "product_blueprint"])
+    expect(form.locator("#new-run-workflow")).to_have_value("product_blueprint")
+    intent.fill("修复搜索页的异常")
+    expect(choices).to_have_text(["pstack_bugfix", "investigate"])
+    intent.fill("重构已有网站")
+    expect(choices).to_have_text(["pstack_craft", "product_blueprint"])
+    page.set_viewport_size({"width": 375, "height": 820})
+    assert form.evaluate("el => el.scrollWidth <= el.clientWidth")
+    intent.fill("")
+    expect(choices).to_have_count(0)
+    assert not writes
     page.close()
 
 
