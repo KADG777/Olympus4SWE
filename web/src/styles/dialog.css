@@ -76,10 +76,22 @@ dialog::backdrop {
   inline-size: min(640px, calc(100vw - 2 * var(--space-4)));
 }
 
-.oracle-modal-form {
+.oracle-modal-form, .oracle-request {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+}
+.oracle-request, .oracle-decision { min-inline-size: 0; }
+@media (min-width: 970px) {
+  #new-run-dialog { max-inline-size: calc(100vw - 2 * var(--space-4)); inline-size: min(1110px, 96vw); }
+  .oracle-modal-form {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    column-gap: var(--space-5);
+    align-items: start;
+  }
+  .oracle-modal-form > .oracle-modal-head { grid-column: 1 / -1; }
+  .oracle-decision { position: sticky; inset-block-start: 0; }
 }
 
 .oracle-modal-head {
@@ -175,7 +187,9 @@ dialog::backdrop {
 
 .oracle-workflow-summary {
   display: grid;
-  gap: var(--space-1);
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
   padding: var(--space-3);
   border: 1px solid var(--rule);
   border-radius: var(--radius);
@@ -186,6 +200,41 @@ dialog::backdrop {
 }
 
 .oracle-workflow-summary p { margin: 0; }
+.oracle-workflow-summary dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: var(--space-2) var(--space-3);
+  margin: 0;
+}
+.oracle-workflow-summary dt { color: var(--text-muted); }
+.oracle-workflow-summary dd { margin: 0; color: var(--text-ink); }
+.oracle-workflow-summary-head strong {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-base);
+}
+.oracle-workflow-summary-head .olympian { width: 36px; height: 36px; }
+.workflow-choice {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--surface-paper);
+  padding: var(--space-2) var(--space-3);
+}
+.workflow-choice[data-chosen="true"] { border-color: var(--ok); }
+.workflow-choice header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+  font-size: var(--text-sm);
+  color: var(--text-ink);
+}
+.workflow-choice code { color: var(--accent-fg); }
+.workflow-choice p { margin-block-start: var(--space-1); }
+.workflow-reason { font-size: var(--text-sm); }
+.workflow-warning { color: var(--bad); }
 
 .oracle-workflow-summary-head,
 .oracle-workflow-name {
@@ -210,8 +259,58 @@ dialog::backdrop {
 }
 .workflow-library-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
   margin-block-start: var(--space-3);
+}
+.workflow-library-body > .architecture-switch { justify-self: start; }
+.workflow-compare-bar, .workflow-compare-bar label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+.workflow-compare-bar { justify-content: space-between; }
+.workflow-compare-bar span { color: var(--text-muted); font-family: var(--face-mono); }
+.workflow-compare {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.workflow-compare :is(th, td) {
+  padding: var(--space-2) var(--space-3);
+  text-align: start;
+  vertical-align: middle;
+  border-block-end: 1px solid var(--rule);
+}
+.workflow-compare tr > :first-child { width: 16%; }
+.workflow-compare tr > :last-child { border-inline-start: 1px solid var(--rule); }
+.workflow-compare thead { background: var(--surface-sunk); }
+.workflow-compare th { font-weight: var(--font-weight-medium); }
+.workflow-compare [data-different="true"] th {
+  border-inline-start: 3px solid var(--accent);
+  color: var(--accent-fg);
+}
+.workflow-compare .field { width: 100%; min-width: 0; }
+.workflow-compare code, .workflow-compare small {
+  display: block;
+  margin-block-start: var(--space-1);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+.workflow-compare tfoot .btn { white-space: normal; margin: var(--space-1) var(--space-2) var(--space-1) 0; }
+@container (max-width: 580px) {
+  .workflow-compare { font-size: var(--text-xs); }
+  .workflow-compare tr > :first-child { width: 22%; padding-inline: var(--space-1); }
+  .workflow-compare :is(th, td) { padding: var(--space-2); }
+  .workflow-compare :is(.field, .btn) { font-size: var(--text-xs); padding-inline: var(--space-1); }
+}
+@media (max-width: 580px) {
+  #workflow-library-dialog[open] { padding: var(--space-3); }
 }
 .workflow-library-description {
   margin: 0;

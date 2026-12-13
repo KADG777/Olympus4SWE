@@ -7,7 +7,11 @@ import {
   WORKSPACE_MODE_LABELS,
 } from "../lib/labels";
 import { isValidSingleFolderSegment, joinDirPath, splitDirPath } from "../lib/paths";
-import { workflowExecutionNote, workflowOptionLabel } from "../lib/workflowCatalog";
+import {
+  workflowAdvice, workflowConstraint, workflowOptionLabel,
+} from "../lib/workflowCatalog";
+import { WorkflowAdvice } from "./WorkflowAdvice";
+import type { LibraryOptions } from "./WorkflowLibrary";
 import type { NewRunForm, Workbench, WorkbenchState } from "../state/workbench";
 import { DirectoryPicker } from "./DirectoryPicker";
 
@@ -109,7 +113,7 @@ const EMPTY_FORM: NewRunForm = {
 };
 
 export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
-  workbench: Workbench; state: WorkbenchState; onBrowseWorkflows: (initialName?: string) => void;
+  workbench: Workbench; state: WorkbenchState; onBrowseWorkflows: (options: LibraryOptions) => void;
 }) {
   const t = useT();
   const [form, setForm] = useState<NewRunForm>(EMPTY_FORM);
@@ -181,6 +185,21 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
   const defaultWorkflow = demo?.default_workflow || autoWorkflow;
   const effectiveWorkflowName = form.workflow || defaultWorkflow;
   const effectiveWorkflow = workflows.find((workflow) => workflow.name === effectiveWorkflowName);
+  const advice = !demo && form.input.trim()
+    ? workflowAdvice(form.input, effectiveScopeMode, form.taskType, defaultWorkflow, workflows) : undefined;
+  const constraint = effectiveWorkflow && workflowConstraint(effectiveWorkflow,
+    effectiveScopeMode === "spec_only", !!advice?.noEdits);
+  const pick = (name: string) => set({ workflow: name });
+  function browse(compare: boolean) {
+    onBrowseWorkflows({
+      currentName: effectiveWorkflowName,
+      initialName: compare ? advice?.primary?.name ?? effectiveWorkflowName : effectiveWorkflowName,
+      compareWith: compare ? advice?.alternate?.name ?? "" : undefined,
+      specOnly: effectiveScopeMode === "spec_only",
+      noEdits: advice?.noEdits,
+      onPick: pick,
+    });
+  }
   const workflowReason = form.workflow ? t("采用手动指定的工作流。") : demo?.default_workflow
     ? t("采用 Benchmark 样本指定的工作流。")
     : t("按「{scope}」工作区和「{task}」任务类型自动选择。", {
@@ -223,6 +242,7 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (constraint || state.submitting) return;
     setError(null);
     if (
       form.workspaceMode === "greenfield" &&
@@ -341,6 +361,7 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
           </button>
         </div>
 
+        <div className="oracle-request">
         {demo ? (
           <div className="oracle-demo-active" id="new-run-demo-banner">
             <span>
@@ -730,26 +751,16 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
           </details>
         </div>
 
+        </div>
+        <div className="oracle-decision">
         {error ? (
           <p className="dialog-error" id="new-run-error" role="alert">
             {error}
           </p>
         ) : null}
 
-        <div className="oracle-workflow-summary" id="new-run-workflow-meta" aria-live="polite">
-          <div className="oracle-workflow-summary-head">
-            <strong>{t("将执行的工作流")}</strong>
-            <button type="button" className="btn btn-quiet"
-              onClick={() => onBrowseWorkflows(effectiveWorkflowName || undefined)}>{t("打开工作流库")}</button>
-          </div>
-          {effectiveWorkflowName ? <>
-            <p className="oracle-workflow-name">
-              <code>{effectiveWorkflowName}</code>
-              {effectiveWorkflow && <span>{workflowExecutionNote(effectiveWorkflow)}</span>}
-            </p>
-            <p className="card-note">{workflowReason}</p>
-          </> : <p className="card-note">{t("由服务端按工作区与任务类型自动选择。")}</p>}
-        </div>
+        <WorkflowAdvice advice={advice} current={effectiveWorkflow} choiceReason={workflowReason}
+          manual={!!form.workflow} constraint={constraint} onPick={pick} onBrowse={browse} />
         <div className="dialog-actions">
           <button type="button" className="btn btn-quiet" onClick={closeDialog}>
             {t("取消")}
@@ -758,10 +769,11 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
             type="submit"
             className="btn btn-primary"
             id="new-run-submit"
-            disabled={state.submitting}
+            disabled={state.submitting || !!constraint}
           >
             {state.submitting ? t("正在提交…") : t("Issue Oracle · 创建并启动")}
           </button>
+        </div>
         </div>
       </form>
     </NativeDialog>
