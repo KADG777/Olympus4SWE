@@ -1,0 +1,156 @@
+.coop { container-type: inline-size; }
+.coop > .view-note { max-inline-size: none; }
+.coop-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(285px, 27%);
+  align-items: start;
+  gap: var(--space-4);
+}
+
+.coop-canvas, .coop-detail {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--rule);
+  background: var(--surface-paper);
+  padding: var(--space-4);
+}
+.coop-canvas {
+  background-image: radial-gradient(var(--rule) .7px, transparent .8px);
+  background-size: 18px 18px;
+}
+.coop-grid {
+  display: grid;
+  grid-template-columns: 20% 1fr 39% 1fr 20%;
+}
+.coop-labels {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  text-align: center;
+  border-block-end: 1px solid var(--rule);
+  padding-block-end: var(--space-2);
+  margin-block-end: var(--space-2);
+}
+.coop-labels span:nth-child(2) { grid-column: 3; }
+.coop-labels span:last-child { grid-column: 5; }
+.coop-column {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  justify-content: space-around;
+}
+.coop-links { width: 100%; height: 100%; fill: none; stroke: var(--rule-hard); }
+.coop-links path { stroke-width: 1.25; }
+.coop-links [data-lit="true"] { stroke: var(--accent); stroke-width: 2; }
+.coop-person, .coop-work, .coop-event {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  min-width: 0;
+  background: var(--surface-raised);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+}
+.coop-person {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  align-content: center;
+  height: 114px;
+  padding: 0 var(--space-1);
+  gap: 2px;
+}
+.olympian { width: 58px; height: 58px; color: var(--accent-fg); flex-shrink: 0; }
+.coop-column:last-child .olympian { color: var(--live); }
+.coop-person strong, .coop-person small, .coop-work strong, .coop-work small {
+  font-size: var(--text-sm);
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.coop-person strong { font-family: var(--face-display); font-size: var(--text-lg); }
+.coop-person[aria-pressed="true"] .olympian { color: var(--accent-fg); }
+.coop small { color: var(--text-muted); font-size: var(--text-xs); }
+.coop-work, .coop-event {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  text-align: start;
+  gap: var(--space-2);
+  padding: var(--space-2);
+}
+.coop-work { height: 52px; border-inline-start: 3px solid var(--rule-hard); }
+.coop-work > span:first-child { min-width: 0; }
+.coop-work small { font-family: var(--face-mono); }
+.coop-work[data-tone="ok"] { border-inline-start-color: var(--ok); }
+.coop-work[data-tone="bad"], .coop-event[data-rejected="true"] {
+  color: var(--bad);
+  border-color: var(--bad);
+}
+.coop-work[data-tone="warn"], .coop-wait.btn { color: var(--warn); border-color: var(--warn); }
+.coop-column button:hover, .coop-event:hover { border-color: var(--accent); }
+.coop-column button[aria-pressed="true"] {
+  outline: 1px solid var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+.coop-column button:is([data-tone="live"], [data-busy="true"]) {
+  color: var(--live);
+  border-color: var(--live);
+}
+.coop-column button:focus-visible, .coop-event:focus-visible {
+  outline: 2px solid var(--live);
+  outline-offset: 2px;
+}
+.coop-detail, .coop-detail header, .coop-tags {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  flex-wrap: wrap;
+}
+.coop-detail { flex-direction: column; align-items: stretch; overflow-wrap: anywhere; }
+.coop-detail header { border-bottom: 1px solid var(--rule); padding-bottom: var(--space-2); }
+.coop-detail h3 { font-size: var(--text-xl); font-family: var(--face-display); }
+.coop-detail h4 { margin-block: var(--space-2) 0; }
+.coop-detail dl { display: flex; justify-content: space-between; flex-wrap: wrap; margin: var(--space-2) 0; }
+.coop-detail dt { font-size: var(--text-xs); color: var(--text-muted); }
+.coop-detail dd { font-size: var(--text-base); font-family: var(--face-mono); margin: 0; }
+.coop-detail code, .coop-tags .btn { font-size: var(--text-xs); padding: var(--space-1); }
+.coop-info { min-width: 0; scroll-margin-top: 160px; }
+.coop-tags .btn { white-space: normal; overflow-wrap: anywhere; }
+.coop-quiet .btn { color: var(--text-muted); padding-inline: var(--space-2); }
+.coop-quiet .olympian { width: 28px; height: 28px; filter: grayscale(1); }
+.coop-quiet .btn[aria-pressed="true"] { color: var(--accent-fg); border-color: var(--accent); }
+.coop-event { font-size: var(--text-sm); }
+.coop-event small { display: block; }
+.coop-event code { white-space: nowrap; }
+@media (prefers-reduced-motion: no-preference) {
+  .coop-person:hover .olympian-head { animation: coop-nod .6s ease-out; }
+  .coop-links [data-flow="true"] { animation: coop-flow 1.1s ease-out; }
+  .coop-person[data-busy="true"] .olympian-head { animation: coop-nod 2.8s ease-in-out infinite; }
+  .coop-person[data-busy="true"] .olympian-eyes { animation: coop-blink 3.5s infinite; }
+  .coop-work[data-tone="live"], .coop-person[data-busy="true"] .olympian { animation: coop-pulse 2.4s ease-in-out infinite; }
+}
+@keyframes coop-flow {
+  from { stroke: var(--live); stroke-dasharray: 5 6; stroke-dashoffset: 55; }
+  to { stroke: var(--live); stroke-dasharray: 5 6; stroke-dashoffset: 0; }
+}
+@keyframes coop-pulse { 50% { border-color: var(--rule-hard); opacity: .78; } }
+@keyframes coop-nod { 50% { transform: translateY(-2px); } }
+@keyframes coop-blink { 0%, 90%, 100% { opacity: 1; } 95% { opacity: 0; } }
+@container (min-width: 911px) {
+  .coop-info { position: sticky; top: 160px; }
+}
+@container (max-width: 910px) {
+  .coop-layout { grid-template-columns: minmax(0, 1fr); }
+}
+@container (max-width: 610px) {
+  .coop-canvas { padding: var(--space-1); }
+  .coop-grid { grid-template-columns: 23% 1fr 42% 1fr 23%; }
+  .coop-person strong { font-size: var(--text-xs); }
+  .coop-person small, .coop-person strong { white-space: normal; overflow-wrap: anywhere; }
+  .coop-work { display: block; padding: 2px; line-height: 1.2; }
+  .coop-work .badge { padding: 0 3px; font-size: var(--text-xs); }
+  .coop-labels { font-size: var(--text-xs); }
+  .olympian { width: 45px; height: 45px; }
+}

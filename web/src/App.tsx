@@ -4,6 +4,7 @@ import { useBoardStream } from "./api/useBoardStream";
 import { useRunStream } from "./api/useRunStream";
 import { HitlDialog, NewRunDialog, Toast } from "./components/Dialogs";
 import { EventBrowser } from "./components/EventBrowser";
+import { CollaborationView } from "./components/CollaborationView";
 import { DeliberationPanel } from "./components/DeliberationPanel";
 import { HitlBanner } from "./components/HitlBanner";
 import { InspectorDock } from "./components/InspectorDock";
@@ -148,6 +149,9 @@ export function App({ workbench }: { workbench: Workbench }) {
             <TopologyView workbench={workbench} state={state} />
             <DesignView state={state} workbench={workbench} />
             <MatrixView key={state.runId} workbench={workbench} state={state} />
+            {state.view === "collaboration" && projection && (
+              <CollaborationView key={projection.run_id} projection={projection} workbench={workbench} />
+            )}
             <WaterfallView state={state} workbench={workbench} onReplay={openReplay} />
             {state.view === "events" && projection && (
               <EventBrowser key={`${projection.run_id}:${eventSeq ?? ""}`} projection={projection}
