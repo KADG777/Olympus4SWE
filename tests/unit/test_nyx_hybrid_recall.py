@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from olympus.memory import (
     NyxMemoryError,
     NyxVault,
     build_gated_recall_bundle,
+    has_retrospective_cue,
     hybrid_search,
 )
 from olympus.providers.types import LLMResponse, MockLLMProvider, ToolCall, UsageStats
@@ -668,3 +670,280 @@ def test_zeus_recall_memory_fences_untrusted_hits_and_l1_ignores_stopwords(
     assert fenced.startswith('<untrusted_data source="nyx_recall:transcripts:')
     assert "<\\/untrusted_data>" in fenced
     assert "</untrusted_data>" in fenced.splitlines()[-1]
+
+
+def test_transcript_fts5_index_recalls_beyond_300_rows_and_invalidates_on_append(
+    tmp_path: Path,
+) -> None:
+    """Eval-exposed Bug #1/#2: historical transcripts beyond 300 rows must remain searchable."""
+    home = tmp_path / ".olympus"
+    home.mkdir()
+    vault = NyxVault(home)
+    gstore = GlobalStore(home / "global.db")
+    zthread = gstore.get_or_create_zeus_thread()
+
+    # Insert an early needle followed by 420 newer noise messages (> old 150-row cap)
+    gstore.append_zeus_message(
+        thread_id=zthread.thread_id,
+        role="assistant",
+        content="Historical anchor: WalletController uses Promise.allSettled for batch retries.",
+    )
+    conn = sqlite3.connect(home / "global.db")
+    try:
+        conn.executemany(
+            "INSERT INTO zeus_messages(message_id, thread_id, seq, role, content, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    f"noise_{i:04d}",
+                    zthread.thread_id,
+                    i + 10,
+                    "user",
+                    f"Routine telemetry ping #{i} with no anchor.",
+                    f"2026-12-02T00:{i // 60:02d}:{i % 60:02d}Z",
+                )
+                for i in range(420)
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    fts_hits = hybrid_search(
+        vault,
+        "How does WalletController handle Promise.allSettled?",
+        sources=("transcripts",),
+        modes=("fts5",),
+        limit=5,
+    )
+    assert fts_hits
+    assert "WalletController" in fts_hits[0].snippet
+
+    grep_hits = hybrid_search(
+        vault,
+        "WalletController Promise.allSettled?",
+        sources=("transcripts",),
+        modes=("grep",),
+        limit=5,
+    )
+    assert grep_hits
+    assert "WalletController" in grep_hits[0].snippet
+
+    # Appending a fresh message must invalidate the disposable transcript cache automatically
+    gstore.append_zeus_message(
+        thread_id=zthread.thread_id,
+        role="user",
+        content="Freshly appended rule: ZINC_FRESH_NEEDLE_7788 uses immutable mode.",
+    )
+    fresh_hits = hybrid_search(
+        vault,
+        "ZINC_FRESH_NEEDLE_7788",
+        sources=("transcripts",),
+        modes=("fts5", "grep"),
+        limit=5,
+    )
+    assert fresh_hits
+    assert "ZINC_FRESH_NEEDLE_7788" in fresh_hits[0].snippet
+
+
+def test_chinese_non_regex_grep_and_empty_vault_regex_fail_closed(tmp_path: Path) -> None:
+    """Eval-exposed Bug #3/#7: ZH grep works without spaces; unsafe regex fails on empty vault."""
+    empty_vault = NyxVault(tmp_path / ".empty_olympus")
+    with pytest.raises(NyxMemoryError, match="Unsafe regex rejected"):
+        hybrid_search(
+            empty_vault,
+            "(a+)+$",
+            sources=("memory",),
+            modes=("grep",),
+            regex=True,
+        )
+
+    home = tmp_path / ".zh_olympus"
+    home.mkdir()
+    vault = NyxVault(home)
+    vault.upsert_lesson(
+        lesson_id="L-20261214-zh-rollback",
+        title="数据库迁移回滚门禁",
+        trigger="执行数据库迁移前",
+        rule="必须先验证快照备份并执行回滚演练。",
+        tags=["迁移", "回滚"],
+    )
+    zh_grep_hits = hybrid_search(
+        vault,
+        "数据库迁移失败怎么回滚演练？",
+        sources=("memory",),
+        modes=("grep",),
+        regex=False,
+    )
+    assert zh_grep_hits
+    assert zh_grep_hits[0].doc_id == "lesson:L-20261214-zh-rollback"
+
+
+def test_retrospective_cue_does_not_false_trigger_on_bare_before(tmp_path: Path) -> None:
+    """Eval-exposed Bug #6: routine 'before deploy' prompts do not trigger retrospective_cue."""
+    assert (
+        has_retrospective_cue("Before deploy, how does the pytest rollback gate check work?")
+        is False
+    )
+    assert has_retrospective_cue("Before merging PRs, run ruff and mypy.") is False
+    assert has_retrospective_cue("What did we decide earlier about SQLite WAL?") is True
+    assert has_retrospective_cue("As discussed before, keep transcripts read-only.") is True
+    assert has_retrospective_cue("上次我们定的合并策略是什么？") is True
+
+    vault = NyxVault(tmp_path / ".gate_olympus")
+    vault.upsert_lesson(
+        lesson_id="L-20261214-deploy-gate",
+        title="Pytest rollback gate",
+        trigger="Before deploy",
+        rule="Run pytest rollback check before shipping.",
+        tags=["pytest", "rollback", "deploy"],
+    )
+    bundle = build_gated_recall_bundle(
+        vault,
+        query="Before deploy, how does the pytest rollback gate check work?",
+    )
+    assert bundle.gate_decision is not None
+    assert bundle.gate_decision.should_retrieve is True
+    assert bundle.gate_decision.reason == "high_relevance_hit"
+    assert bundle.gate_decision.triggered_sources == ["memory"]
+
+
+def test_carbon_r1_fixes_atomic_rebuild_project_quota_regex_vector_and_zh_grep(
+    tmp_path: Path,
+) -> None:
+    """Regression coverage for Carbon Round-1 P1 #1/#2 and P2 #1/#2/#3."""
+    import threading
+
+    from olympus.memory.index import tokenize_for_index
+    from olympus.memory.retrieval import _TranscriptIndex
+
+    # P2 #2: acronym+digit camel splitting & Chinese short question grep without pseudo-bigrams
+    assert {"http", "server"}.issubset(set(tokenize_for_index("HTTP2Server")))
+    assert "bucket" in tokenize_for_index("S3Bucket")
+    assert {"sha", "256", "hash"}.issubset(set(tokenize_for_index("SHA256Hash")))
+
+    # P2 #3: Symmetric EN/ZH retrospective cue tightening
+    assert has_retrospective_cue("部署之前跑测试") is False
+    assert has_retrospective_cue("Use squash for linear git history") is False
+    assert has_retrospective_cue("之前定的部署方案是什么？") is True
+    assert has_retrospective_cue("Check conversation history for that ruling.") is True
+
+    home, vault, _ = _seed_transcripts_and_memory(tmp_path)
+    gstore = GlobalStore(home / "global.db")
+    zthread = gstore.get_or_create_zeus_thread()
+
+    # Seed 280 global zeus_messages (> 240 candidate cap) so project hermes_messages would be
+    # starved without balanced project/global quotas (P1 #2)
+    conn = sqlite3.connect(home / "global.db")
+    try:
+        conn.executemany(
+            "INSERT INTO zeus_messages(message_id, thread_id, seq, role, content, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    f"gnoise_{i:04d}",
+                    zthread.thread_id,
+                    i + 100,
+                    "user",
+                    f"Global status message #{i} about routine deployment.",
+                    f"2026-12-03T00:{i // 60:02d}:{i % 60:02d}Z",
+                )
+                for i in range(280)
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Add a project-scoped semantic transcript in alpha's actual registered olympus.db
+    p_alpha = gstore.get_project("alpha")
+    rstore = RunStore(Path(p_alpha.state_dir) / "olympus.db")
+    hthread = rstore.get_or_create_hermes_thread(workspace_root=Path(p_alpha.root_path))
+    rstore.append_hermes_message(
+        thread_id=hthread.thread_id,
+        role="assistant",
+        content="项目 alpha 决定的核心原则：禁用外置向量服务端，保留本地零运维文件。",
+    )
+
+    # Pre-warm transcript FTS5 index
+    tr_idx = _TranscriptIndex(vault)
+    assert tr_idx.ensure_fresh(read_only=False) is True
+
+    # P1 #2: Zero-lexical-overlap semantic query ("OpenViking") must still recall alpha's
+    # project-scoped transcript despite 280 global zeus_messages!
+    embedder = _FakeSemanticEmbedder()
+    sem_hits = hybrid_search(
+        vault,
+        "OpenViking",
+        sources=("transcripts",),
+        modes=("fts5", "grep", "vector"),
+        project_slug="alpha",
+        include_global=True,
+        embedder=embedder,
+    )
+    assert any(h.project_slug == "alpha" and "vector" in h.matched_by for h in sem_hits)
+
+    # P2 #1: regex=True + embedder must keep vector embedding batch bounded (never 200k dump)
+    embedder_rx = _FakeSemanticEmbedder()
+    hybrid_search(
+        vault,
+        "Global status message #0",
+        sources=("transcripts",),
+        modes=("grep", "vector"),
+        regex=True,
+        limit=4,
+        embedder=embedder_rx,
+    )
+    assert len(embedder_rx.calls) == 1
+    assert len(embedder_rx.calls[0]) <= 245  # query + bounded candidate cap (<= 240)
+
+    # P2 #2: Short Chinese questions ("怎么回滚？", "如何回滚？", "为什么回滚？") match in grep-only
+    vault.upsert_lesson(
+        lesson_id="L-20261214-zh-short-grep",
+        title="回滚指南",
+        trigger="发布异常",
+        rule="执行回滚脚本恢复上一个镜像版本。",
+        tags=["回滚"],
+    )
+    for q in ("怎么回滚？", "如何回滚？", "为什么回滚？"):
+        hits = hybrid_search(vault, q, sources=("memory",), modes=("grep",), regex=False)
+        assert hits and hits[0].doc_id == "lesson:L-20261214-zh-short-grep", q
+
+    # P1 #1: Concurrent _rebuild must swap atomically (zero empty reads from read_only readers)
+    empty_reads = 0
+    errors: list[Exception] = []
+    stop = threading.Event()
+
+    def _reader() -> None:
+        nonlocal empty_reads
+        while not stop.is_set():
+            try:
+                res = tr_idx.search_fts5(
+                    "外置向量服务端",
+                    project_slug="alpha",
+                    include_global=True,
+                    global_only=False,
+                    limit=5,
+                )
+                if not res:
+                    empty_reads += 1
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+    reader_thread = threading.Thread(target=_reader)
+    reader_thread.start()
+    try:
+        for _ in range(5):
+            # Force fresh rebuild by appending a tiny message and rebuilding
+            gstore.append_zeus_message(
+                thread_id=zthread.thread_id,
+                role="user",
+                content="Trigger concurrent atomic rebuild check.",
+            )
+            assert tr_idx.ensure_fresh(read_only=False) is True
+    finally:
+        stop.set()
+        reader_thread.join(timeout=5.0)
+
+    assert not errors
+    assert empty_reads == 0
