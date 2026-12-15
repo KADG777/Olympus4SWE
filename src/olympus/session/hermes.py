@@ -2187,9 +2187,21 @@ class HermesService:
         clean_ruling = " | ".join(parts).strip()
         if not clean_ruling:
             return "fenced", None
-        prefix = "[Zeus Repo Check Request]" if is_bounce else "[Zeus Ruling]"
+        if is_bounce:
+            ruling_prompt = (
+                f"[Zeus Repo Check Request] {clean_ruling}\n"
+                "Inspect the repository read-only and report the concrete file evidence "
+                "concisely without asking unnecessary follow-up questions."
+            )
+        else:
+            ruling_prompt = (
+                f"[Zeus Ruling] {clean_ruling}\n"
+                "Accept and apply this ruling directly. Report concisely without asking "
+                "confirmation or follow-up questions unless genuinely blocked by a new "
+                "unresolved decision."
+            )
         turn, _ = self.send_message(
-            f"{prefix} {clean_ruling}",
+            ruling_prompt,
             thread_id=thread_id,
             constraints=constraints,
             run_dispatcher=run_dispatcher,
@@ -2381,6 +2393,22 @@ def _looks_like_decision_question(reply_text: str) -> bool:
         "呢？",
         "呢?",
     )
+    # Only suppress unmistakable polite closing offers with benign catch-all objects;
+    # never suppress questions containing competing options ("or"/"还是"/"vs") or high-risk cues.
+    polite_offer_objects = (
+        "anything else",
+        "something else",
+        "other files",
+        "need anything else",
+        "还有其他",
+        "查看其他",
+        "看其他文件",
+        "进一步检查",
+        "更多细节",
+    )
+    option_branch_cues = (" or ", " vs ", "还是")
+    from olympus.core.global_contracts import classify_escalation_risk_and_category
+
     segments = [seg.strip() for seg in re.split(r"(?<=[?？.!。\n])", reply_text) if seg.strip()]
     for idx, seg in enumerate(segments):
         if not seg.endswith(("?", "？")):
@@ -2389,6 +2417,19 @@ def _looks_like_decision_question(reply_text: str) -> bool:
         if next_seg.startswith(("because ", "because,", "因为")):
             continue
         seg_lower = seg.lower()
+        has_options = any(opt in seg_lower or opt in seg for opt in option_branch_cues)
+        seg_cat, seg_risk = classify_escalation_risk_and_category(
+            pause_kind="clarify",
+            gate=None,
+            question_summary=seg,
+        )
+        is_high_stakes = seg_cat == "emergency" or seg_risk == "high"
+        if (
+            not has_options
+            and not is_high_stakes
+            and any(offer in seg_lower or offer in seg for offer in polite_offer_objects)
+        ):
+            continue
         if any(cue in seg_lower or cue in seg for cue in question_starters_or_cues):
             return True
     return False

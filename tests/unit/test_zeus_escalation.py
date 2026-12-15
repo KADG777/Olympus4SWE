@@ -972,3 +972,395 @@ def test_refresh_delegation_skips_scratch_dedups_and_stays_readonly(tmp_path: Pa
             ro_global.ack_escalation(all_after_first[0].escalation_id)
     finally:
         db_path.chmod(0o644)
+
+
+def test_live_eval_fixes_orphan_guard_retired_lesson_and_duplicate_delegation(
+    tmp_path: Path,
+) -> None:
+    """Regression tests for bugs exposed by live LLM & real-repo E2E escalation runs (#375)."""
+    olympus_home = tmp_path / "home"
+    repo_root = tmp_path / "repos" / "demo-svc"
+    repo_root.mkdir(parents=True)
+    (repo_root / "README.md").write_text("# Demo\n", encoding="utf-8")
+
+    provisioner = ProjectProvisioner(
+        olympus_home=olympus_home,
+        allowed_roots=(tmp_path / "repos",),
+    )
+    provisioner.register_project(root_path=repo_root, name="Demo", slug="demo-svc")
+
+    # 1. Orphan guard: Zeus writes prose without resolve_escalation -> promoted to user_inbox
+    def _open_esc_bridge(
+        project: Any, objective: str, constraints: list[str], mode: str
+    ) -> ZeusProjectDelegationResult:
+        del project, objective, constraints, mode
+        return ZeusProjectDelegationResult(
+            hermes_thread_id="ht-orphan",
+            dispatched_run_ids=["run-orphan"],
+            status="awaiting_human",
+            summary="Need product direction choice.",
+            assistant_reply="SaaS or OSS?",
+            needs_human=True,
+            escalation={
+                "run_id": "run-orphan",
+                "gate": "spec",
+                "pause_kind": "clarify",
+                "category": "decision",
+                "risk_tier": "medium",
+                "question_summary": "SaaS or Local-first OSS?",
+                "options": [
+                    {
+                        "option_id": "saas",
+                        "label": "SaaS",
+                        "summary": "Cloud multi-tenant",
+                        "failure_cost": "Delays OSS",
+                    }
+                ],
+            },
+        )
+
+    orphan_provider = _ScriptedProvider(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(
+                        id="tc-del-1",
+                        name="delegate_to_project",
+                        arguments={"project_ref": "demo-svc", "objective": "Plan roadmap"},
+                    ),
+                ),
+            ),
+            # LLM replies directly in prose without calling resolve_escalation!
+            LLMResponse(content="Please choose SaaS or OSS.", tool_calls=()),
+        ]
+    )
+    zeus = ZeusService(
+        provider=orphan_provider,
+        config=ZeusConfig(olympus_home=olympus_home),
+        provisioner=provisioner,
+        project_bridge=_open_esc_bridge,
+    )
+    turn = zeus.send_message("Plan demo-svc roadmap")
+    escs = zeus.store.list_escalations(zeus_thread_id=turn.thread.thread_id)
+    assert len(escs) == 1
+    assert escs[0].status == "awaiting_user"
+    assert escs[0].scope == "user_inbox"
+    assert "do-nothing baseline" in turn.assistant_message.content
+
+    # 2. Retired & missing lesson:L-... grounding refs must be rejected (and malformed refs named)
+    zeus.memory_vault.upsert_lesson(
+        lesson_id="L-20261201-old-unittest",
+        title="Use unittest",
+        trigger="Choosing test runner",
+        rule="Use unittest.",
+    )
+    zeus.memory_vault.retire_lesson("L-20261201-old-unittest", reason="Superseded by pytest")
+    zeus.memory_vault.upsert_lesson(
+        lesson_id="L-20261215-new-pytest",
+        title="Use pytest",
+        trigger="Choosing test runner",
+        rule="Always use pytest.",
+    )
+    open_pkt = zeus.store.create_escalation(
+        EscalationPacket(
+            delegation_id=turn.delegations[0].delegation_id,
+            zeus_thread_id=turn.thread.thread_id,
+            project_id=turn.delegations[0].project_id,
+            question_summary="Use unittest or pytest?",
+            category="decision",
+            risk_tier="low",
+            scope="zeus_internal",
+            status="open",
+        )
+    )
+
+    bad_fmt = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=open_pkt.escalation_id,
+            action="auto_resolve",
+            ruling_message="Use pytest",
+            grounding_refs=["profile.md: Testing - use pytest"],
+        )
+    )
+    assert bad_fmt["ok"] is False
+    assert bad_fmt["reason"] == "invalid_grounding_refs"
+    assert bad_fmt["invalid_refs"] == ["profile.md: Testing - use pytest"]
+
+    retired_res = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=open_pkt.escalation_id,
+            action="auto_resolve",
+            ruling_message="Use pytest",
+            grounding_refs=["lesson:L-20261201-old-unittest"],
+        )
+    )
+    assert retired_res["ok"] is False
+    assert retired_res["reason"] == "retired_lesson_ref"
+    assert "lesson:L-20261215-new-pytest" in retired_res["active_lesson_refs"]
+
+    missing_res = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=open_pkt.escalation_id,
+            action="auto_resolve",
+            ruling_message="Use pytest",
+            grounding_refs=["lesson:L-20261201-does-not-exist"],
+        )
+    )
+    assert missing_res["ok"] is False
+    assert missing_res["reason"] == "missing_lesson_ref"
+
+    # 3. Duplicate same-turn delegate_to_project blocked when awaiting_user escalation is open
+    bridge_calls = 0
+
+    def _emerg_bridge(
+        project: Any, objective: str, constraints: list[str], mode: str
+    ) -> ZeusProjectDelegationResult:
+        nonlocal bridge_calls
+        bridge_calls += 1
+        del project, objective, constraints, mode
+        return ZeusProjectDelegationResult(
+            hermes_thread_id="ht-emerg",
+            dispatched_run_ids=["run-emerg"],
+            status="awaiting_human",
+            summary="Security bypass detected.",
+            assistant_reply="Security bypass detected.",
+            needs_human=True,
+            escalation={
+                "run_id": "run-emerg",
+                "pause_kind": "approval",
+                "category": "emergency",
+                "risk_tier": "high",
+                "question_summary": "Detected private key exposure.",
+            },
+        )
+
+    dup_provider = _ScriptedProvider(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(
+                        id="tc-e1",
+                        name="delegate_to_project",
+                        arguments={"project_ref": "demo-svc", "objective": "Fix auth"},
+                    ),
+                ),
+            ),
+            # LLM mistakenly tries to delegate again to the same project in the same turn!
+            LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(
+                        id="tc-e2",
+                        name="delegate_to_project",
+                        arguments={"project_ref": "demo-svc", "objective": "Fix auth retry"},
+                    ),
+                ),
+            ),
+            LLMResponse(content="Escalated emergency to user.", tool_calls=()),
+        ]
+    )
+    zeus_dup = ZeusService(
+        provider=dup_provider,
+        config=ZeusConfig(olympus_home=olympus_home),
+        provisioner=provisioner,
+        project_bridge=_emerg_bridge,
+    )
+    t_dup = zeus_dup.send_message("Fix demo-svc auth")
+    assert bridge_calls == 1
+    assert any(
+        entry.get("tool") == "delegate_to_project" and entry.get("ok") is False
+        for entry in t_dup.assistant_message.tool_trace
+    )
+
+    # 4. Polite closing offers on completed read-only reports must NOT trigger false escalations
+    from olympus.session.hermes import _looks_like_decision_question
+
+    assert (
+        _looks_like_decision_question(
+            "pyproject.toml declares typer>=0.12 and requires-python>=3.13. "
+            "Would you like me to check anything else?"
+        )
+        is False
+    )
+    assert (
+        _looks_like_decision_question(
+            "已检查 pyproject.toml：依赖 typer>=0.12，Python >=3.13。还需要查看其他文件吗？"
+        )
+        is False
+    )
+    assert (
+        _looks_like_decision_question("Should we use Click or Typer for the new CLI?")
+        is True
+    )
+    # Carbon R1 P1 #2: high-stakes / option-branching questions MUST NEVER be suppressed
+    assert (
+        _looks_like_decision_question("Would you like me to drop the production table?")
+        is True
+    )
+    assert (
+        _looks_like_decision_question("Would you like me to force-push to main?")
+        is True
+    )
+    assert (
+        _looks_like_decision_question("Do you want me to use SQLite or PostgreSQL?")
+        is True
+    )
+    assert (
+        _looks_like_decision_question("还需要保留旧版 v1 接口还是直接移除？")
+        is True
+    )
+
+    # Carbon R1 P1 #1: Cross-project private lesson / project.md & lessons/*.md bypass blocked,
+    # and error hint active_lesson_refs never leaks another project's private lesson IDs
+    beta_root = tmp_path / "repos" / "beta-svc"
+    beta_root.mkdir(parents=True)
+    (beta_root / "README.md").write_text("# Beta\n", encoding="utf-8")
+    provisioner.register_project(root_path=beta_root, name="Beta", slug="beta-svc")
+    zeus.memory_vault.upsert_lesson(
+        lesson_id="L-20261215-beta-private",
+        title="Beta secret deploy rule",
+        project_slug="beta-svc",
+        trigger="Deploying beta-svc",
+        rule="Beta private rule.",
+    )
+    cross_lesson = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=open_pkt.escalation_id,
+            action="auto_resolve",
+            ruling_message="Use beta rule",
+            grounding_refs=["lesson:L-20261215-beta-private"],
+        )
+    )
+    assert cross_lesson["ok"] is False
+    assert cross_lesson["reason"] == "cross_project_grounding_ref"
+    assert "lesson:L-20261215-beta-private" not in cross_lesson["active_lesson_refs"]
+    assert "lesson:L-20261215-new-pytest" in cross_lesson["active_lesson_refs"]
+
+    for cross_ref in ("projects/beta-svc.md", "context/projects/beta-svc.md"):
+        cross_proj_md = zeus.apply_zeus_escalation_ruling(
+            EscalationRuling(
+                escalation_id=open_pkt.escalation_id,
+                action="auto_resolve",
+                ruling_message="Use beta project context",
+                grounding_refs=[cross_ref],
+            )
+        )
+        assert cross_proj_md["ok"] is False
+        assert cross_proj_md["reason"] == "cross_project_grounding_ref"
+
+    retired_path_bypass = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=open_pkt.escalation_id,
+            action="auto_resolve",
+            ruling_message="Bypass via path",
+            grounding_refs=["lessons/L-20261201-old-unittest.md"],
+        )
+    )
+    assert retired_path_bypass["ok"] is False
+    assert retired_path_bypass["reason"] == "retired_lesson_ref"
+
+    missing_path_bypass = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=open_pkt.escalation_id,
+            action="auto_resolve",
+            ruling_message="Bypass via context/lessons path",
+            grounding_refs=["context/lessons/L-20261201-missing.md"],
+        )
+    )
+    assert missing_path_bypass["ok"] is False
+    assert missing_path_bypass["reason"] == "missing_lesson_ref"
+
+    # Carbon R1 P2 #2: escalate_user via resolve_escalation also arms same-turn duplicate guard
+    bridge_calls_p2 = 0
+
+    def _open_then_dup_bridge(
+        project: Any, objective: str, constraints: list[str], mode: str
+    ) -> ZeusProjectDelegationResult:
+        nonlocal bridge_calls_p2
+        bridge_calls_p2 += 1
+        del project, objective, constraints, mode
+        return ZeusProjectDelegationResult(
+            hermes_thread_id="ht-p2",
+            dispatched_run_ids=["run-p2"],
+            status="awaiting_human",
+            summary="Taste tradeoff.",
+            assistant_reply="Light or dark?",
+            needs_human=True,
+            escalation={
+                "run_id": "run-p2",
+                "pause_kind": "clarify",
+                "category": "decision",
+                "risk_tier": "medium",
+                "question_summary": "Light or dark theme?",
+            },
+        )
+
+    class _EscalateThenDupProvider(LLMProvider):
+        model_name: str = "esc-then-dup"
+        step: int = 0
+
+        def complete(
+            self,
+            messages: Sequence[ChatMessage],
+            *,
+            tools: Sequence[ToolSpec] | None = None,
+            temperature: float = 0.0,
+            max_tokens: int | None = None,
+        ) -> LLMResponse:
+            del tools, temperature, max_tokens
+            self.step += 1
+            if self.step == 1:
+                return LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(
+                            id="p2-1",
+                            name="delegate_to_project",
+                            arguments={"project_ref": "demo-svc", "objective": "Build UI"},
+                        ),
+                    ),
+                )
+            if self.step == 2:
+                payload = json.loads(messages[-1].content)
+                eid = payload["escalation"]["escalation_id"]
+                return LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(
+                            id="p2-2",
+                            name="resolve_escalation",
+                            arguments={
+                                "escalation_id": eid,
+                                "action": "escalate_user",
+                                "ruling_message": "Taste tradeoff for user.",
+                            },
+                        ),
+                    ),
+                )
+            if self.step == 3:
+                return LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(
+                            id="p2-3",
+                            name="delegate_to_project",
+                            arguments={"project_ref": "demo-svc", "objective": "Build UI retry"},
+                        ),
+                    ),
+                )
+            return LLMResponse(content="Waiting on user.", tool_calls=())
+
+    zeus_p2 = ZeusService(
+        provider=_EscalateThenDupProvider(),
+        config=ZeusConfig(olympus_home=olympus_home),
+        provisioner=provisioner,
+        project_bridge=_open_then_dup_bridge,
+    )
+    t_p2 = zeus_p2.send_message("Build UI in demo-svc")
+    assert bridge_calls_p2 == 1
+    assert any(
+        entry.get("tool") == "delegate_to_project" and entry.get("ok") is False
+        for entry in t_p2.assistant_message.tool_trace
+    )
