@@ -128,6 +128,7 @@ class ZeusThreadSummary(StrictModel):
     thread_id: str
     title: str
     status: ZeusThreadState
+    pinned: bool = False
     generation: int
     message_count: int
     created_at: str
@@ -218,6 +219,15 @@ class CreateZeusThreadRequest(StrictModel):
     title: str | None = None
 
 
+class UpdateZeusThreadRequest(StrictModel):
+    title: str
+
+
+class ZeusHandoffRequest(StrictModel):
+    summary: str | None = None
+    next_title: str | None = None
+
+
 class ZeusThreadResponse(StrictModel):
     ok: Literal[True] = True
     thread: ZeusThreadSummary
@@ -277,6 +287,10 @@ class NyxDocSummary(StrictModel):
     updated_at: str | None = None
     status: str | None = None
     tags: list[str] = Field(default_factory=list)
+    preview: str = ""
+    trigger: str | None = None
+    rule: str | None = None
+    project_slug: str | None = None
 
 
 class NyxDocResponse(StrictModel):
@@ -295,6 +309,22 @@ class NyxDocListResponse(StrictModel):
 class UpdateProfileRequest(StrictModel):
     content: str
     mode: NyxProfileWriteMode = "replace"
+
+
+class UpdateNyxProjectRequest(StrictModel):
+    content: str
+    mode: NyxProfileWriteMode = "replace"
+
+
+class UpsertNyxLessonRequest(StrictModel):
+    lesson_id: str | None = None
+    title: str
+    trigger: str = ""
+    rule: str = ""
+    body: str = ""
+    project_slug: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    grounding_refs: list[str] = Field(default_factory=list)
 
 
 def _default_search_sources() -> list[NyxSearchSource]:
@@ -405,11 +435,15 @@ __all__ = [
     "ResolveEscalationRequest",
     "SendZeusMessageRequest",
     "SymmetricOptionView",
+    "UpdateNyxProjectRequest",
     "UpdateProfileRequest",
+    "UpdateZeusThreadRequest",
+    "UpsertNyxLessonRequest",
     "ZeusBudgetSummary",
     "ZeusDelegationView",
     "ZeusDriverStatus",
     "ZeusEngineStatusResponse",
+    "ZeusHandoffRequest",
     "ZeusMessageView",
     "ZeusProjectListResponse",
     "ZeusProjectView",
