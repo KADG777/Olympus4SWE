@@ -1296,6 +1296,137 @@ def test_attempt_evidence_handles_absent_empty_and_retried_reads(workbench, brow
     playwright.expect(row).to_contain_text("No patch recorded")
 
 
+def _quality_spec():
+    return GoalSpec.model_validate({
+        "goal": "为日常集提供图文搜索、私人草稿和图片上传。",
+        "actors": ["作者", "读者"],
+        "deliverable_kind": "web_app",
+        "observable_surfaces": ["Web"],
+        "test_seams": ["GET /api/search"],
+        "out_of_scope": ["跨站发布"],
+        "requirements": [
+            {"id": "FR-01", "description": "按城市搜索已发布笔记", "actor": "读者",
+             "source_ref": "搜索 · 第 2 条",
+             "ears_criteria": [{"id": "AC-01", "pattern": "event_driven",
+                                "condition": "输入城市名", "outcome": "快速返回匹配的笔记"}]},
+            {"id": "FR-02", "description": "保存私人草稿", "actor": "作者",
+             "acceptance_criteria": ["保存后可在草稿箱查看"]},
+            {"id": "FR-03", "description": "上传封面图片", "actor": "作者",
+             "acceptance_criteria": ["上传后显示图片预览"]},
+            {"id": "FR-04", "description": "按话题收藏笔记", "actor": "访客",
+             "acceptance_criteria": ["收藏后列表新增该笔记"]},
+            {"id": "FR-05", "description": "跨站发布",
+             "acceptance_criteria": ["发布失败时保留原文"]},
+        ],
+    })
+
+
+def test_requirement_quality_review_to_explicit_revision(workbench, browser):
+    store, _, url = workbench
+    run_id = store.create_run(title="日常集 · 需求评审")
+    store.save_spec(run_id, _quality_spec())
+    store.set_run_status(run_id, RunStatus.AWAITING_HUMAN, actor="align", stage="align")
+    page = browser.new_page(viewport={"width": 1440, "height": 940})
+    writes = []
+    page.on("request", lambda req: writes.append(req) if req.url.endswith("/command") else None)
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    expect = playwright.expect
+    review = page.locator('[data-review-action="approve_spec"]')
+    panel = review.locator(".req-quality")
+    expect(panel.locator(":scope > summary")).to_contain_text("6 项待核对")
+    panel.locator(":scope > summary").click()
+    expect(panel.locator(".req-quality-item")).to_have_count(4)
+    panel.get_by_role("button", name="显示更多").click()
+    expect(panel.locator(".req-quality-item")).to_have_count(6)
+    for category in ("完整性", "一致性", "异常处理", "权限边界", "范围控制", "可验证性"):
+        panel.get_by_role("button", name=f"{category} 1").click()
+        expect(panel.locator(".req-quality-item")).to_have_count(1)
+    panel.get_by_text("查看原文 · FR-01 / AC-01").click()
+    expect(panel).to_contain_text("输入城市名 → 快速返回匹配的笔记")
+    expect(panel).to_contain_text("搜索 · 第 2 条")
+    review.locator("[data-revise-toggle]").click()
+    field = review.locator("textarea")
+    field.fill("保留按城市筛选。")
+    panel.get_by_role("button", name="加入修订意见").click()
+    expect(field).to_be_focused()
+    assert field.input_value().startswith("保留按城市筛选。\n[FR-01 / AC-01]")
+    expect(panel.get_by_role("button", name="已加入修订意见")).to_be_disabled()
+    panel.get_by_role("button", name="权限边界 1").click()
+    panel.get_by_role("button", name="加入修订意见").click()
+    feedback = field.input_value()
+    assert "FR-02" in feedback and "FR-01" in feedback
+    assert not writes
+    with page.expect_response(lambda r: r.url.endswith("/command")) as response:
+        review.locator("[data-revise-submit]").click()
+    assert response.value.ok, response.value.text()
+    assert len(writes) == 1
+    assert writes[0].post_data_json["action"] == "request_revision"
+    assert writes[0].post_data_json["feedback"] == feedback
+
+
+def test_requirement_quality_compares_explicit_visibility_for_the_same_resource(workbench, browser):
+    store, _, url = workbench
+    run_id = store.create_run(title="日常集 · 可见性")
+    private = RequirementItem(id="D1", actor="作者", description="草稿仅作者可见",
+                              acceptance_criteria=["仅作者可在草稿箱查看"])
+    search = RequirementItem(id="S1", actor="读者", description="关键词搜索",
+                             acceptance_criteria=["公开搜索包含全部草稿"])
+    spec = _quality_spec().model_copy(update={"requirements": [private, search]})
+    store.save_spec(run_id, spec)
+    page = browser.new_page()
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    panel = page.locator(".req-quality")
+    expect = playwright.expect
+    panel.locator(":scope > summary").click()
+    expect(panel).to_contain_text("1 项待核对")
+    expect(panel).to_contain_text("公开访问与仅本人可见可能冲突")
+    panel.get_by_text("查看原文 · D1 / S1 · #1").click()
+    expect(panel.locator(".req-quality-source")).to_have_count(2)
+    expect(panel.locator(".req-quality-source").last).to_contain_text("公开搜索包含全部草稿")
+    revised = search.model_copy(update={
+        "acceptance_criteria": ["公开搜索包含全部笔记", "公开搜索不包含任何草稿"],
+    })
+    store.save_spec(run_id, spec.model_copy(update={
+        "version": 2, "requirements": [revised, private],
+    }))
+    expect(panel).to_contain_text("未发现规则提示")
+
+
+def test_requirement_quality_resets_on_new_spec_and_read_only_after_approval(workbench, browser):
+    store, _, url = workbench
+    run_id = store.create_run(title="Quality checks")
+    spec = _quality_spec()
+    store.save_spec(run_id, spec)
+    page = browser.new_page(viewport={"width": 375, "height": 850})
+    page.goto(f"{url}/?run={run_id}&lang=en#design")
+    expect = playwright.expect
+    panel = page.locator(".req-quality")
+    expect(panel).to_have_count(1)
+    panel.locator(":scope > summary").click()
+    panel.get_by_role("button", name="Permissions 1").click()
+    panel.get_by_role("button", name="Add to revision").click()
+    expect(page.locator("#revision-feedback-approve_spec")).to_have_value(re.compile("FR-02"))
+    assert panel.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+    revised = spec.model_copy(update={"version": 2, "requirements": [
+        RequirementItem(id="FR-01", actor="读者", description="搜索已发布笔记",
+                        acceptance_criteria=["快速返回结果，响应时间不超过 300 毫秒"]),
+        RequirementItem(id="FR-02", actor="作者", description="上传私人草稿",
+                        acceptance_criteria=["仅作者可以查看", "上传失败时保留原文件"]),
+    ]})
+    store.save_spec(run_id, revised)
+    expect(panel).to_contain_text("No rule-based findings")
+    expect(page.locator("#revision-feedback-approve_spec")).to_have_count(0)
+    store.record_approval(ApprovalRecord(
+        run_id=run_id, target=ApprovalTarget.GOAL_SPEC, target_id=revised.spec_id,
+        target_hash=revised.content_hash, approver="human", decision=ApprovalDecision.APPROVED,
+    ))
+    page.reload()
+    saved = page.locator("#run-spec-detail .req-quality")
+    saved.locator(":scope > summary").click()
+    expect(saved).to_contain_text("No rule-based findings")
+    expect(saved.locator(".btn")).to_have_count(0)
+
+
 def test_goal_rereview_shows_permission_impact_after_live_update(workbench, browser):
     store, _, url = workbench
     run_id = store.create_run(title="导出权限返审")

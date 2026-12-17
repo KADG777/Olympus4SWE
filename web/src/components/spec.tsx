@@ -4,6 +4,7 @@ import { localized } from "../i18n/localized";
 import { formatSchemaFields } from "../lib/designStructure";
 import { unresolvedAmbiguities } from "../lib/labels";
 import { DesignArchitecture } from "./DesignArchitecture";
+import { RequirementQuality } from "./RequirementQuality";
 import { Badge, Card, DataTable, KeyValues, Mono, Notice, Row } from "./ui";
 
 export function DesignTradeoff({ choice, cost }: { choice: string; cost: string }) {
@@ -211,6 +212,9 @@ export function GoalSpecCard({ spec, projection }: { spec: GoalSpec; projection:
           })}
         </Notice>
       ) : null}
+      {!projection.approval_reviews?.approve_spec && (
+        <RequirementQuality key={`${projection.run_id}:${spec.content_hash}`} spec={spec} />
+      )}
       <Card title={t("需求与 EARS 验收")}>
         <div className="spec-requirements">
           <RequirementList spec={spec} />

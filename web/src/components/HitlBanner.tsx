@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import type {
   ApprovalAction,
   ApprovalReview,
   DesignSpec,
+  GoalSpec,
   ReviewArtifact,
   ReviewEntry,
   ReviewSection,
@@ -15,6 +16,7 @@ import { localizedTable } from "../i18n/localized";
 import { APPROVAL_BUTTONS, APPROVAL_LABELS, localizeError, taskBlocker, type Variant } from "../lib/labels";
 import type { ApprovalOrigin, Workbench, WorkbenchState } from "../state/workbench";
 import { PlanDeliveryReview } from "./PlanDeliveryReview";
+import { RequirementQuality } from "./RequirementQuality";
 import { DesignStructure, DesignTradeoff } from "./spec";
 import { Badge } from "./ui";
 
@@ -179,6 +181,12 @@ export function ApprovalReviewCard({
   const t = useT();
   const [revisionOpen, setRevisionOpen] = useState(false);
   const [revisionFeedback, setRevisionFeedback] = useState("");
+  const revisionInput = useRef<HTMLTextAreaElement>(null);
+  const addFeedback = (text: string) => {
+    setRevisionFeedback(previous => previous ? `${previous}\n${text}` : text);
+    setRevisionOpen(true);
+    requestAnimationFrame(() => revisionInput.current?.focus());
+  };
   const title = APPROVAL_LABELS[action];
   const visible = (sections: ReviewSection[]) =>
     sections.filter((section) => section.entries.length || section.empty_text);
@@ -214,6 +222,10 @@ export function ApprovalReviewCard({
         {`${title}${artifact.version ? ` · v${artifact.version}` : ""}`}
       </h3>
       {review.comparison_gap ? <p>{review.comparison_gap}</p> : null}
+      {action === "approve_spec" && (
+        <RequirementQuality spec={artifact as GoalSpec} draft={revisionFeedback}
+          disabled={approveDisabled} onAdd={addFeedback} />
+      )}
       {sections.length ? (
         <div className="approval-sections">
           <ApprovalSections sections={sections} onLocate={onLocate} />
@@ -283,6 +295,7 @@ export function ApprovalReviewCard({
         {revisionOpen ? (
           <div className="approval-revise" data-revise-panel={action}>
             <textarea
+              ref={revisionInput}
               className="field"
               id={`revision-feedback-${action}`}
               rows={3}
@@ -455,7 +468,7 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
           if (!binding || !review) return null;
           return (
             <ApprovalReviewCard
-              key={action}
+              key={action === "approve_spec" ? `${projection.run_id}:${review.target_hash}` : action}
               workbench={workbench}
               action={action}
               review={review}
