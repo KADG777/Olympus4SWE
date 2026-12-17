@@ -2,13 +2,17 @@
  * Olympus4SWE Pi scope guard.
  *
  * Fast in-loop feedback for `write` / `edit` calls whose target escapes the
- * task's authorized write scope or hits a forbidden shared-contract glob.
- * With OLYMPUS_PI_STRICT_SCOPE=0 (no concurrent siblings) adjacent
- * non-forbidden repo edits are allowed; escapes and forbidden globs stay
- * hard-blocked. The deterministic post-flight Diff Gate in Olympus remains
- * authoritative: this extension only helps the model self-correct early.
+ * task's authorized write scope or hits a forbidden shared-contract glob,
+ * plus symlink-aware (`realpathSync`) blocking for masked out-of-repo
+ * verification/holdout directories across read and write tools.
+ *
+ * The deterministic OS mount isolation (`bwrap`) and post-flight Diff Gate
+ * remain authoritative: this extension helps the model self-correct early.
  */
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 function readList(name: string): string[] {
@@ -22,10 +26,24 @@ function readList(name: string): string[] {
 
 const writeScope = readList("OLYMPUS_PI_WRITE_SCOPE");
 const forbiddenGlobs = readList("OLYMPUS_PI_FORBIDDEN_GLOBS");
+const forbiddenAbsPaths = readList("OLYMPUS_PI_FORBIDDEN_ABS_PATHS").map((raw) => {
+  const abs = path.resolve(raw);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+});
 // Strict scope stays on for concurrent waves; single-task/serial turns still hard-block
 // workspace escapes and forbiddenGlobs but may touch adjacent non-forbidden repo files.
 const strictScope = process.env.OLYMPUS_PI_STRICT_SCOPE !== "0";
-const workspaceRoot = process.cwd();
+const workspaceRoot = (() => {
+  try {
+    return fs.realpathSync(process.cwd());
+  } catch {
+    return path.resolve(process.cwd());
+  }
+})();
 
 function globToRegExp(pattern: string): RegExp {
   let out = "^";
@@ -54,12 +72,78 @@ function globToRegExp(pattern: string): RegExp {
   return new RegExp(`${out}$`);
 }
 
+const UNICODE_SPACES_RE = /[\u00A0\u2000-\u200B\u202F\u205F\u3000]/g;
+
+function normalizePiToolPath(raw: string): string {
+  let normalized = raw.replace(UNICODE_SPACES_RE, " ").trim();
+  if (normalized.startsWith("@")) {
+    normalized = normalized.slice(1).trim();
+  }
+  if (normalized.startsWith("file://")) {
+    try {
+      normalized = fileURLToPath(normalized);
+    } catch {
+      // Keep original string if malformed file:// URL so it stays safely blocked below.
+    }
+  }
+  if (normalized === "~") {
+    normalized = os.homedir();
+  } else if (normalized.startsWith("~/") || normalized.startsWith("~\\")) {
+    normalized = path.join(os.homedir(), normalized.slice(2));
+  }
+  return normalized;
+}
+
+function resolveRealTarget(raw: string): string {
+  const expanded = normalizePiToolPath(raw);
+  const lexical = path.resolve(workspaceRoot, expanded);
+  let cursor = lexical;
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const realBase = fs.realpathSync(cursor);
+      return tail.length > 0 ? path.join(realBase, ...tail.reverse()) : realBase;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return lexical;
+      }
+      tail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function isInsideDir(candidate: string, directory: string): boolean {
+  const rel = path.relative(directory, candidate);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function hitsForbiddenAbsPath(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.trim() === "" || forbiddenAbsPaths.length === 0) {
+    return null;
+  }
+  const expanded = normalizePiToolPath(raw);
+  const lexical = path.resolve(workspaceRoot, expanded);
+  const real = resolveRealTarget(expanded);
+  for (const masked of forbiddenAbsPaths) {
+    if (isInsideDir(lexical, masked) || isInsideDir(real, masked)) {
+      return masked;
+    }
+  }
+  return null;
+}
+
 function relativeTarget(raw: unknown): string | null {
   if (typeof raw !== "string" || raw.trim() === "") {
     return null;
   }
-  const absolute = path.resolve(workspaceRoot, raw);
-  const relative = path.relative(workspaceRoot, absolute);
+  const expanded = normalizePiToolPath(raw);
+  if (expanded === "") {
+    return null;
+  }
+  const resolved = resolveRealTarget(expanded);
+  const relative = path.relative(workspaceRoot, resolved);
   if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
     return null;
   }
@@ -104,17 +188,34 @@ function matches(relative: string, rawPattern: string): boolean {
   );
 }
 
+const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
+
 export default function (pi: ExtensionAPI) {
   pi.on("tool_call", async (event) => {
+    const input = event.input as
+      | { path?: string; file_path?: string; dir?: string; cwd?: string }
+      | undefined;
+    const rawPath = input?.path ?? input?.file_path ?? input?.dir ?? input?.cwd;
+
+    if (READ_TOOLS.has(event.toolName) || event.toolName === "write" || event.toolName === "edit") {
+      const masked = hitsForbiddenAbsPath(rawPath);
+      if (masked !== null) {
+        return {
+          block: true,
+          reason:
+            "Olympus holdout guard: access to out-of-repo verification/holdout paths is forbidden for builders.",
+        };
+      }
+    }
+
     if (event.toolName !== "write" && event.toolName !== "edit") {
       return;
     }
-    const input = event.input as { path?: string; file_path?: string } | undefined;
     const relative = relativeTarget(input?.path ?? input?.file_path);
     if (relative === null) {
       return {
         block: true,
-        reason: "Olympus scope guard: target path escapes the sandbox workspace.",
+        reason: "Olympus scope guard: target path escapes the sandbox workspace (or traverses an escaping symlink).",
       };
     }
     const forbidden = forbiddenGlobs.find((pattern) => matches(relative, pattern));
