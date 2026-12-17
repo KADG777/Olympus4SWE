@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -168,6 +169,7 @@ DissentDisposition = Literal["adopt", "accept_risk", "defer_out_of_scope"]
 
 _EVIDENCE_REF_RE = re.compile(r"^(?P<path>[^\s:]+):(?P<start>[1-9]\d*)(?:-(?P<end>[1-9]\d*))?$")
 _NOTE_WORD_RE = re.compile(r"[a-z0-9_]{2,}|[\u3400-\u9fff]{2,}")
+_NOTE_ID_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _SEVERITY_RANK = {CritiqueSeverity.WARNING: 1, CritiqueSeverity.BLOCKING: 2}
 
 
@@ -370,13 +372,52 @@ def norm_alnum(text: str) -> str:
     return " ".join("".join(ch for ch in text.lower() if ch.isalnum() or ch.isspace()).split())
 
 
+def canonical_critique_note_id(note: CritiqueNote) -> str:
+    """Return an idempotent, perspective-scoped critique note identifier."""
+    cleaned = _NOTE_ID_UNSAFE_RE.sub("-", note.id.strip()).strip("-") or "note"
+    prefix = f"{note.perspective.value}-"
+    if cleaned.startswith(prefix):
+        return cleaned
+    return f"{prefix}{cleaned}"
+
+
+def critique_note_content_tag(note: CritiqueNote) -> str:
+    """Short deterministic content digest for disambiguating colliding critique notes."""
+    material = "\n".join(
+        [
+            note.perspective.value,
+            norm_alnum(note.summary) or note.summary.strip(),
+            *sorted(note.evidence_refs),
+        ]
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:6]
+
+
+def normalize_critique_note_ids(notes: Sequence[CritiqueNote]) -> list[CritiqueNote]:
+    """Assign stable, order-independent, perspective-scoped IDs to critique notes."""
+    scoped = [note.model_copy(update={"id": canonical_critique_note_id(note)}) for note in notes]
+    tags_by_id: dict[str, set[str]] = {}
+    for note in scoped:
+        tags_by_id.setdefault(note.id, set()).add(critique_note_content_tag(note))
+
+    normalized: list[CritiqueNote] = []
+    for note in scoped:
+        if len(tags_by_id[note.id]) > 1:
+            suffix = f"-{critique_note_content_tag(note)}"
+            new_id = note.id if note.id.endswith(suffix) else f"{note.id}{suffix}"
+            normalized.append(note.model_copy(update={"id": new_id}))
+        else:
+            normalized.append(note)
+    return normalized
+
+
 def merge_critique_notes(
     notes: Sequence[CritiqueNote], *, similarity_threshold: float = 0.65
 ) -> tuple[list[CritiqueNote], int]:
     merged: list[CritiqueNote] = []
     shingles: list[set[str]] = []
     suppressed = 0
-    for note in notes:
+    for note in normalize_critique_note_ids(notes):
         current_shingles = _text_shingles(note.summary)
         normalized = norm_alnum(note.summary)
         note_refs = set(note.evidence_refs)

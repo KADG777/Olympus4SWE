@@ -13,9 +13,12 @@ import olympus.core.contracts as c
 import olympus.graph.loader as gl
 import olympus.harness.driver as hd
 import olympus.providers.base as pb
+from olympus.core.control import RunControl
 from olympus.core.store import ConcurrencyConflictError, RunStore
 from olympus.graph.engine import run_graph
-from olympus.stages.align import AlignStage
+from olympus.session.contracts import PauseKind
+from olympus.session.router import parse_reply
+from olympus.stages.align import AlignStage, _fuse_deliberation_into_spec
 
 
 def _seed() -> c.GoalSpec:
@@ -118,18 +121,22 @@ def test_stage1_deliberation_id_alignment_timing_and_resynthesis(tmp_path: Path)
     assert observed_during_critique
     assert all("deliberation.round_started" in evs for evs in observed_during_critique)
 
-    # Merged N1 (elevated to BLOCKING) aligns GoalSpec blockers with DeliberationSummary IDs
-    assert [n.id for n in updated.minority_notes] == ["N1", "CF1"]
+    # Merged product-N1 (elevated to BLOCKING) aligns GoalSpec blockers with DeliberationSummary IDs
+    assert [n.id for n in updated.minority_notes] == ["product-N1", "CF1"]
     assert updated.minority_notes[0].severity == c.CritiqueSeverity.BLOCKING
     assert updated.minority_notes[0].evidence_refs == ["docs/spec.md:7"]
     assert [a.id for a in updated.open_ambiguities] == ["CH1"]
-    assert set(updated.unresolved_blockers()) == {"ambiguity:CH1", "critique:N1", "critique:CF1"}
+    assert set(updated.unresolved_blockers()) == {
+        "ambiguity:CH1",
+        "critique:product-N1",
+        "critique:CF1",
+    }
 
     art = tmp_path / "runs" / rid / "deliberation-align.json"
     summary_raw = json.loads(art.read_text("utf-8"))
     summary = c.DeliberationSummary.model_validate(summary_raw)
     assert summary.stage == "align_deliberation" and summary.suppressed_duplicates == 1
-    assert set(summary.unresolved_blocking_ids) == {"N1", "CF1"}
+    assert set(summary.unresolved_blocking_ids) == {"product-N1", "CF1"}
 
     evs = [e.event_type for e in store.list_events(rid) if e.event_type.startswith("delib")]
     assert evs == ["deliberation.round_started", "deliberation.round_completed"]
@@ -137,7 +144,7 @@ def test_stage1_deliberation_id_alignment_timing_and_resynthesis(tmp_path: Path)
     clarified = stage.apply_clarifications(
         run_id=rid,
         answers={"CH1": "预置"},
-        resolutions={"N1": "预置", "CF1": "/api/v2/feed"},
+        resolutions={"product-N1": "预置", "CF1": "/api/v2/feed"},
     )
     resynthesized = stage.resynthesize_after_clarification(
         run_id=rid,
@@ -319,7 +326,7 @@ def test_stage1_engineering_critique_retries_until_evidence_refs_grounded(tmp_pa
 
     assert eng_attempts == 2
     assert any(
-        note.id == "E1" and note.evidence_refs == ["src/service.py:1"]
+        note.id == "engineering-E1" and note.evidence_refs == ["src/service.py:1"]
         for note in updated.minority_notes
     )
 
@@ -355,7 +362,7 @@ def test_stage1_critique_rejects_out_of_bounds_line_number(tmp_path: Path) -> No
 
     assert eng_attempts == 2
     assert any(
-        note.id == "E-OOB" and note.evidence_refs == ["app.py:1"]
+        note.id == "engineering-E-OOB" and note.evidence_refs == ["app.py:1"]
         for note in updated.minority_notes
     )
 
@@ -476,7 +483,8 @@ def test_stage1_deliberation_degrades_gracefully_and_preserves_gate_spec(tmp_pat
     assert any(amb.id == "AMB-1" for amb in spec.open_ambiguities)
     assert len(spec.minority_notes) == 2
     assert any(
-        n.id == "P3" and n.severity == c.CritiqueSeverity.BLOCKING for n in spec.minority_notes
+        n.id == "product-P3" and n.severity == c.CritiqueSeverity.BLOCKING
+        for n in spec.minority_notes
     )
     degraded_events = [
         ev for ev in store.list_events(rid) if ev.event_type == "align.critique_validation_degraded"
@@ -524,3 +532,258 @@ def test_non_aggregate_critique_prompt_omits_deliberation_caps(tmp_path: Path) -
     assert any(
         n.id == "P3" and n.severity == c.CritiqueSeverity.BLOCKING for n in updated.minority_notes
     )
+
+
+@pytest.mark.parametrize("qa_id", ["N2", "N1"])
+def test_stage1_deliberation_colliding_note_ids_keep_qa_blocker_and_independent_dispose(
+    tmp_path: Path, qa_id: str
+) -> None:
+    payloads = {
+        "product": _j(
+            notes=[
+                {
+                    "id": "N1",
+                    "perspective": "product",
+                    "severity": "warning",
+                    "summary": "首页需要补充新用户引导",
+                }
+            ]
+        ),
+        "qa": _j(
+            notes=[
+                {
+                    "id": qa_id,
+                    "perspective": "qa",
+                    "severity": "blocking",
+                    "summary": "未发布的草稿不应出现在公开搜索结果中",
+                }
+            ]
+        ),
+        "engineering": _j(),
+    }
+
+    store, rid, stage = _setup(
+        tmp_path,
+        responder=lambda msgs, _t: pb.LLMResponse(content=payloads[_role(msgs)]),
+    )
+    updated = stage.critique_spec(run_id=rid, aggregate=True)
+
+    expected_product_id = "product-N1"
+    expected_qa_id = f"qa-{qa_id}"
+    assert len(updated.minority_notes) == 2
+    by_id = {note.id: note for note in updated.minority_notes}
+    assert set(by_id) == {expected_product_id, expected_qa_id}
+    assert by_id[expected_product_id].perspective == c.CritiquePerspective.PRODUCT
+    assert by_id[expected_product_id].severity == c.CritiqueSeverity.WARNING
+    assert by_id[expected_qa_id].perspective == c.CritiquePerspective.QA
+    assert by_id[expected_qa_id].severity == c.CritiqueSeverity.BLOCKING
+    assert updated.unresolved_blockers() == [f"critique:{expected_qa_id}"]
+
+    # Verify headless/Zeus session reply router parses scoped IDs cleanly.
+    snap = {"status": c.RunStatus.AWAITING_HUMAN, "spec": updated, "plan": None}
+    fallback_llm = pb.MockLLMProvider(responder=lambda _m, _t: pb.LLMResponse(content="not-json"))
+    parsed_direct = parse_reply(
+        provider=fallback_llm,
+        message=f"{expected_qa_id} = 搜索查询强制过滤 status=published",
+        snapshot=snap,
+        pause_kind=PauseKind.CLARIFY,
+    )
+    assert parsed_direct.action == "clarify"
+    assert parsed_direct.resolutions == {expected_qa_id: "搜索查询强制过滤 status=published"}
+    working_llm = pb.MockLLMProvider(
+        responder=lambda _m, _t: pb.LLMResponse(
+            content=json.dumps(
+                {
+                    "action": "clarify",
+                    "resolutions": {expected_qa_id: "搜索查询强制过滤 status=published"},
+                    "message": "ok",
+                }
+            )
+        )
+    )
+    parsed_negated = parse_reply(
+        provider=working_llm,
+        message=f"不要用默认方案\n{expected_qa_id} = 搜索查询强制过滤 status=published",
+        snapshot=snap,
+        pause_kind=PauseKind.CLARIFY,
+    )
+    assert parsed_negated.action == "clarify"
+    assert parsed_negated.resolutions == {expected_qa_id: "搜索查询强制过滤 status=published"}
+
+    summary = c.DeliberationSummary.model_validate_json(
+        (tmp_path / "runs" / rid / "deliberation-align.json").read_text("utf-8")
+    )
+    assert {note.id for note in summary.merged_notes} == {expected_product_id, expected_qa_id}
+    assert summary.unresolved_blocking_ids == [expected_qa_id]
+
+    control = RunControl(store)
+    with pytest.raises(ValueError, match="unresolved blockers"):
+        control.confirm_spec(run_id=rid, approver="offline-test")
+
+    # Resolving the product warning must never clear the colliding QA blocker.
+    after_product = control.clarify_spec(
+        rid,
+        answers={},
+        resolutions={expected_product_id: "先记录，后续版本补充引导"},
+        actor="human",
+    )
+    assert after_product.unresolved_blockers() == [f"critique:{expected_qa_id}"]
+    with pytest.raises(ValueError, match="unresolved blockers"):
+        control.confirm_spec(run_id=rid, approver="offline-test")
+
+    # Resolving the QA blocker unblocks normal confirmation.
+    after_qa = control.clarify_spec(
+        rid,
+        answers={},
+        resolutions={expected_qa_id: "搜索查询强制过滤 status=published"},
+        actor="human",
+    )
+    assert after_qa.unresolved_blockers() == []
+    confirmed = control.confirm_spec(run_id=rid, approver="offline-test")
+    assert confirmed.status == c.SpecStatus.CONFIRMED
+
+    # Re-fusing the same deliberation round must be idempotent and never duplicate notes.
+    refused = _fuse_deliberation_into_spec(after_qa, summary)
+    assert len(refused.minority_notes) == 2
+    assert {note.id: note.resolved for note in refused.minority_notes} == {
+        expected_product_id: True,
+        expected_qa_id: True,
+    }
+
+
+def test_stage1_deliberation_fuse_order_invariance_idempotence_and_same_role_collision() -> None:
+    product = c.CritiqueNote(
+        id="N1",
+        perspective=c.CritiquePerspective.PRODUCT,
+        severity=c.CritiqueSeverity.WARNING,
+        summary="首页需要补充新用户引导",
+    )
+    qa = c.CritiqueNote(
+        id="N1",
+        perspective=c.CritiquePerspective.QA,
+        severity=c.CritiqueSeverity.BLOCKING,
+        summary="未发布的草稿不应出现在公开搜索结果中",
+    )
+
+    spec_pq = _fuse_deliberation_into_spec(
+        _seed(),
+        c.DeliberationSummary(
+            stage="align_deliberation", merged_notes=[product, qa], blocking_notes=[qa]
+        ),
+    )
+    spec_qp = _fuse_deliberation_into_spec(
+        _seed(),
+        c.DeliberationSummary(
+            stage="align_deliberation", merged_notes=[qa, product], blocking_notes=[qa]
+        ),
+    )
+    snapshot_pq = {
+        n.id: (n.perspective, n.severity, n.summary) for n in spec_pq.minority_notes
+    }
+    snapshot_qp = {
+        n.id: (n.perspective, n.severity, n.summary) for n in spec_qp.minority_notes
+    }
+    assert snapshot_pq == snapshot_qp
+    assert set(snapshot_pq) == {"product-N1", "qa-N1"}
+    assert spec_pq.unresolved_blockers() == ["critique:qa-N1"]
+    assert spec_qp.unresolved_blockers() == ["critique:qa-N1"]
+
+    # Repeated fusion with raw or prefixed summaries stays idempotent (no double prefix).
+    reloaded_raw = _fuse_deliberation_into_spec(
+        spec_pq,
+        c.DeliberationSummary(
+            stage="align_deliberation", merged_notes=[product, qa], blocking_notes=[qa]
+        ),
+    )
+    reloaded_prefixed = _fuse_deliberation_into_spec(
+        reloaded_raw,
+        c.DeliberationSummary(
+            stage="align_deliberation",
+            merged_notes=list(reloaded_raw.minority_notes),
+            blocking_notes=[
+                n for n in reloaded_raw.minority_notes if n.severity == c.CritiqueSeverity.BLOCKING
+            ],
+        ),
+    )
+    assert [n.id for n in reloaded_raw.minority_notes] == ["product-N1", "qa-N1"]
+    assert [n.id for n in reloaded_prefixed.minority_notes] == ["product-N1", "qa-N1"]
+
+    # Same perspective emitting two distinct N1 notes stays unique and order-invariant.
+    qa_other = c.CritiqueNote(
+        id="N1",
+        perspective=c.CritiquePerspective.QA,
+        severity=c.CritiqueSeverity.BLOCKING,
+        summary="私有笔记导出接口缺少权限校验",
+    )
+    same_ab = _fuse_deliberation_into_spec(
+        _seed(),
+        c.DeliberationSummary(
+            stage="align_deliberation", merged_notes=[qa, qa_other], blocking_notes=[qa, qa_other]
+        ),
+    )
+    same_ba = _fuse_deliberation_into_spec(
+        _seed(),
+        c.DeliberationSummary(
+            stage="align_deliberation", merged_notes=[qa_other, qa], blocking_notes=[qa_other, qa]
+        ),
+    )
+    assert len(same_ab.minority_notes) == 2
+    assert {n.id: n.summary for n in same_ab.minority_notes} == {
+        n.id: n.summary for n in same_ba.minority_notes
+    }
+    assert all(n.id.startswith("qa-N1-") for n in same_ab.minority_notes)
+
+
+def test_stage1_deliberation_colliding_conflict_and_choice_ids_across_perspectives(
+    tmp_path: Path,
+) -> None:
+    payloads = {
+        "product": _j(
+            choices=[
+                {
+                    "choice_id": "CH1",
+                    "question": "是否开放匿名浏览？",
+                    "options": ["开放", "需登录"],
+                }
+            ],
+            code_conflicts=[
+                {
+                    "conflict_id": "CF1",
+                    "summary": "首页接口与公开缓存策略冲突",
+                    "evidence_refs": ["app/feed.py:10"],
+                    "blocking": True,
+                }
+            ],
+        ),
+        "engineering": _j(
+            choices=[
+                {
+                    "choice_id": "CH1",
+                    "question": "分页是否采用游标模式？",
+                    "options": ["游标", "偏移量"],
+                }
+            ],
+            code_conflicts=[
+                {
+                    "conflict_id": "CF1",
+                    "summary": "路由层与鉴权中间件路径冲突",
+                    "evidence_refs": ["app/auth.py:22"],
+                    "blocking": True,
+                }
+            ],
+        ),
+        "qa": _j(),
+    }
+    store, rid, stage = _setup(
+        tmp_path,
+        responder=lambda msgs, _t: pb.LLMResponse(content=payloads[_role(msgs)]),
+    )
+    updated = stage.critique_spec(run_id=rid, aggregate=True)
+
+    assert len(updated.open_ambiguities) == 2
+    assert len({amb.id for amb in updated.open_ambiguities}) == 2
+    assert len(updated.minority_notes) == 2
+    assert len({note.id for note in updated.minority_notes}) == 2
+    assert len(updated.unresolved_blockers()) == 4
+    with pytest.raises(ValueError, match="unresolved blockers"):
+        RunControl(store).confirm_spec(run_id=rid, approver="offline-test")
