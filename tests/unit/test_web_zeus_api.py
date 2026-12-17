@@ -921,3 +921,206 @@ def test_thread_auto_titling_rename_handoff_and_nyx_sticky_note_writes(tmp_path:
         resp = client.get(path)
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
+
+
+def test_zeus_project_qa_aliases_runtime_config_and_distill_api(tmp_path: Path) -> None:
+    """Issue #383: project Q&A endpoint, spoken aliases, runtime config, manual & idle distill."""
+    from datetime import timedelta
+
+    from olympus.core.contracts import utc_now
+    from olympus.session.provisioning import ProjectProvisioner
+
+    home = tmp_path / "olympus-home"
+    app, client = _make_client(tmp_path, olympus_home=home)
+    proj_a_dir = tmp_path / "repos" / "olympus4swe"
+    proj_b_dir = tmp_path / "repos" / "shipreid"
+    proj_a_dir.mkdir(parents=True)
+    proj_b_dir.mkdir(parents=True)
+
+    prov = ProjectProvisioner(olympus_home=home, allowed_roots=(tmp_path / "repos",))
+    proj_a = prov.register_project(
+        root_path=proj_a_dir, name="Olympus4SWE", slug="olympus4swe"
+    ).project
+    proj_b = prov.register_project(
+        root_path=proj_b_dir, name="ShipReID", slug="shipreid"
+    ).project
+
+    # 1. Update spoken aliases via PATCH /api/zeus/projects/{slug}/aliases.
+    alias_resp = client.patch(
+        "/api/zeus/projects/shipreid/aliases",
+        json={"aliases": ["船只识别", "船舶实验", "船只识别"]},
+    )
+    assert alias_resp.status_code == 200
+    assert alias_resp.json()["project"]["aliases"] == ["船只识别", "船舶实验"]
+
+    # 2. Seed interleaved B1 -> A1 -> B2 messages and verify project-scoped Q&A query.
+    tid = client.post("/api/zeus/threads", json={"title": "Interleaved"}).json()["thread"][
+        "thread_id"
+    ]
+    gstore = GlobalStore(home / "global.db")
+    gstore.append_zeus_message(
+        thread_id=tid,
+        role="user",
+        content="固定随机种子测 baseline",
+        project_id=proj_b.project_id,
+        project_slug=proj_b.slug,
+    )
+    gstore.append_zeus_message(
+        thread_id=tid,
+        role="assistant",
+        content="ShipReID baseline mAP = 74.2%.",
+        project_id=proj_b.project_id,
+        project_slug=proj_b.slug,
+    )
+    gstore.append_zeus_message(
+        thread_id=tid,
+        role="user",
+        content="侧边栏改成三态",
+        project_id=proj_a.project_id,
+        project_slug=proj_a.slug,
+    )
+    gstore.append_zeus_message(
+        thread_id=tid,
+        role="assistant",
+        content="已完成 Olympus4SWE 三态侧边栏。",
+        project_id=proj_a.project_id,
+        project_slug=proj_a.slug,
+    )
+    gstore.append_zeus_message(
+        thread_id=tid,
+        role="user",
+        content="在 baseline 上加多尺度增强",
+        project_id=proj_b.project_id,
+        project_slug=proj_b.slug,
+    )
+    gstore.append_zeus_message(
+        thread_id=tid,
+        role="assistant",
+        content="已接续 74.2% 基线启动多尺度实验。",
+        project_id=proj_b.project_id,
+        project_slug=proj_b.slug,
+    )
+
+    qa_resp = client.get("/api/zeus/projects/shipreid/messages")
+    assert qa_resp.status_code == 200
+    qa_body = qa_resp.json()
+    assert qa_body["total_count"] == 4
+    assert [m["content"] for m in qa_body["messages"]] == [
+        "固定随机种子测 baseline",
+        "ShipReID baseline mAP = 74.2%.",
+        "在 baseline 上加多尺度增强",
+        "已接续 74.2% 基线启动多尺度实验。",
+    ]
+
+    # 3. Runtime config GET / PATCH round-trip.
+    rt0 = client.get("/api/zeus/runtime-config")
+    assert rt0.status_code == 200
+    assert rt0.json()["config"]["idle_distill_minutes"] == 20
+    assert rt0.json()["config"]["auto_pull_project_drawer"] is True
+
+    rt1 = client.patch(
+        "/api/zeus/runtime-config",
+        json={
+            "idle_distill_minutes": 15,
+            "router_provider": "mock",
+            "router_model": "mock-fast",
+            "auto_pull_project_drawer": False,
+        },
+    )
+    assert rt1.status_code == 200
+    cfg = rt1.json()["config"]
+    assert cfg["idle_distill_minutes"] == 15
+    assert cfg["router_provider"] == "mock"
+    assert cfg["router_model"] == "mock-fast"
+    assert cfg["auto_pull_project_drawer"] is False
+
+    rt2 = client.patch("/api/zeus/runtime-config", json={"clear_router": True})
+    assert rt2.status_code == 200
+    assert rt2.json()["config"]["router_provider"] is None
+
+    # Carbon P1-6 regression: explicit null clears router_model & concurrent PATCH never errors.
+    rt_set = client.patch(
+        "/api/zeus/runtime-config",
+        json={"router_provider": "mock", "router_model": "mock-fast"},
+    )
+    assert rt_set.json()["config"]["router_model"] == "mock-fast"
+    rt_null = client.patch("/api/zeus/runtime-config", json={"router_model": None})
+    assert rt_null.status_code == 200
+    assert rt_null.json()["config"]["router_model"] is None
+    assert rt_null.json()["config"]["router_provider"] == "mock"
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _patch_idle(mins: int) -> int:
+        return client.patch(
+            "/api/zeus/runtime-config", json={"idle_distill_minutes": mins}
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        statuses = list(pool.map(_patch_idle, [15, 20, 30, 15, 20, 30]))
+    assert all(code == 200 for code in statuses)
+    client.patch(
+        "/api/zeus/runtime-config",
+        json={"clear_router": True, "idle_distill_minutes": 15},
+    )
+
+    # Carbon P1-2 regression: heterogeneous router_provider never inherits main base_url.
+    seen_provider_calls: list[tuple[str | None, str | None, str | None]] = []
+    orig_resolve = app.zeus_bridge._resolve_live_provider
+
+    def _spy_resolve(
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+    ) -> Any:
+        seen_provider_calls.append((provider, model, base_url))
+        return MockLLMProvider(model_name=model or "spy-model")
+
+    app.zeus_bridge._resolve_live_provider = _spy_resolve  # type: ignore[method-assign]
+    try:
+        app.zeus_bridge._build_zeus_service(
+            provider="openai",
+            model="gpt-4o",
+            base_url="http://127.0.0.1:11434/v1",
+            router_provider_name="anthropic",
+            router_model="claude-haiku",
+        )
+    finally:
+        app.zeus_bridge._resolve_live_provider = orig_resolve  # type: ignore[method-assign]
+    assert seen_provider_calls[0] == ("openai", "gpt-4o", "http://127.0.0.1:11434/v1")
+    assert seen_provider_calls[1] == ("anthropic", "claude-haiku", None)
+
+    # 4. Manual distill API + thread detail digests projection.
+    distill_resp = client.post(f"/api/zeus/threads/{tid}/distill")
+    assert distill_resp.status_code == 200
+    dig = distill_resp.json()["digest"]
+    assert dig is not None
+    assert dig["generation"] == 0
+    assert dig["message_count"] == 6
+    assert "shipreid" in dig["project_highlights"]
+    assert distill_resp.json()["thread"]["generation"] == 1
+
+    detail = client.get(f"/api/zeus/threads/{tid}").json()
+    assert len(detail["digests"]) == 1
+    assert detail["digests"][0]["digest_id"] == dig["digest_id"]
+
+    # 5. Idle sweeper distills gen#1 after threshold elapses.
+    gstore.append_zeus_message(
+        thread_id=tid,
+        role="user",
+        content="确认第二轮实验指标",
+        project_id=proj_b.project_id,
+        project_slug=proj_b.slug,
+    )
+    swept_early = app.zeus_bridge.sweep_idle_threads(
+        now=utc_now() + timedelta(minutes=5), use_llm=False
+    )
+    assert swept_early == []
+    swept_idle = app.zeus_bridge.sweep_idle_threads(
+        now=utc_now() + timedelta(minutes=25), use_llm=False
+    )
+    assert len(swept_idle) == 1
+    assert swept_idle[0].generation == 1
+    assert swept_idle[0].trigger == "idle_auto"
+    assert len(client.get(f"/api/zeus/digests?thread_id={tid}").json()["digests"]) == 2
