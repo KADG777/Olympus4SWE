@@ -1427,6 +1427,261 @@ def test_requirement_quality_resets_on_new_spec_and_read_only_after_approval(wor
     expect(saved.locator(".btn")).to_have_count(0)
 
 
+def _comparison_specs():
+    base = GoalSpec(
+        goal="日常集支持搜索、草稿和收藏。", actors=["读者", "作者"],
+        deliverable_kind="web_app", observable_surfaces=["Web"], test_seams=["/notes"],
+        out_of_scope=["跨站发布"],
+        requirements=[
+            RequirementItem(id="FR-01", description="支持笔记搜索", actor="读者",
+                            acceptance_criteria=["快速返回搜索结果"]),
+            RequirementItem(id="FR-02", description="支持保存草稿", actor="作者",
+                            acceptance_criteria=["保存后在草稿箱可见"]),
+            RequirementItem(id="FR-03", description="支持收藏", actor="读者",
+                            acceptance_criteria=["收藏后出现在收藏夹"]),
+        ],
+    )
+    after = GoalSpec.model_validate({
+        **base.model_dump(exclude={"content_hash"}), "version": 2,
+        "requirements": [
+            {"id": "FR-01", "description": "支持关键词、城市和标签组合搜索", "actor": "读者",
+             "acceptance_criteria": ["同时满足三项筛选条件的笔记才会返回",
+                                     "搜索结果在 500 毫秒内返回"]},
+            {"id": "FR-02", "description": "草稿仅作者可见，保存失败保留编辑内容", "actor": "作者",
+             "acceptance_criteria": ["保存后在草稿箱可见",
+                                     "非作者访问时拒绝读取", "保存失败保留编辑内容"]},
+            {"id": "FR-03", "description": "重复收藏保持幂等，取消收藏后同步更新数量",
+             "actor": "读者",
+             "acceptance_criteria": ["收藏后出现在收藏夹", "重复收藏不增加计数", "取消后计数减一"]},
+        ],
+        "minority_notes": [
+            {"id": "product-search", "summary": "[FR-01] 补充组合筛选范围。",
+             "perspective": "product",
+             "severity": "warning", "resolved": True,
+             "resolution_note": "采纳三项交集规则，避免跨城市的同名结果混入。"},
+            {"id": "engineering-drafts", "summary": "[FR-02] 明确草稿的可见性。",
+             "perspective": "engineering",
+             "severity": "warning", "resolved": True,
+             "resolution_note": "采纳访问限制与失败保护，防止草稿泄露或丢失。"},
+            {"id": "qa-save", "summary": "[FR-03] 验证反复点击收藏。", "perspective": "qa",
+             "severity": "warning", "resolved": True,
+             "resolution_note": "采纳计数断言，让重复点击和取消操作都可验证。"},
+        ],
+    })
+    return base, after
+
+
+def _comparison_run(store):
+    run_id = store.create_run(run_id="run-daily-notes-compare",
+                              title="日常集 · 需求版本对照（示例）")
+    base, after = _comparison_specs()
+    store.save_spec(run_id, base)
+    store.record_approval(ApprovalRecord(
+        run_id=run_id, target=ApprovalTarget.GOAL_SPEC, target_id=base.spec_id,
+        target_hash=base.content_hash, approver="human", decision=ApprovalDecision.APPROVED,
+    ))
+    store.save_design(run_id, DesignSpec.model_validate({
+        "spec_id": base.spec_id, "spec_hash": base.content_hash,
+        "architecture_summary": "搜索、写作与收藏分别实现。",
+        "modules": [
+            {"id": key, "name": name, "responsibility": name, "requirement_refs": [ref],
+             "target_paths": [f"{key}.py"]}
+            for key, name, ref in [("search", "笔记搜索", "FR-01"), ("drafts", "草稿管理", "FR-02"),
+                                   ("favorites", "收藏服务", "FR-03")]
+        ],
+    }))
+    store.append_event(run_id=run_id, stage="align", actor="zeus",
+                       event_type="run.revision_requested",
+                       payload={"feedback": "[FR-02 / #1] 明确草稿权限与保存失败后的行为。"})
+    store.save_spec(run_id, after)
+    store.set_run_status(run_id, RunStatus.AWAITING_HUMAN, actor="align", stage="align")
+    return run_id
+
+
+def test_requirement_comparison_approved_baseline_evidence_and_module(workbench, browser):
+    store, _, url = workbench
+    run_id = _comparison_run(store)
+    for _ in range(82):
+        store.append_event(run_id=run_id, stage="align", actor="later",
+                           event_type="run.revision_requested",
+                           payload={"feedback": "[FR-02] Unrelated later feedback"})
+    page = browser.new_page()
+    writes = []
+    page.on("request", lambda req: writes.append(req.method) if req.method != "GET" else None)
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    panel = page.locator(".req-diff")
+    expect = playwright.expect
+    expect(panel).to_have_count(1)
+    panel.locator("summary").click()
+    expect(panel).to_contain_text("v1 → v2")
+    expect(panel).to_contain_text("新增验收 6")
+    expect(panel).to_contain_text("移除验收 1")
+    expect(panel).to_contain_text("验收条件 3 → 8")
+    expect(panel).to_contain_text("规则待核对 2 → 0")
+    expect(panel.locator("article")).to_have_count(3)
+    draft = panel.get_by_role("article", name="FR-02")
+    expect(draft).to_contain_text("支持保存草稿")
+    expect(draft).to_contain_text("草稿仅作者可见")
+    expect(draft).to_contain_text("采纳访问限制")
+    expect(draft).to_contain_text("工程视角")
+    expect(draft).not_to_contain_text("later")
+    expect(draft.get_by_role("button", name=re.compile("zeus · #"))).to_be_visible()
+    expect(draft.locator(".req-diff-checks")).not_to_contain_text("保存后在草稿箱可见")
+    draft.get_by_role("button", name="草稿管理").click()
+    expect(page.locator(".architecture-picker select")).to_have_value("module:drafts")
+    draft.get_by_role("button", name=re.compile("zeus · #")).click()
+    expect(page.locator("#view-events details[open] pre")).to_contain_text("run.revision_requested")
+    assert not writes
+
+
+def test_requirement_comparison_only_links_modules_bound_to_compared_versions(workbench, browser):
+    store, _, url = workbench
+    run_id = _comparison_run(store)
+    snapshot = store.get_run(run_id)
+    spec, design = snapshot["spec"], snapshot["design"]
+    assert spec and design
+    # Same spec ID and requirement refs, different fingerprint. The matrix alone
+    # cannot establish whether these modules belong to either compared version.
+    other = spec.model_copy(update={"version": 3})
+    store.save_design(run_id, design.model_copy(update={
+        "version": 2, "spec_hash": other.content_hash,
+    }))
+    page = browser.new_page()
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    panel = page.locator(".req-diff")
+    panel.locator("summary").click()
+    draft = panel.get_by_role("article", name="FR-02")
+    expect = playwright.expect
+    expect(draft).to_contain_text("设计版本未匹配")
+    module = draft.get_by_role("button", name="草稿管理")
+    expect(module).to_have_count(0)
+    store.save_design(run_id, design.model_copy(update={
+        "version": 3, "spec_hash": spec.content_hash,
+    }))
+    expect(draft).to_contain_text("依据需求 v2")
+    module.click()
+    expect(page.locator(".architecture-picker select")).to_have_value("module:drafts")
+
+
+def test_requirement_comparison_deliberation_references_and_dispositions(workbench, browser):
+    store, _, url = workbench
+    run_id = store.create_run(title="三视角评审")
+    first = _quality_spec()
+    store.save_spec(run_id, first)
+    store.record_approval(ApprovalRecord(
+        run_id=run_id, target=ApprovalTarget.GOAL_SPEC, target_id=first.spec_id,
+        target_hash=first.content_hash, approver="human", decision=ApprovalDecision.APPROVED,
+    ))
+    second = GoalSpec.model_validate({
+        **first.model_dump(exclude={"content_hash"}), "version": 2,
+        "requirements": [
+            {**r.model_dump(), "description": r.description + "（修订）"}
+            for r in first.requirements
+        ],
+        "minority_notes": [
+            {"id": key, "summary": key, "perspective": "qa", "evidence_refs": [ref],
+             "severity": "warning", "resolved": True, "resolution_note": reason}
+            for key, ref, reason in [
+                ("time", "AC-01", "[adopt] 明确搜索时限"),
+                ("access", "FR-02", "[accept_risk] 上线前另行核查"),
+                ("files", "FR-03", "[defer_out_of_scope] 留到下个版本"),
+                ("other", "FR-050", "[adopt] 无关条款"),
+            ]
+        ],
+    })
+    store.save_spec(run_id, second, extra_events=[
+        ("align", "spec.resynthesized", {
+            "spec_id": second.spec_id, "version": 2, "spec_hash": second.content_hash,
+            "previous_spec_hash": first.content_hash,
+        }),
+    ])
+    store.append_event(run_id=run_id, stage="align_deliberation", actor="reviewer",
+                       event_type="deliberation.human_interjected", payload={"target_id": "time"})
+    page = browser.new_page()
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    panel = page.locator(".req-diff")
+    panel.locator("summary").click()
+    search = panel.get_by_role("article", name="FR-01")
+    expect = playwright.expect
+    expect(search).to_contain_text("reviewer · #")
+    expect(search).to_contain_text("采纳理由")
+    expect(search).to_contain_text("明确搜索时限")
+    expect(panel.get_by_role("article", name="FR-02")).to_contain_text("已带风险放行")
+    expect(panel.get_by_role("article", name="FR-03")).to_contain_text("已移出本期范围")
+    expect(panel.get_by_role("article", name="FR-05")).to_contain_text("未记录")
+    expect(panel).not_to_contain_text("无关条款")
+    expect(panel).not_to_contain_text("[adopt]")
+
+
+def test_requirement_comparison_live_unapproved_and_missing_original(workbench, browser):
+    store, _, url = workbench
+    base, after = _comparison_specs()
+    run_id = store.create_run(title="讨论修订")
+    store.save_spec(run_id, base)
+    page = browser.new_page(viewport={"width": 375, "height": 850})
+    page.goto(f"{url}/?run={run_id}&lang=en#topology")
+    expect = playwright.expect
+    expect(page.locator('[data-review-action="approve_spec"]')).to_be_visible()
+    expect(page.locator(".req-diff")).to_have_count(0)
+    store.save_spec(run_id, after)
+    panel = page.locator(".req-diff")
+    panel.locator("summary").click()
+    expect(panel).to_contain_text("Seen on this page")
+    expect(panel.locator("article")).to_have_count(3)
+    assert panel.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+    store.record_approval(ApprovalRecord(
+        run_id=run_id, target=ApprovalTarget.GOAL_SPEC, target_id=after.spec_id,
+        target_hash=after.content_hash, approver="human", decision=ApprovalDecision.APPROVED,
+    ))
+    page.locator('[data-review-action="approve_spec"]').wait_for(state="detached")
+    page.locator('[href="#design"]').click()
+    page.locator("#run-spec-detail .req-diff summary").click()
+    expect(panel).to_contain_text("支持保存草稿")
+    page.reload()
+    panel.locator("summary").click()
+    expect(panel).to_contain_text("Previous text unavailable")
+    expect(panel.locator("article")).to_have_count(0)
+    panel.get_by_role("button", name=re.compile("Save v1")).click()
+    expect(page.locator("#view-events details[open] pre")).to_contain_text("spec.saved")
+
+
+def test_requirement_comparison_matches_ids_and_criteria_across_three_versions(workbench, browser):
+    store, _, url = workbench
+    run_id = store.create_run(title="版本切换")
+    first = _quality_spec()
+    store.save_spec(run_id, first)
+    page = browser.new_page()
+    page.goto(f"{url}/?run={run_id}&lang=zh")
+    expect = playwright.expect
+    expect(page.locator('[data-review-action="approve_spec"]')).to_be_visible()
+    search, drafts, upload, _, _ = first.requirements
+    new_search = RequirementItem.model_validate({
+        "id": search.id, "actor": search.actor, "description": search.description,
+        "source_ref": search.source_ref,
+        "ears_criteria": [{"id": "AC-01", "pattern": "event_driven", "condition": "输入城市名",
+                           "outcome": "500 毫秒内返回匹配的笔记"}],
+    })
+    second = first.model_copy(update={
+        "version": 2, "requirements": [drafts, new_search, upload, upload,
+                                       drafts.model_copy(update={"id": "FR-06"})],
+    })
+    store.save_spec(run_id, second)
+    panel = page.locator(".req-diff")
+    panel.locator("summary").click()
+    expect(panel.get_by_role("article", name="FR-01")).to_contain_text("修改验收")
+    expect(panel.get_by_role("article", name="FR-01")).not_to_contain_text("新增验收")
+    expect(panel).to_contain_text("编号缺失或重复")
+    for name, count in (("新增 1", 1), ("移除 2", 2), ("未变 1", 1)):
+        panel.get_by_role("button", name=name, exact=True).click()
+        expect(panel.locator("article")).to_have_count(count)
+    store.save_spec(run_id, first.model_copy(update={"version": 3}))
+    expect(panel.locator("summary")).to_contain_text("v2 → v3")
+    expect(panel.locator("select")).to_be_visible()
+    panel.locator("select").select_option(value=first.content_hash)
+    expect(panel).to_contain_text("未变 5")
+    expect(panel).not_to_contain_text("编号缺失或重复")
+
+
 def test_goal_rereview_shows_permission_impact_after_live_update(workbench, browser):
     store, _, url = workbench
     run_id = store.create_run(title="导出权限返审")
