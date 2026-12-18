@@ -55,6 +55,7 @@ import {
   type View,
 } from "../lib/labels";
 import { captureReadingPosition, highlightProgress } from "../lib/readingPosition";
+import { priorGoals } from "../lib/requirementComparison";
 import { navigateRoute, parseRoute, type AppRoute } from "./routes";
 
 export type Theme = "light" | "dark";
@@ -188,6 +189,7 @@ export interface WorkbenchState {
   pendingRulingTotal: number;
   runId: string | null;
   projection: RunProjection | null;
+  priorGoals: GoalSpec[];
   view: View;
   eventFocus: { runId: string; seq: number } | null;
   designFocus: { runId: string; designHash: string; moduleId: string } | null;
@@ -393,6 +395,7 @@ export class Workbench {
       pendingRulingTotal: 0,
       runId: initialRunId,
       projection: null,
+      priorGoals: [],
       view,
       selectedTaskId: this.params.get("task") || null,
       workflowNode: null,
@@ -726,6 +729,7 @@ export class Workbench {
       } else {
         s.runId = null;
         s.projection = null;
+        s.priorGoals = [];
         s.dockOpen = false;
         s.userOpenedDock = false;
         s.activeSurface = "board";
@@ -737,6 +741,7 @@ export class Workbench {
     if (s.runId === runId) {
       s.runId = null;
       s.projection = null;
+      s.priorGoals = [];
     }
     this.commit();
   }
@@ -915,6 +920,7 @@ export class Workbench {
     if (previous?.plan?.content_hash !== projection.plan?.content_hash) {
       s.openedPlanGraphHash = null;
     }
+    s.priorGoals = priorGoals(projection, previous, s.priorGoals);
     s.projection = projection;
     const nodes = projection.dag.nodes || [];
     if (!s.selectedTaskId || !nodes.some((node) => node.task_id === s.selectedTaskId)) {

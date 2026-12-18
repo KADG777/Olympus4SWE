@@ -66,7 +66,7 @@ export function DesignView({ state, workbench }: { state: WorkbenchState; workbe
                   )}
                 </>
               )}
-            {spec ? <GoalSpecCard spec={spec} projection={projection} /> : null}
+            {spec ? <GoalSpecCard spec={spec} projection={projection} workbench={workbench} /> : null}
           </>
         )}
       </div>

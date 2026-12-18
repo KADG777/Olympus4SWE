@@ -1,4 +1,6 @@
 import type { DesignSpec, GoalSpec, RunProjection } from "../api/types";
+import type { Workbench } from "../state/workbench";
+import { RequirementComparison } from "./RequirementComparison";
 import { useT } from "../i18n";
 import { localized } from "../i18n/localized";
 import { formatSchemaFields } from "../lib/designStructure";
@@ -181,7 +183,9 @@ function ListOrNone({ items }: { items: string[] | undefined }) {
   );
 }
 
-export function GoalSpecCard({ spec, projection }: { spec: GoalSpec; projection: RunProjection }) {
+export function GoalSpecCard({ spec, projection, workbench }: {
+  spec: GoalSpec; projection: RunProjection; workbench: Workbench;
+}) {
   const t = useT();
   const blockers = unresolvedAmbiguities(projection.spec);
   return (
@@ -212,9 +216,10 @@ export function GoalSpecCard({ spec, projection }: { spec: GoalSpec; projection:
           })}
         </Notice>
       ) : null}
-      {!projection.approval_reviews?.approve_spec && (
-        <RequirementQuality key={`${projection.run_id}:${spec.content_hash}`} spec={spec} />
-      )}
+      {!projection.approval_reviews?.approve_spec && <>
+        <RequirementComparison key={`${projection.run_id}:${spec.content_hash}`} run={projection} spec={spec} workbench={workbench} />
+        <RequirementQuality key={`quality:${projection.run_id}:${spec.content_hash}`} spec={spec} />
+      </>}
       <Card title={t("需求与 EARS 验收")}>
         <div className="spec-requirements">
           <RequirementList spec={spec} />

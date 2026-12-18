@@ -16,6 +16,7 @@ import { localizedTable } from "../i18n/localized";
 import { APPROVAL_BUTTONS, APPROVAL_LABELS, localizeError, taskBlocker, type Variant } from "../lib/labels";
 import type { ApprovalOrigin, Workbench, WorkbenchState } from "../state/workbench";
 import { PlanDeliveryReview } from "./PlanDeliveryReview";
+import { RequirementComparison } from "./RequirementComparison";
 import { RequirementQuality } from "./RequirementQuality";
 import { DesignStructure, DesignTradeoff } from "./spec";
 import { Badge } from "./ui";
@@ -222,6 +223,9 @@ export function ApprovalReviewCard({
         {`${title}${artifact.version ? ` · v${artifact.version}` : ""}`}
       </h3>
       {review.comparison_gap ? <p>{review.comparison_gap}</p> : null}
+      {action === "approve_spec" && workbench && projection?.spec && (
+        <RequirementComparison workbench={workbench} run={projection} spec={projection.spec} />
+      )}
       {action === "approve_spec" && (
         <RequirementQuality spec={artifact as GoalSpec} draft={revisionFeedback}
           disabled={approveDisabled} onAdd={addFeedback} />
