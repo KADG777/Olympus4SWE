@@ -1534,6 +1534,35 @@ def test_requirement_comparison_approved_baseline_evidence_and_module(workbench,
     assert not writes
 
 
+def test_requirement_comparison_only_links_modules_bound_to_compared_versions(workbench, browser):
+    store, _, url = workbench
+    run_id = _comparison_run(store)
+    snapshot = store.get_run(run_id)
+    spec, design = snapshot["spec"], snapshot["design"]
+    assert spec and design
+    # Same spec ID and requirement refs, different fingerprint. The matrix alone
+    # cannot establish whether these modules belong to either compared version.
+    other = spec.model_copy(update={"version": 3})
+    store.save_design(run_id, design.model_copy(update={
+        "version": 2, "spec_hash": other.content_hash,
+    }))
+    page = browser.new_page()
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    panel = page.locator(".req-diff")
+    panel.locator("summary").click()
+    draft = panel.get_by_role("article", name="FR-02")
+    expect = playwright.expect
+    expect(draft).to_contain_text("设计版本未匹配")
+    module = draft.get_by_role("button", name="草稿管理")
+    expect(module).to_have_count(0)
+    store.save_design(run_id, design.model_copy(update={
+        "version": 3, "spec_hash": spec.content_hash,
+    }))
+    expect(draft).to_contain_text("依据需求 v2")
+    module.click()
+    expect(page.locator(".architecture-picker select")).to_have_value("module:drafts")
+
+
 def test_requirement_comparison_deliberation_references_and_dispositions(workbench, browser):
     store, _, url = workbench
     run_id = store.create_run(title="三视角评审")
