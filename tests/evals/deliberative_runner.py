@@ -49,6 +49,7 @@ from olympus.providers.base import (
 from olympus.providers.factory import build_provider
 from olympus.stages.align import AlignStage
 from olympus.stages.deliberation import DeliberationStage, DesignDeliberationState
+from tests.evals.deliberative_contribution import score_contribution
 from tests.evals.deliberative_schemas import (
     BlindedJudgePairVerdict,
     DeliberativeCaseRecord,
@@ -211,6 +212,18 @@ def _load_align_summary(artifacts_root: Path, run_id: str) -> DeliberationSummar
     if not path.is_file():
         return None
     return DeliberationSummary.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+class _TrialStore(RunStore):
+    """Keep the first committed draft in memory before critique and gate responses."""
+
+    initial_spec: GoalSpec | None = None
+
+    def save_spec(self, run_id: str, spec: GoalSpec, **kwargs: Any) -> int:
+        revision = super().save_spec(run_id, spec, **kwargs)
+        if self.initial_spec is None:
+            self.initial_spec = spec.model_copy(deep=True)
+        return revision
 
 
 def _ledger_snapshot(store: RunStore, run_id: str) -> tuple[int, int, int]:
@@ -1001,7 +1014,7 @@ class DeliberativeEvalRunner:
             artifacts_root = tmp_path / "runs"
             _materialize_git_repo(repo_dir, case.repo_files)
 
-            store = RunStore(tmp_path / "olympus.db")
+            store = _TrialStore(tmp_path / "olympus.db")
             run_id = store.create_run(
                 title=f"{case.case_id}:{variant}",
                 workflow_name=variant,
@@ -1049,7 +1062,7 @@ class DeliberativeEvalRunner:
         case: DeliberativeEvalCase,
         variant: DeliberativeVariant,
         trial: int,
-        store: RunStore,
+        store: _TrialStore,
         run_id: str,
         provider: LLMProvider,
         exec_drivers: ExecutionDriversConfig,
@@ -1244,6 +1257,17 @@ class DeliberativeEvalRunner:
             total_latency_s=total_latency,
             failure_stage=failure_stage,
             topology=definition.topology or "modular_product",
+        )
+        s1.contribution = score_contribution(
+            case,
+            initial=store.initial_spec,
+            spec=spec,
+            align_summary=align_summary,
+            design=design,
+            plan=plan,
+            events=events,
+            completed_to_plan=delivery.completed_to_plan,
+            total_tokens=delivery.total_tokens,
         )
         composite = compute_composite_score(s1, s2, delivery)
         bottleneck = (

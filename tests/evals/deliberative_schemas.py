@@ -110,6 +110,33 @@ class StageTimingSlice(StrictModel):
     detail: str = ""
 
 
+class GapEvidence(StrictModel):
+    """One previously missing rubric topic with independent, auditable evidence."""
+
+    anchor_id: str
+    # Note id -> review perspective. Multiple reviewers do not multiply the score.
+    reviewers: dict[str, str]
+    requirement_ids: list[str]
+    # Explicit review note -> requirement links, separate from topic similarity.
+    linked_requirements: dict[str, list[str]]
+    module_ids: list[str]
+    executable_criteria: list[str]
+
+
+class DiscussionContribution(StrictModel):
+    """Evidence added between first persisted GoalSpec and evaluated specification."""
+
+    initial_hash: str
+    final_hash: str
+    gaps: list[GapEvidence]
+    human_adopted_note_ids: list[str]
+    automatic_resolution_ids: list[str]
+    added_criteria: list[str]
+    added_executable_criteria: list[str]
+    effective_anchor_ids: list[str]
+    tokens_per_effective_gap: float | None = Field(default=None, ge=0)
+
+
 class Stage1DeliberationMetrics(StrictModel):
     """Deterministic Stage 1 GoalSpec and multi-perspective critique metrics."""
 
@@ -126,6 +153,7 @@ class Stage1DeliberationMetrics(StrictModel):
     evidence_grounded_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
     suppressed_duplicates: int = Field(default=0, ge=0)
     clarifications_applied: int = Field(default=0, ge=0)
+    contribution: DiscussionContribution | None = None
 
 
 class Stage2DeliberationMetrics(StrictModel):
