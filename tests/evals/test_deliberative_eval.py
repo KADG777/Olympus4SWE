@@ -143,11 +143,23 @@ def test_deliberative_vs_product_mock_end_to_end_gates_and_deltas(tmp_path: Path
         assert d_rec.stage2.decision_bound_to_design is True
         assert d_rec.delivery.total_tokens > p_rec.delivery.total_tokens
 
-    # Beneficial cases show positive triangulation delta; anti-pattern scales down via surgical tier
+    # The mock adds review notes but writes exactly the same requirements in both variants.
+    # Extra perspectives must not manufacture a gain on an unchanged specification.
+    for cid in ("DB-001", "DB-004", "DB-007"):
+        reviewed = by_key[(cid, "deliberative_blueprint")].stage1
+        plain = by_key[(cid, "product_blueprint")].stage1
+        assert reviewed.matched_anchor_ids == plain.matched_anchor_ids
+        assert reviewed.contribution and not reviewed.contribution.effective_anchor_ids
+        assert reviewed.contribution.tokens_per_effective_gap is None
+        assert not reviewed.contribution.human_adopted_note_ids
+        if cid == "DB-001":
+            assert reviewed.contribution.gaps
+            assert reviewed.contribution.automatic_resolution_ids
+            assert all(not gap.requirement_ids for gap in reviewed.contribution.gaps)
     by_kind = {row.scenario_kind: row for row in report.by_scenario_kind}
     amb = by_kind[DeliberativeScenarioKind.AMBIGUOUS_PRODUCT]
-    assert amb.triangulation_delta > 0.0
-    assert by_kind[DeliberativeScenarioKind.CONTESTED_ARCHITECTURE_RFC].triangulation_delta > 0.0
+    assert amb.triangulation_delta == 0.0
+    assert by_kind[DeliberativeScenarioKind.CONTESTED_ARCHITECTURE_RFC].triangulation_delta == 0.0
     anti = by_kind[DeliberativeScenarioKind.CONTROL_ANTI_PATTERN]
     assert anti.triangulation_delta == 0.0
     assert anti.token_overhead_ratio is not None
@@ -157,6 +169,9 @@ def test_deliberative_vs_product_mock_end_to_end_gates_and_deltas(tmp_path: Path
     assert len(report.judge_verdicts) == 3
     md = render_markdown_report(report)
     assert "## Head-to-Head Variant Scorecard" in md
+    assert "## Discussion contribution" in md
+    assert "Tokens / gap" in md
+    assert "DB-001-A2" in md
     assert "## Scenario-Kind Breakdown" in md
     assert "## Top Failure & Latency Bottleneck Traces" in md
 

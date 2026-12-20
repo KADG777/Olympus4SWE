@@ -23,6 +23,11 @@ from olympus.core.contracts import (
 from olympus.core.dag import validate_design_spec, validate_plan
 from olympus.providers.base import ChatMessage, LLMProvider
 from olympus.stages.deliberation import DesignDeliberationState
+from tests.evals.deliberative_contribution import (
+    commitment_text,
+    covered_requirements,
+    review_notes,
+)
 from tests.evals.deliberative_schemas import (
     BlindedJudgePairVerdict,
     BottleneckTraceEntry,
@@ -81,10 +86,6 @@ def _extract_tokens(text: str) -> set[str]:
     }
 
 
-def _contains_any_keyword(corpus_lower: str, keywords: Sequence[str]) -> bool:
-    return any(kw.strip().lower() in corpus_lower for kw in keywords if kw.strip())
-
-
 def _is_valid_workspace_evidence_ref(ref: str, workspace_root: Path) -> bool:
     match = _EVIDENCE_REF_RE.match(ref.strip())
     if match is None:
@@ -103,15 +104,6 @@ def _is_valid_workspace_evidence_ref(ref: str, workspace_root: Path) -> bool:
         return False
     line_count = len(target.read_text(encoding="utf-8", errors="replace").splitlines())
     return start <= max(1, line_count)
-
-
-def _spec_corpus(spec: GoalSpec | None, align_summary: DeliberationSummary | None) -> str:
-    chunks: list[str] = []
-    if spec is not None:
-        chunks.append(spec.model_dump_json())
-    if align_summary is not None:
-        chunks.append(align_summary.model_dump_json())
-    return "\n".join(chunks).lower()
 
 
 def _design_corpus(
@@ -138,18 +130,17 @@ def score_stage1(
     clarifications_applied: int = 0,
 ) -> Stage1DeliberationMetrics:
     """Score Stage 1 blind-spot coverage, constraint retention, and triangulation depth."""
-    corpus = _spec_corpus(spec, align_summary)
     matched: list[str] = []
     missed: list[str] = []
     for anchor in case.rubric.stage1_blind_spot_anchors:
-        if _contains_any_keyword(corpus, anchor.keywords):
+        if covered_requirements(spec, anchor):
             matched.append(anchor.anchor_id)
         else:
             missed.append(anchor.anchor_id)
     total_anchors = len(case.rubric.stage1_blind_spot_anchors)
     blind_spot_cov = len(matched) / total_anchors if total_anchors else 1.0
 
-    spec_only_corpus = spec.model_dump_json().lower() if spec is not None else ""
+    spec_only_corpus = commitment_text(spec)
     retained = 0
     for constraint in case.initial_constraints:
         tokens = _extract_tokens(constraint)
@@ -163,13 +154,7 @@ def score_stage1(
         retained / len(case.initial_constraints) if case.initial_constraints else 1.0
     )
 
-    notes = list(spec.minority_notes) if spec is not None else []
-    if align_summary is not None:
-        seen_note_ids = {note.id for note in notes}
-        for extra_note in (*align_summary.merged_notes, *align_summary.blocking_notes):
-            if extra_note.id not in seen_note_ids:
-                notes.append(extra_note)
-                seen_note_ids.add(extra_note.id)
+    notes = review_notes(spec, align_summary)
 
     perspectives = sorted({str(note.perspective) for note in notes})
     blocking_count = sum(1 for note in notes if str(note.severity) == "blocking")
@@ -193,8 +178,12 @@ def score_stage1(
                 referenced_paths.add(_normalize_path(match.group("path")))
     expected_paths = [_normalize_path(p) for p in case.rubric.expected_code_conflict_paths]
     if expected_paths:
+        # Path recall, unlike commitment coverage, explicitly includes review evidence.
+        evidence = "\n".join(
+            item.model_dump_json().lower() for item in (spec, align_summary) if item is not None
+        )
         path_hits = sum(
-            1 for expected in expected_paths if expected in referenced_paths or expected in corpus
+            1 for expected in expected_paths if expected in referenced_paths or expected in evidence
         )
         path_recall = path_hits / len(expected_paths)
     else:
@@ -1036,7 +1025,7 @@ def render_markdown_report(report: DeliberativeSuiteReport) -> str:
             ),
         ),
         (
-            "Stage 1 Blind-Spot Coverage (Triangulation)",
+            "Stage 1 Blind-Spot Coverage (requirements and criteria)",
             _fmt_pct(d.mean_stage1_blind_spot_coverage if d else None),
             _fmt_pct(p.mean_stage1_blind_spot_coverage if p else None),
             _fmt_delta_pct(
@@ -1201,6 +1190,59 @@ def render_markdown_report(report: DeliberativeSuiteReport) -> str:
             f"{rec.delivery.schema_first_pass_rate:.0%} | {rec.composite_score:.0%} | "
             f"{rec.delivery.total_tokens:,} | {rec.delivery.total_latency_s:.2f}s | {note} |"
         )
+
+    if any(rec.stage1.contribution for rec in report.records):
+        lines.extend([
+            "",
+            "## Discussion contribution",
+            "",
+            "Trace rubric topics absent from the first draft. Matches are keyword evidence, "
+            "not proof that a reviewer caused a change. Coverage excludes review commentary.",
+            "Human adoption requires an explicit decision on this revision or its traced parent. "
+            "The automatic gate controller cannot represent a user vote.",
+            "Effective topics require an explicit note link, a completed plan, a new criterion "
+            "with a command and design support for the same requirement. Commands are not run.",
+            "Cost uses whole-run input + output tokens per unique effective topic. "
+            "Missing baselines, missing usage and zero denominators yield n/a.",
+            "",
+            "| Case / trial | Variant | Gaps | Human adopted | Auto resolved | Linked in spec | "
+            "New criteria | With commands | Design | Effective | Tokens / gap |",
+            "| --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for rec in report.records:
+            detail = rec.stage1.contribution
+            prefix = f"| {_cell(rec.case_id)} / {rec.trial} | {rec.variant} |"
+            if detail is None:
+                lines.append(prefix + " n/a |" * 9)
+                continue
+            cost = detail.tokens_per_effective_gap
+            cost_text = f"{cost:,.2f}" if cost is not None else "n/a"
+            human = _cell(", ".join(detail.human_adopted_note_ids)) or "—"
+            auto = _cell(", ".join(detail.automatic_resolution_ids)) or "—"
+            written = sum(bool(g.linked_requirements) for g in detail.gaps)
+            supported = sum(bool(g.module_ids) for g in detail.gaps)
+            lines.append(
+                f"{prefix} {len(detail.gaps)} | {human} | {auto} | {written} | "
+                f"{len(detail.added_criteria)} | {len(detail.added_executable_criteria)} | "
+                f"{supported} | {len(detail.effective_anchor_ids)} | {cost_text} |"
+            )
+        lines.append("")
+        for rec in report.records:
+            if rec.stage1.contribution is None:
+                continue
+            for gap in rec.stage1.contribution.gaps:
+                refs = ", ".join(f"{role}/{nid}" for nid, role in gap.reviewers.items())
+                links = ", ".join(
+                    f"{nid} → {', '.join(ids)}" for nid, ids in gap.linked_requirements.items()
+                )
+                lines.append(
+                    f"- {_cell(rec.case_id)} / {rec.trial} / {rec.variant} · "
+                    f"{_cell(gap.anchor_id)} · {_cell(refs)} → "
+                    f"requirements {_cell(', '.join(gap.requirement_ids)) or '—'} · "
+                    f"explicit links {_cell(links) or '—'} · "
+                    f"criteria {_cell(', '.join(gap.executable_criteria)) or '—'} · "
+                    f"modules {_cell(', '.join(gap.module_ids)) or '—'}"
+                )
 
     if report.top_bottlenecks:
         lines.extend(
