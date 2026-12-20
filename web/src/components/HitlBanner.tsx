@@ -18,6 +18,7 @@ import type { ApprovalOrigin, Workbench, WorkbenchState } from "../state/workben
 import { PlanDeliveryReview } from "./PlanDeliveryReview";
 import { RequirementComparison } from "./RequirementComparison";
 import { RequirementQuality } from "./RequirementQuality";
+import { DiscussionReview } from "./DiscussionReview";
 import { DesignStructure, DesignTradeoff } from "./spec";
 import { Badge } from "./ui";
 
@@ -225,6 +226,10 @@ export function ApprovalReviewCard({
       {review.comparison_gap ? <p>{review.comparison_gap}</p> : null}
       {action === "approve_spec" && workbench && projection?.spec && (
         <RequirementComparison workbench={workbench} run={projection} spec={projection.spec} />
+      )}
+      {action === "approve_spec" && (
+        <DiscussionReview key={review.target_hash} input={projection?.raw_input ?? ""}
+          spec={artifact as GoalSpec} draft={revisionFeedback} disabled={approveDisabled} onAdd={addFeedback} />
       )}
       {action === "approve_spec" && (
         <RequirementQuality spec={artifact as GoalSpec} draft={revisionFeedback}

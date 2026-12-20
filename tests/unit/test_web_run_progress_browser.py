@@ -1321,6 +1321,38 @@ def _quality_spec():
     })
 
 
+def test_discussion_review_rechecks_each_spec_and_only_stages_feedback(workbench, browser):
+    store, _, url = workbench
+    run_id = store.create_run(title="图文社区")
+    spec = _quality_spec().model_copy(update={"goal": "明确权限、并发和数据一致性"})
+    store.save_spec(run_id, spec)
+    store.set_run_status(run_id, RunStatus.AWAITING_HUMAN, actor="align", stage="align")
+    page = browser.new_page()
+    writes = []
+    page.on("request", lambda req: writes.append(req) if req.url.endswith("/command") else None)
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    panel = page.locator(".discussion-review")
+    expect = playwright.expect
+    panel.locator(":scope > summary").click()
+    expect(panel).to_contain_text("未匹配到相关验收条件")
+    panel.get_by_label("权限边界").check()
+    expect(panel).to_contain_text("已核对 1/3")
+    panel.get_by_role("button", name="加入修订意见").first.click()
+    expect(page.locator("#revision-feedback-approve_spec")).to_have_value(re.compile("越权请求"))
+    revised = spec.model_copy(update={"version": 2, "requirements": [
+        RequirementItem(id="FR-02", actor="作者", description="保存私人草稿",
+                        acceptance_criteria=["越权访问草稿返回 403"]),
+    ]})
+    store.save_spec(run_id, revised)
+    expect(panel).to_contain_text("v2 · 已核对 0/3")
+    if not panel.evaluate("el => el.open"):
+        panel.locator(":scope > summary").click()
+    panel.get_by_text("相关验收原文", exact=False).click()
+    expect(panel).to_contain_text("越权访问草稿返回 403")
+    assert not writes
+    page.close()
+
+
 def test_requirement_quality_review_to_explicit_revision(workbench, browser):
     store, _, url = workbench
     run_id = store.create_run(title="日常集 · 需求评审")

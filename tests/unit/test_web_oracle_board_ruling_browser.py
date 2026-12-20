@@ -401,6 +401,7 @@ def test_workflow_advice_compares_candidates_and_keeps_manual_choice(board_serve
     expect(summary).to_contain_text("多个业务模块")
     expect(summary).to_contain_text("3 道关口")
     expect(summary).to_contain_text("可能修改代码")
+    expect(summary.locator(".oracle-workflow-name")).to_contain_text("full_sdlc_tdd")
     summary.get_by_role("button", name="采用备选").click()
     expect(form.locator("#new-run-workflow")).to_have_value("product_blueprint")
     expect(summary.locator("dl")).to_contain_text("仅规划，不改代码")
@@ -422,6 +423,56 @@ def test_workflow_advice_compares_candidates_and_keeps_manual_choice(board_serve
     intent.fill("")
     expect(choices).to_have_count(0)
     assert not writes
+    page.close()
+
+
+def test_adaptive_blueprint_depth_preserves_choice_and_submits_preview(board_server, browser):
+    store, _, url = board_server
+    page = browser.new_page(viewport={"width": 1440, "height": 1050})
+    expect = playwright.expect
+    writes = []
+    page.on("request", lambda req: writes.append(req) if req.method == "POST" else None)
+    page.goto(f"{url}/runs?lang=zh")
+    page.locator("#btn-issue-oracle").click()
+    form = page.locator("#new-run-dialog")
+    intent = form.locator("#new-run-input")
+    depth = form.locator(".workflow-depth")
+    current = form.locator(".oracle-workflow-name code")
+    intent.fill("只查权限异常原因，暂不改代码")
+    expect(depth).to_have_count(0)
+    form.locator("[data-scope-mode='spec_only']").click()
+    intent.fill("修改按钮颜色")
+    expect(depth).to_contain_text("快速需求确认")
+    expect(current).to_have_text("product_blueprint")
+    intent.fill("增加收藏功能")
+    expect(depth).to_contain_text("产品与 QA")
+    expect(current).to_have_text("product_blueprint")
+    intent.fill("开发图文社区")
+    expect(depth).to_contain_text("三视角评审")
+    expect(current).to_have_text("deliberative_blueprint")
+    form.get_by_role("button", name="采用备选").click()
+    intent.fill("修改按钮颜色并检查权限、并发和数据一致性")
+    expect(depth).to_contain_text("风险挑战与复验")
+    expect(depth).to_contain_text("权限边界 / 并发冲突 / 数据一致性")
+    expect(current).to_have_text("product_blueprint")
+    form.get_by_role("button", name="恢复默认").click()
+    expect(current).to_have_text("deliberative_blueprint")
+    intent.fill("Change button color")
+    expect(current).to_have_text("product_blueprint")
+    intent.fill("开发图文社区，不要多体讨论")
+    expect(current).to_have_text("product_blueprint")
+    intent.fill("开发图文社区，明确草稿访问权限和并发写入的数据一致性")
+    expect(current).to_have_text("deliberative_blueprint")
+    expect(depth).to_contain_text("模型用量")
+    assert not writes
+    with page.expect_response(
+        lambda res: res.url.endswith("/api/runs") and res.request.method == "POST"
+    ) as started:
+        form.locator("#new-run-submit").click()
+    assert started.value.ok, started.value.text()
+    assert started.value.request.post_data_json["workflow_name"] == "deliberative_blueprint"
+    saved = store.get_run(started.value.json()["run_id"])
+    assert saved["workflow_name"] == "deliberative_blueprint"
     page.close()
 
 

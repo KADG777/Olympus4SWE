@@ -1,3 +1,4 @@
+.discussion-review,
 .req-quality {
   min-inline-size: 0;
   padding: var(--space-2) var(--space-3);
@@ -6,7 +7,10 @@
   font-size: var(--text-sm);
   overflow-wrap: anywhere;
 }
-.req-quality summary { cursor: pointer; }
+.discussion-review > summary > span { margin-inline-start: var(--space-2); color: var(--text-muted); }
+.discussion-review > p { margin-block: var(--space-2); }
+.discussion-review input { margin-inline-end: var(--space-2); }
+.discussion-review summary, .req-quality summary { cursor: pointer; }
 .req-quality > summary > span { margin-inline-end: var(--space-2); }
 .req-quality-title {
   display: inline-flex;

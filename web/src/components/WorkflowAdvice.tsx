@@ -18,6 +18,7 @@ export function WorkflowAdvice({ advice, current, choiceReason, manual, constrai
 }) {
   const t = useT();
   const approvals = current ? workflowApprovals(current) : [];
+  const depth = advice?.discussion;
   function candidate(flow: WorkflowSummary, primary: boolean) {
     const chosen = flow.name === current?.name;
     return <article className="workflow-choice" data-chosen={chosen}>
@@ -38,6 +39,19 @@ export function WorkflowAdvice({ advice, current, choiceReason, manual, constrai
         <strong><Olympian name="Hermes" />{t("工作流推荐")}</strong>
         <Badge>{t("本地规则")}</Badge>
       </div>
+      {depth && <section className="workflow-depth" aria-label={t("建议讨论深度")}>
+        <strong>{t("建议讨论深度")} · {t(depth.label)}</strong>
+        <p>{depth.risks.map(risk => t(risk.label)).join(" / ")} {t(depth.reason)}</p>
+        <p>{current?.name === "deliberative_blueprint"
+          ? t("当前为多体讨论蓝图，模型用量和耗时可能增加，仅生成计划。")
+          : depth.debate ? t("当前流程未启用多体讨论蓝图。")
+          : t("审批时提供人工核对问题，不额外调用模型。")}</p>
+        {depth.debate && advice.debateFlow && current !== advice.debateFlow &&
+          advice.primary !== advice.debateFlow && advice.alternate !== advice.debateFlow &&
+          <button type="button" className="btn" onClick={() => onPick("deliberative_blueprint")}>
+            {t("改用多体讨论蓝图（仅规划）")}
+          </button>}
+      </section>}
       {candidate(advice.primary, true)}
       {advice.alternate && candidate(advice.alternate, false)}
       <p className="workflow-reason"><strong>{t("推荐理由")}</strong> · {advice.reason ||
