@@ -183,10 +183,11 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
   const autoWorkflow = options?.defaultWorkflows?.[`${effectiveScopeMode}:${form.taskType}`] ?? "";
   const demo = demos.find((item) => item.id === form.demoId);
   const defaultWorkflow = demo?.default_workflow || autoWorkflow;
-  const effectiveWorkflowName = form.workflow || defaultWorkflow;
-  const effectiveWorkflow = workflows.find((workflow) => workflow.name === effectiveWorkflowName);
   const advice = !demo && form.input.trim()
     ? workflowAdvice(form.input, effectiveScopeMode, form.taskType, defaultWorkflow, workflows) : undefined;
+  const override = form.workflow || advice?.adaptive || "";
+  const effectiveWorkflowName = override || defaultWorkflow;
+  const effectiveWorkflow = workflows.find((workflow) => workflow.name === effectiveWorkflowName);
   const constraint = effectiveWorkflow && workflowConstraint(effectiveWorkflow,
     effectiveScopeMode === "spec_only", !!advice?.noEdits);
   const pick = (name: string) => set({ workflow: name });
@@ -202,6 +203,7 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
   }
   const workflowReason = form.workflow ? t("采用手动指定的工作流。") : demo?.default_workflow
     ? t("采用 Benchmark 样本指定的工作流。")
+    : advice?.adaptive ? t("已按讨论深度选择多体讨论蓝图，可手动改回普通蓝图。")
     : t("按「{scope}」工作区和「{task}」任务类型自动选择。", {
       scope: t(WORKSPACE_MODE_LABELS[effectiveScopeMode]),
       task: t(TASK_TYPE_LABELS[form.taskType]),
@@ -253,7 +255,7 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
       setError(t(INVALID_FOLDER_SEGMENT));
       return;
     }
-    const result = await workbench.submitNewRun(form);
+    const result = await workbench.submitNewRun({ ...form, workflow: override });
     if (!result.ok) {
       setError(t("创建请求失败：{error}", { error: result.error }));
       return;

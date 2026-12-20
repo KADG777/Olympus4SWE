@@ -234,6 +234,12 @@ dialog::backdrop {
 .workflow-choice code { color: var(--accent-fg); }
 .workflow-choice p { margin-block-start: var(--space-1); }
 .workflow-reason { font-size: var(--text-sm); }
+.workflow-depth {
+  border-inline-start: 3px solid var(--accent);
+  padding-inline-start: var(--space-2);
+}
+.workflow-depth strong { color: var(--text-ink); font-size: var(--text-sm); }
+.workflow-depth p { margin-block-start: var(--space-1); }
 .workflow-warning { color: var(--bad); }
 
 .oracle-workflow-summary-head,

@@ -1,5 +1,6 @@
 import type { TaskType, WorkflowSummary, WorkspaceMode } from "../api/types";
 import { tr } from "../i18n";
+import { discussionDepth } from "./discussionDepth";
 import { NODE_LABELS, WORKFLOW_LABELS, WORKFLOW_SELECT_LABELS } from "./labels";
 
 const SCENARIOS = new Map([
@@ -78,18 +79,20 @@ export function workflowAdvice(input: string, mode: WorkspaceMode, task: TaskTyp
     (noEdits && /规划|架构|方案|设计|蓝图|blueprint|architecture/i.test(input));
   const eligible = catalog.filter(flow => !workflowConstraint(flow, specOnly, noEdits));
   const byName = (name: string) => eligible.find(flow => flow.name === name);
+  const depth = discussionDepth(input);
   let first = defaultName;
   let second = "product_blueprint";
   let reason = "";
   if (plan || noEdits) {
-    const debate = /多方案|多方论证|架构取舍|trade-?offs|competing designs/i.test(input);
+    const skipDebate = /普通蓝图|不(?:要|需要|用|做)?(?:多体|多方案|架构)?讨论|no debate|product_blueprint/i.test(input);
+    const debate = depth.debate && !skipDebate && !!byName("deliberative_blueprint");
     if (repo && !planning && (investigate || (!plan && noEdits))) {
       first = "investigate";
       reason = "需求限定只读调查，先定位问题并保留证据，不改动仓库。";
     } else {
       first = debate ? "deliberative_blueprint" : "product_blueprint";
       second = debate ? "product_blueprint" : "deliberative_blueprint";
-      reason = debate ? "需要比较不同架构路线，先确认方向，再生成设计和计划。"
+      reason = debate ? "多体讨论蓝图会在设计前增加架构方向确认。"
         : "当前范围仅做规划，确认架构和任务计划后即可停止。";
     }
   } else if (repo && /竞赛|并行实现多种方案|方案竞标|competitive bake-off/i.test(input)) {
@@ -112,7 +115,13 @@ export function workflowAdvice(input: string, mode: WorkspaceMode, task: TaskTyp
   const primary = byName(first) ?? byName(defaultName) ?? byName("product_blueprint");
   const alternate = [second, defaultName, "product_blueprint", "deliberative_blueprint"]
     .map(byName).find(flow => flow && flow !== primary);
-  return { primary, alternate, noEdits, reason: primary && first === primary.name ? tr(reason) : "" };
+  const discussion = primary && ["product_blueprint", "deliberative_blueprint", "full_sdlc_tdd"]
+    .includes(primary.name) ? depth : undefined;
+  // Never substitute a planning-only workflow for an execution default.
+  const adaptive = defaultName === "product_blueprint" && primary?.name === "deliberative_blueprint"
+    ? primary.name : "";
+  return { primary, alternate, noEdits, discussion, adaptive, debateFlow: byName("deliberative_blueprint"),
+    reason: primary && first === primary.name ? tr(reason) : "" };
 }
 
 const OUTPUT_BY_NODE = new Map([
