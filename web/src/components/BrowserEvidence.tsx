@@ -6,15 +6,36 @@ import { Badge } from "./ui";
 type Verification = ProductVerificationView;
 type Check = NonNullable<Verification["checks"]>[number];
 
-export function describeProblem(text: string) {
-  const step = text.match(/^browser_step_(\d+): (.+) UI assertion or interaction failed$/);
-  if (step) return tr("第 {n} 步未达到预期 · {expected}", { n: step[1], expected: step[2] });
-  const log = text.match(/^Delivery check (\d+) \(([^)]+)\): missing or inconsistent log$/);
-  if (log) return tr("第 {n} 份日志缺失或与记录不符 · {ref}", { n: log[1], ref: log[2] });
-  if (text.startsWith("Missing or changed evidence: ")) {
-    return tr("证据文件缺失或已更改 · {files}", { files: text.slice("Missing or changed evidence: ".length) });
+// Check identifiers carry the context. Keep original diagnostics in the inspector.
+export function describeProblems(verification: Verification) {
+  const checks = verification.checks ?? [];
+  const messages = new Map<string, string>();
+  const step = checks.find(c => c.name.startsWith("browser_step_") && c.status === "failed");
+  for (const check of checks) {
+    if (check.status !== "failed" && check.status !== "unverified") continue;
+    const [kind, value, ...reference] = check.name.split(":");
+    if (kind === "browser_suite" && step && check.status === "failed") {
+      messages.set(check.detail ?? "", tr("第 {n} 步未达到预期 · {expected}", {
+        n: step.name.slice("browser_step_".length), expected: step.detail ?? "",
+      }));
+    } else if (kind === "delivery_log" && value && reference.length) {
+      messages.set(check.detail ?? "", tr("第 {n} 份日志缺失或与记录不符 · {ref}", {
+        n: value, ref: reference.join(":"),
+      }));
+    } else if (kind === "artifact_integrity" && value) {
+      messages.set(check.detail ?? "", tr("证据文件缺失或已更改 · {files}", {
+        files: value.split(",").join(", "),
+      }));
+    }
   }
-  return tr(text);
+  const other = (verification.failures ?? []).filter(text => !messages.has(text));
+  return [...messages.values(), ...other.map(legacyProblem)];
+}
+
+// Archived runs predating delivery_log identifiers only have the old English text.
+function legacyProblem(text: string) {
+  const log = text.match(/^Delivery check (\d+) \(([^)]+)\): missing or inconsistent log$/);
+  return log ? tr("第 {n} 份日志缺失或与记录不符 · {ref}", { n: log[1], ref: log[2] }) : tr(text);
 }
 
 export function VerificationBadge({ verification }: { verification: Verification }) {
@@ -30,7 +51,8 @@ export function VerificationBadge({ verification }: { verification: Verification
 }
 
 export function isBusinessCheck(check: Check) {
-  return check.name.startsWith("browser_step_") ||
+  return check.name.startsWith("browser_step_") || check.name.startsWith("delivery_log:") ||
+    check.name.startsWith("artifact_integrity:") ||
     ["browser_suite", "delivery_evidence", "artifact_integrity"].includes(check.name);
 }
 

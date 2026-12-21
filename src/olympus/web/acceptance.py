@@ -120,11 +120,13 @@ def _matches_file(root: Path, run_name: str, kind: str, digest: object) -> bool:
         return False
 
 
-def _flag_evidence_gap(view: dict[str, Any], detail: str) -> None:
+def _flag_evidence_gap(
+    view: dict[str, Any], detail: str, *, name: str = "artifact_integrity"
+) -> None:
     if view["passed"]:
         view["passed"] = False
         view["summary"] = "Verification evidence incomplete; re-check the delivery."
-    view["checks"].append({"name": "artifact_integrity", "status": "unverified", "detail": detail})
+    view["checks"].append({"name": name, "status": "unverified", "detail": detail})
     view["failures"].append(detail)
 
 
@@ -228,7 +230,10 @@ def latest_product_verification(
         if payload.get("screenshot_sha256") and not has_screenshot:
             missing.append("screenshot")
         if missing:
-            _flag_evidence_gap(view, "Missing or changed evidence: " + ", ".join(missing))
+            _flag_evidence_gap(
+                view, "Missing or changed evidence: " + ", ".join(missing),
+                name="artifact_integrity:" + ",".join(missing),
+            )
     return view
 
 

@@ -4523,12 +4523,27 @@ def test_browser_step_failure_and_missing_evidence_in_ariadne(workbench, browser
     ]
     store.append_event(
         run_id=rid, stage="verify", actor="chronos", event_type="product.verified",
-        payload={"passed": False, "checks": checks},
+        payload={
+            "passed": False,
+            "checks": checks + [
+                {"name": "delivery_log:2:FR-01#2", "status": "unverified", "detail": "Log changed"},
+            ],
+            "failures": [
+                "Save failed", "Log changed", "Separate failure",
+                "Delivery check 3 (FR-02#1): missing or inconsistent log",
+            ],
+        },
     )
     page = browser.new_page()
     page.goto(f"{url}/?run={rid}&lang=zh#topology")
     panel = page.locator(".browser-proof")
     expect = playwright.expect
+    errors = page.locator("#product-verification-card .product-e2e-failures")
+    expect(errors).to_contain_text("第 2 步未达到预期 · 保存后草稿可见")
+    expect(errors).to_contain_text("第 2 份日志缺失或与记录不符 · FR-01#2")
+    expect(errors).to_contain_text("Separate failure")
+    expect(errors).to_contain_text("第 3 份日志缺失或与记录不符 · FR-02#1")
+    expect(errors.locator("li")).to_have_count(4)
     expect(panel).to_contain_text("1 / 3 步通过")
     expect(panel.locator('button[aria-pressed="true"]')).to_contain_text("保存后草稿可见")
     panel.get_by_role("button", name=re.compile("发布后可搜索")).click()
@@ -4548,5 +4563,6 @@ def test_browser_step_failure_and_missing_evidence_in_ariadne(workbench, browser
     expect(panel).to_contain_text("3 / 3 步通过")
     expect(page.locator("#product-verification-card")).to_contain_text("证据不足，暂缓交付")
     expect(panel).to_contain_text("验收证据待核实")
+    expect(errors).to_contain_text("证据文件缺失或已更改 · report")
     assert panel.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
     page.close()

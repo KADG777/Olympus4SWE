@@ -753,4 +753,5 @@ def test_product_evidence_hashes_are_rechecked_on_read(tmp_path: Path) -> None:
             assert not product["passed"]
             assert not product[f"has_{kind}"]
             assert product["checks"][-1]["status"] == "unverified"
+            assert product["checks"][-1]["name"] == f"artifact_integrity:{kind}"
             (verify_dir / name).write_bytes(b"original")

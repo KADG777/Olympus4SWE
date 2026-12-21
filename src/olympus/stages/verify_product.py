@@ -352,6 +352,7 @@ def _product_env(
             "PORT": str(port),
             "HOST": "127.0.0.1",
             "DATA_DIR": str(data_dir),
+            # Server frameworks use different names for the same isolated SQLite file.
             "DB_PATH": str(db_path),
             "SQLITE_PATH": str(db_path),
             "DATABASE_PATH": str(db_path),
@@ -927,7 +928,8 @@ def _boot_and_probe(
 
 
 def _delivery_check_failures(
-    receipt: dict[str, Any], *, spec: GoalSpec, plan: TaskPlan, run_dir: Path, version: str
+    receipt: dict[str, Any], *, spec: GoalSpec, plan: TaskPlan, run_dir: Path, version: str,
+    checks: list[dict[str, Any]],
 ) -> tuple[list[str], list[str]]:
     """Separate reproducible product failures from evidence that needs re-collection."""
     rid = receipt.get("receipt_id")
@@ -984,11 +986,48 @@ def _delivery_check_failures(
                 if hashlib.file_digest(handle, "sha256").hexdigest() != result.get("log_hash"):
                     raise ValueError("wrong digest")
         except (OSError, ValueError, RuntimeError):
-            gaps.append(f"{label}: missing or inconsistent log")
+            message = f"{label}: missing or inconsistent log"
+            gaps.append(message)
+            checks.append({
+                "name": f"delivery_log:{i}:{key[0]}#{key[1]}",
+                "status": "unverified",
+                "detail": message,
+            })
             continue
         if code:
             failures.append(f"{label} exited with code {code}")
     return failures, gaps
+
+
+def _archive_verification_round(
+    artifacts: Path, hashes: dict[str, str], screenshot_sha256: str | None
+) -> None:
+    """Reuse a repeated report only if the entire archived round still matches."""
+    expected = {"report.json": hashes["report"], "boot.log": hashes["boot_log"]}
+    if screenshot_sha256:
+        expected["home.png"] = screenshot_sha256
+    rounds = artifacts / "rounds"
+    archive = rounds / hashes["report"]
+    if rounds.is_symlink() or archive.is_symlink():
+        raise ValueError("Invalid verification archive")
+    try:
+        archive.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        if {p.name for p in archive.iterdir()} != expected.keys():
+            raise ValueError("Verification archive file set changed") from None
+    else:
+        for name in expected:
+            source = artifacts / name
+            if source.is_symlink() or not source.is_file():
+                raise ValueError("Invalid verification artifact")
+            shutil.copyfile(source, archive / name)
+    for name, digest in expected.items():
+        target = archive / name
+        if not stat.S_ISREG(target.lstat().st_mode):
+            raise ValueError("Invalid archived artifact")
+        with target.open("rb") as handle:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != digest:
+                raise ValueError("Verification archive content changed")
 
 
 def _write_report(
@@ -1099,7 +1138,7 @@ def verify_product_delivery(
             receipt = {}
         if receipt is not None:
             delivery_failures, gaps = _delivery_check_failures(
-                receipt, spec=spec, plan=plan, run_dir=run_dir,
+                receipt, spec=spec, plan=plan, run_dir=run_dir, checks=checks,
                 version=_delivery_version(workspace, sandbox.base_commit),
             )
             delivery_passed = not delivery_failures and not gaps
@@ -1344,17 +1383,9 @@ def verify_product_delivery(
             screenshot_sha256 = None
     if journey is not None:
         # Preserve failed attempts before the next repair replaces the latest product files.
-        archive = artifacts / "rounds" / report_hash
         try:
-            archive.mkdir(parents=True, exist_ok=False)
-            for name in ("report.json", "boot.log", "home.png"):
-                if name == "home.png" and not screenshot_path:
-                    continue
-                src = artifacts / name
-                if src.is_symlink() or not src.is_file():
-                    raise ValueError("Invalid verification artifact")
-                shutil.copyfile(src, archive / name)
-        except (ValueError, OSError):
+            _archive_verification_round(artifacts, evidence_hashes, screenshot_sha256)
+        except (KeyError, ValueError, OSError):
             problem = "Could not archive the browser verification round"
             failures_tuple += (problem,)
             passed = False

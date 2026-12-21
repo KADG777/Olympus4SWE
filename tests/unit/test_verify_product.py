@@ -266,6 +266,37 @@ def _checked_delivery(tmp_path: Path, command: str = "printf ok"):
     return dict(spec=spec, plan=plan, delivery_receipt=receipt, **kwargs)
 
 
+def test_archive_reuses_only_an_identical_round(tmp_path: Path) -> None:
+    from hashlib import sha256
+
+    from olympus.stages.verify_product import _archive_verification_round
+
+    for name in ("report.json", "boot.log", "home.png"):
+        (tmp_path / name).write_bytes(name.encode())
+    hashes = {
+        "report": sha256(b"report.json").hexdigest(),
+        "boot_log": sha256(b"boot.log").hexdigest(),
+    }
+    shot = sha256(b"home.png").hexdigest()
+    _archive_verification_round(tmp_path, hashes, shot)
+    archive = tmp_path / "rounds" / hashes["report"]
+    log = archive / "boot.log"
+    stamp = log.stat().st_mtime_ns
+    _archive_verification_round(tmp_path, hashes, shot)
+    assert log.stat().st_mtime_ns == stamp
+    log.write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        _archive_verification_round(tmp_path, hashes, shot)
+    assert log.read_bytes() == b"changed"
+    log.unlink()
+    with pytest.raises(ValueError):
+        _archive_verification_round(tmp_path, hashes, shot)
+    assert not log.exists()
+    log.symlink_to(tmp_path / "boot.log")
+    with pytest.raises(ValueError):
+        _archive_verification_round(tmp_path, hashes, shot)
+
+
 def test_precomputed_delivery_receipt_is_not_executed_twice(tmp_path: Path, monkeypatch) -> None:
     args = _checked_delivery(tmp_path)
     monkeypatch.setattr("olympus.stages.verify_product.run_delivery_checks",
@@ -315,6 +346,9 @@ def test_incomplete_delivery_evidence_is_not_a_product_pass(tmp_path: Path, faul
         log.write_text("command: true")
         row["log_hash"] = sha256(log.read_bytes()).hexdigest()
     result = verify_product_delivery(**args)
+    if fault in ("no_log", "changed_log", "symlink", "header"):
+        assert any(c["name"] == "delivery_log:1:R1#1" and c["detail"] in result.failures
+                   for c in result.checks)
     assert not result.passed
     assert any(c["name"] == "delivery_evidence" and c["status"] == "unverified"
                for c in result.checks)

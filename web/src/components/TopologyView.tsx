@@ -20,7 +20,7 @@ import {
   WORKFLOW_LABELS,
 } from "../lib/labels";
 import type { Workbench, WorkbenchState } from "../state/workbench";
-import { BrowserEvidence, describeProblem, isBusinessCheck, VerificationBadge } from "./BrowserEvidence";
+import { BrowserEvidence, describeProblems, isBusinessCheck, VerificationBadge } from "./BrowserEvidence";
 import { RecordedArtifactCards } from "./Artifacts";
 import { DagGraphHost } from "./GraphHost";
 import { WorkflowStages } from "./WorkflowStages";
@@ -170,7 +170,7 @@ function ProductVerificationCard({
   const t = useT();
   const checks = (verification.checks || []).filter((c) => !isBusinessCheck(c));
   const journey = verification.checks?.some((c) => c.name.startsWith("browser_step_"));
-  const failures = verification.failures || [];
+  const failures = describeProblems(verification);
   const screenshotSuppressed = checks.some(
     (check) => check.name === "screenshot" && check.status !== "passed",
   );
@@ -213,7 +213,7 @@ function ProductVerificationCard({
                 data-unverified={verification.checks?.some((c) => c.status === "unverified")}
                 aria-label={t("实机失败项")}>
               {failures.map((item, idx) => (
-                <li key={idx}>{describeProblem(item)}</li>
+                <li key={idx}>{item}</li>
               ))}
             </ul>
           ) : null}
