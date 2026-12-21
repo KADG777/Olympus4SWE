@@ -1596,8 +1596,16 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     ) -> Response:
         service.store.get_run(run_id)
         expected_sha = sha.strip().lower() if isinstance(sha, str) and sha.strip() else None
+        events = service.store.list_events(run_id)
+        if kind in ("report", "boot_log"):
+            latest = next((e for e in reversed(events) if e.event_type == "product.verified"), None)
+            hashes = latest.payload.get("evidence_hashes") if latest is not None else None
+            if isinstance(hashes, dict):
+                digest = hashes.get(kind)
+                if not isinstance(digest, str) or (expected_sha and expected_sha != digest):
+                    raise NotFoundError("Product verification evidence does not match this round")
+                expected_sha = digest
         if v is not None or kind == "screenshot":
-            events = service.store.list_events(run_id)
             pv = delivery_review.latest_product_verification(
                 events,
                 service.artifacts_root / run_id,

@@ -4511,3 +4511,42 @@ def test_workspace_register_unregister_and_switching_preserves_cross_project_tab
     expect(page.locator("#workspace-switcher")).to_have_value("")
     expect(page.locator(f".oracle-card[data-run-id='{ws1_run}']")).to_be_visible()
     page.close()
+
+
+def test_browser_step_failure_and_missing_evidence_in_ariadne(workbench, browser):
+    store, rid, url = workbench
+    checks = [
+        {"name": "browser_step_1", "status": "passed", "detail": "打开编辑器"},
+        {"name": "browser_step_2", "status": "failed", "detail": "保存后草稿可见"},
+        {"name": "browser_step_3", "status": "skipped", "detail": "发布后可搜索"},
+        {"name": "browser_suite", "status": "failed", "detail": "Save failed"},
+    ]
+    store.append_event(
+        run_id=rid, stage="verify", actor="chronos", event_type="product.verified",
+        payload={"passed": False, "checks": checks},
+    )
+    page = browser.new_page()
+    page.goto(f"{url}/?run={rid}&lang=zh#topology")
+    panel = page.locator(".browser-proof")
+    expect = playwright.expect
+    expect(panel).to_contain_text("1 / 3 步通过")
+    expect(panel.locator('button[aria-pressed="true"]')).to_contain_text("保存后草稿可见")
+    panel.get_by_role("button", name=re.compile("发布后可搜索")).click()
+    expect(panel).to_contain_text("前序检查中断")
+    panel.get_by_role("button", name="返回最后执行的步骤").click()
+    expect(panel.locator(".browser-proof-detail")).to_contain_text("修复后需从头复测")
+    store.append_event(
+        run_id=rid, stage="verify", actor="chronos", event_type="product.verified",
+        payload={
+            "passed": True,
+            "checks": [dict(c, status="passed") for c in checks],
+            "evidence_hashes": {"report": "1" * 64},
+        },
+    )
+    page.set_viewport_size({"width": 390, "height": 850})
+    page.reload()
+    expect(panel).to_contain_text("3 / 3 步通过")
+    expect(page.locator("#product-verification-card")).to_contain_text("证据不足，暂缓交付")
+    expect(panel).to_contain_text("验收证据待核实")
+    assert panel.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+    page.close()

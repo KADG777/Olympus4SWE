@@ -1,0 +1,196 @@
+{
+  "spec_hash": "sha256:5dbd0e87701f6b1098ef696ccb4f419a1afa2a85ad8b250d06598f183750ca9e",
+  "before_restart": [
+    {
+      "expected": "首页渲染成功",
+      "actions": [
+        {
+          "op": "visible",
+          "selector": "body"
+        }
+      ]
+    },
+    {
+      "expected": "发现、草稿、收藏夹和搜索入口可见",
+      "actions": [
+        {
+          "op": "visible",
+          "selector": "#app-nav button:text-is(\"发现\")"
+        },
+        {
+          "op": "visible",
+          "selector": "#app-nav button:text-is(\"草稿\")"
+        },
+        {
+          "op": "visible",
+          "selector": "#app-nav button:text-is(\"收藏夹\")"
+        },
+        {
+          "op": "visible",
+          "selector": "#app-nav button:text-is(\"搜索\")"
+        }
+      ]
+    },
+    {
+      "expected": "发现页展示四张笔记卡片",
+      "actions": [
+        {
+          "op": "count",
+          "selector": ".note-card:visible",
+          "count": 4
+        }
+      ]
+    },
+    {
+      "expected": "打开编辑器并填写标题和正文",
+      "actions": [
+        {
+          "op": "navigation",
+          "value": "草稿"
+        },
+        {
+          "op": "click",
+          "selector": ".draft-new"
+        },
+        {
+          "op": "fill",
+          "selector": "#draft-title",
+          "value": "R02独立复验笔记"
+        },
+        {
+          "op": "fill",
+          "selector": "#draft-content",
+          "value": "复验保存、重启、发布和搜索。"
+        },
+        {
+          "op": "visible",
+          "selector": ".draft-save"
+        }
+      ]
+    },
+    {
+      "expected": "保存后，草稿列表出现新笔记",
+      "actions": [
+        {
+          "op": "click",
+          "selector": ".draft-save"
+        },
+        {
+          "op": "visible",
+          "selector": ".draft-card:has-text(\"R02独立复验笔记\")"
+        }
+      ]
+    },
+    {
+      "expected": "搜索结果不显示未发布的草稿",
+      "actions": [
+        {
+          "op": "navigation",
+          "value": "搜索"
+        },
+        {
+          "op": "fill",
+          "selector": ".search-input[name=q]",
+          "value": "R02独立复验笔记"
+        },
+        {
+          "op": "click",
+          "selector": ".search-submit",
+          "response_path": "/api/search"
+        },
+        {
+          "op": "visible",
+          "selector": ":text-is(\"没有符合条件的笔记\")"
+        }
+      ]
+    }
+  ],
+  "after_restart": [
+    {
+      "expected": "服务重启后仍能找到草稿",
+      "actions": [
+        {
+          "op": "navigation",
+          "value": "草稿"
+        },
+        {
+          "op": "visible",
+          "selector": ".draft-card:has-text(\"R02独立复验笔记\")"
+        }
+      ]
+    },
+    {
+      "expected": "发布后可以按标题搜到这条笔记",
+      "actions": [
+        {
+          "op": "click",
+          "selector": ".draft-card:has-text(\"R02独立复验笔记\") .draft-publish"
+        },
+        {
+          "op": "count",
+          "selector": ".draft-card:has-text(\"R02独立复验笔记\")",
+          "count": 0
+        },
+        {
+          "op": "reload"
+        },
+        {
+          "op": "navigation",
+          "value": "搜索"
+        },
+        {
+          "op": "fill",
+          "selector": ".search-input[name=q]",
+          "value": "R02独立复验笔记"
+        },
+        {
+          "op": "click",
+          "selector": ".search-submit",
+          "response_path": "/api/search"
+        },
+        {
+          "op": "visible",
+          "selector": ".search-card .note-title:text-is(\"R02独立复验笔记\")"
+        }
+      ]
+    },
+    {
+      "expected": "新建收藏夹后显示名称",
+      "actions": [
+        {
+          "op": "navigation",
+          "value": "收藏夹"
+        },
+        {
+          "op": "fill",
+          "selector": ".collection-create-name",
+          "value": "复验收藏夹"
+        },
+        {
+          "op": "click",
+          "selector": "#collection-create-form button"
+        },
+        {
+          "op": "visible",
+          "selector": ".collection-name:has-text(\"复验收藏夹\")"
+        }
+      ]
+    },
+    {
+      "expected": "刷新后收藏夹仍然存在",
+      "actions": [
+        {
+          "op": "reload"
+        },
+        {
+          "op": "navigation",
+          "value": "收藏夹"
+        },
+        {
+          "op": "visible",
+          "selector": ".collection-name:has-text(\"复验收藏夹\")"
+        }
+      ]
+    }
+  ]
+}

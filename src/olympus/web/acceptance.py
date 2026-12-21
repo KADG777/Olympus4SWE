@@ -108,6 +108,26 @@ def read_product_artifact(
     return content, media_type
 
 
+def _matches_file(root: Path, run_name: str, kind: str, digest: object) -> bool:
+    filename = _PRODUCT_ARTIFACTS[kind][0]
+    fd = _open_safe_regular_fd(root, run_name, "artifacts", "verify_product", filename)
+    if fd is None:
+        return False
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            return file_digest(handle, "sha256").hexdigest() == digest
+    except OSError:
+        return False
+
+
+def _flag_evidence_gap(view: dict[str, Any], detail: str) -> None:
+    if view["passed"]:
+        view["passed"] = False
+        view["summary"] = "Verification evidence incomplete; re-check the delivery."
+    view["checks"].append({"name": "artifact_integrity", "status": "unverified", "detail": detail})
+    view["failures"].append(detail)
+
+
 def latest_product_verification(
     events: list[RunEvent], run_dir: Path, *, artifacts_root: Path | None = None
 ) -> dict[str, Any] | None:
@@ -179,22 +199,37 @@ def latest_product_verification(
         if recorded_sha is not None and disk_sha == recorded_sha:
             has_screenshot = True
             screenshot_sha256 = recorded_sha
-    return {
+    hashes = payload.get("evidence_hashes")
+    bound = isinstance(hashes, dict)
+    available = {
+        kind: (
+            _matches_file(root, run_name, kind, hashes.get(kind))
+            if isinstance(hashes, dict) and kind in hashes
+            else not bound and _safe_artifact_exists(
+                root, run_name, "artifacts", "verify_product", _PRODUCT_ARTIFACTS[kind][0]
+            )
+        )
+        for kind in ("report", "boot_log")
+    }
+    view: dict[str, Any] = {
         "passed": passed,
         "summary": summary,
         "failures": failures,
         "event_seq": latest.event_seq,
         "verified_at": latest.created_at.isoformat(),
         "checks": checks,
-        "has_report": _safe_artifact_exists(
-            root, run_name, "artifacts", "verify_product", "report.json"
-        ),
-        "has_boot_log": _safe_artifact_exists(
-            root, run_name, "artifacts", "verify_product", "boot.log"
-        ),
+        "has_report": available["report"],
+        "has_boot_log": available["boot_log"],
         "has_screenshot": has_screenshot,
         "screenshot_sha256": screenshot_sha256,
     }
+    if isinstance(hashes, dict):
+        missing = [k for k, ok in available.items() if not ok and (k == "report" or k in hashes)]
+        if payload.get("screenshot_sha256") and not has_screenshot:
+            missing.append("screenshot")
+        if missing:
+            _flag_evidence_gap(view, "Missing or changed evidence: " + ", ".join(missing))
+    return view
 
 
 def _current_receipt(events: list[RunEvent], plan: TaskPlan) -> RunEvent | None:
@@ -214,8 +249,8 @@ def _current_receipt(events: list[RunEvent], plan: TaskPlan) -> RunEvent | None:
 
 def _evidence_log_path(run_dir: Path, receipt_id: str, position: int) -> Path:
     path = run_dir.resolve() / "artifacts" / receipt_id / f"check-{position}.log"
-    if path.resolve() != path:
-        raise ValueError("Delivery evidence log cannot be a symlink")
+    if path.resolve() != path or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("Delivery evidence log must be a regular file")
     return path
 
 
@@ -241,6 +276,7 @@ def _check_evidence(
     result = results[position - 1]
     if (
         not isinstance(result, dict)
+        or type(result.get("criterion_index")) is not int
         or (result.get("requirement_id"), result.get("criterion_index")) != key
     ):
         return None, "执行记录无法定位到此条件"
@@ -313,7 +349,7 @@ def build_delivery_acceptance(
             key = (req.id, index)
             status = "unverified"
             evidence = None
-            positions = mappings[key]
+            positions = mappings.get(key, [])
             risk_reasons = list(dict.fromkeys(risks[req.id]))
             if risk_reasons:
                 reason = "人工接受风险：" + "；".join(risk_reasons)
@@ -339,13 +375,26 @@ def build_delivery_acceptance(
                 }
             )
 
+    product = latest_product_verification(events, run_dir, artifacts_root=artifacts_root)
+    if product and any(
+        c["name"] == "delivery_evidence" and c["status"] == "passed" for c in product["checks"]
+    ):
+        latest = next(e for e in reversed(events) if e.event_type == "product.verified")
+        bound_id = next(
+            (c.get("receipt_id") for c in latest.payload["checks"]
+             if isinstance(c, dict) and c.get("name") == "delivery_checks"), None
+        )
+        if (
+            receipt is None or receipt.payload.get("receipt_id") != bound_id
+            or receipt.event_seq >= latest.event_seq
+            or len([row for row in rows if row["evidence"]]) != len(mappings)
+        ):
+            _flag_evidence_gap(product, "Delivery evidence is missing, changed or superseded")
     return {
         "spec_id": spec.spec_id,
         "spec_version": spec.version,
         "spec_hash": spec.content_hash,
         "counts": counts,
         "criteria": rows,
-        "product_verification": latest_product_verification(
-            events, run_dir, artifacts_root=artifacts_root
-        ),
+        "product_verification": product,
     }

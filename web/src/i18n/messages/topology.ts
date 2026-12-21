@@ -141,6 +141,28 @@ export const EN: Record<string, string> = {
   // product E2E verification card
   "实机端到端验收": "Product end-to-end acceptance",
   "Product E2E 实机验收": "Product E2E acceptance",
+  "第 {n} 步未达到预期 · {expected}": "Step {n} did not meet the expectation · {expected}",
+  "第 {n} 份日志缺失或与记录不符 · {ref}": "Missing or inconsistent log {n} · {ref}",
+  "证据文件缺失或已更改 · {files}": "Evidence missing or changed · {files}",
+  "验收证据核对": "Delivery evidence",
+  "证据不足，暂缓交付": "Evidence incomplete \u00b7 delivery on hold",
+  "未执行": "Not run",
+  "独立浏览器业务测试": "Independent browser tests",
+  "{passed} / {total} 步通过": "{passed} / {total} steps passed",
+  "{count} 步未执行": "{count} not run",
+  "验收证据待核实": "Evidence needs review",
+  "交付日志核对通过": "Delivery logs verified",
+  "未配置业务用例，首页探测不计作业务测试。": "No business scenario configured. A homepage probe only checks availability.",
+  "步骤 {n}": "Step {n}",
+  "预期结果": "Expected result",
+  "页面未达到预期，修复后需从头复测。": "The page did not match the expectation. Re-run after repair.",
+  "前序检查中断，此步骤未执行。": "Not run because an earlier check stopped.",
+  "浏览器已确认页面符合预期。": "The browser confirmed the expected result.",
+  "本次未取得可核验的浏览器结果。": "Browser evidence is unavailable.",
+  "浏览器现场截图": "Browser screenshot",
+  "查看失败现场": "Open failure screenshot",
+  "查看最后一步截图": "Open final screenshot",
+  "返回最后执行的步骤": "Back to last executed step",
   "✓ 实机通过": "✓ Product passed",
   "✕ 实机未通过": "✕ Product failed",
   "实机失败项": "Product failures",
@@ -222,4 +244,12 @@ export const EN: Record<string, string> = {
     "{name} failed to load (ariadne-graph: {reason}); the rest of the console is unaffected.",
 };
 
-export const ZH: Record<string, string> = {};
+export const ZH: Record<string, string> = {
+  "Delivery evidence is missing, changed or superseded": "当前交付的验收记录缺失、已变更或已被替换",
+  "Delivery receipt does not match this plan, specification or snapshot": "回执与当前任务计划、需求或交付版本不符",
+  "Delivery receipt must contain exactly one result per planned check": "回执数量与计划中的检查项不一致",
+  "Invalid or changed browser suite or GoalSpec mismatch": "浏览器用例缺失、内容变更或与需求版本不一致",
+  "Browser or screenshot unavailable; re-run verification": "浏览器或截图不可用，请恢复环境后重新验收",
+  "Missing or changed browser evidence; re-run verification": "浏览器截图缺失或已变更，请重新验收",
+  "Browser suite exceeded the time limit": "浏览器测试超时，请核查测试环境",
+};

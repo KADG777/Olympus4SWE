@@ -20,6 +20,7 @@ import {
   WORKFLOW_LABELS,
 } from "../lib/labels";
 import type { Workbench, WorkbenchState } from "../state/workbench";
+import { BrowserEvidence, describeProblem, isBusinessCheck, VerificationBadge } from "./BrowserEvidence";
 import { RecordedArtifactCards } from "./Artifacts";
 import { DagGraphHost } from "./GraphHost";
 import { WorkflowStages } from "./WorkflowStages";
@@ -167,7 +168,8 @@ function ProductVerificationCard({
   verification: ProductVerificationView;
 }) {
   const t = useT();
-  const checks = verification.checks || [];
+  const checks = (verification.checks || []).filter((c) => !isBusinessCheck(c));
+  const journey = verification.checks?.some((c) => c.name.startsWith("browser_step_"));
   const failures = verification.failures || [];
   const screenshotSuppressed = checks.some(
     (check) => check.name === "screenshot" && check.status !== "passed",
@@ -197,9 +199,7 @@ function ProductVerificationCard({
       <div className="card-head">
         <div className="view-head-meta">
           <h3 className="card-title">{t("Product E2E 实机验收")}</h3>
-          <Badge variant={verification.passed ? "ok" : "bad"}>
-            {verification.passed ? t("✓ 实机通过") : t("✕ 实机未通过")}
-          </Badge>
+          <VerificationBadge verification={verification} />
         </div>
         <span className="card-note">
           {`#${verification.event_seq} · ${new Date(verification.verified_at).toLocaleString("zh-CN")}`}
@@ -207,11 +207,13 @@ function ProductVerificationCard({
       </div>
       <div className="product-e2e-body">
         <div className="product-e2e-copy">
-          {verification.summary ? <p>{verification.summary}</p> : null}
+          {verification.summary && !journey ? <p>{verification.summary}</p> : null}
           {failures.length ? (
-            <ul className="product-e2e-failures" aria-label={t("实机失败项")}>
+            <ul className="product-e2e-failures"
+                data-unverified={verification.checks?.some((c) => c.status === "unverified")}
+                aria-label={t("实机失败项")}>
               {failures.map((item, idx) => (
-                <li key={idx}>{item}</li>
+                <li key={idx}>{describeProblem(item)}</li>
               ))}
             </ul>
           ) : null}
@@ -221,8 +223,9 @@ function ProductVerificationCard({
                 const ok = check.status === "passed";
                 const skipped =
                   check.status === "skipped" || check.status.startsWith("skipped_");
-                const variant = ok ? "ok" : skipped ? "muted" : "bad";
-                const glyph = ok ? "✓" : skipped ? "—" : "✕";
+                const variant = ok ? "ok" : skipped ? "muted" :
+                  check.status === "unverified" ? "warn" : "bad";
+                const glyph = ok ? "✓" : skipped ? "—" : check.status === "unverified" ? "?" : "✕";
                 return (
                   <Badge variant={variant} key={`${check.name}-${idx}`}>
                     {`${glyph} ${check.name}${check.port ? `:${check.port}` : ""}`}
@@ -253,7 +256,7 @@ function ProductVerificationCard({
             ) : null}
           </div>
         </div>
-        {shotUrl ? (
+        {shotUrl && !journey ? (
           <button
             type="button"
             className="product-e2e-thumb"
@@ -264,6 +267,7 @@ function ProductVerificationCard({
           </button>
         ) : null}
       </div>
+      <BrowserEvidence key={runId + ":" + verification.event_seq} verification={verification} shotUrl={shotUrl} />
     </article>
   );
 }

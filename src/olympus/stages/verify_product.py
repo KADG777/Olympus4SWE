@@ -20,6 +20,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,7 +32,8 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from olympus.core.contracts import DeliverableKind, GoalSpec, TaskPlan, new_id
-from olympus.harness.delivery import run_delivery_checks
+from olympus.harness.delivery import _delivery_version, run_delivery_checks
+from olympus.harness.verification_runner import BrowserJourney
 from olympus.harness.worktree import (
     SandboxHandle,
     create_sandbox,
@@ -92,6 +94,8 @@ class ProductVerificationResult:
     screenshot_path: str | None
     checks: list[dict[str, Any]] = field(default_factory=list)
     screenshot_sha256: str | None = None
+    evidence_hashes: dict[str, str] = field(default_factory=dict)
+    browser_suite_sha256: str | None = None
 
     def as_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -105,6 +109,10 @@ class ProductVerificationResult:
         }
         if self.screenshot_sha256 is not None:
             payload["screenshot_sha256"] = self.screenshot_sha256
+        if self.evidence_hashes:
+            payload["evidence_hashes"] = self.evidence_hashes
+        if self.browser_suite_sha256:
+            payload["browser_suite_sha256"] = self.browser_suite_sha256
         return payload
 
 
@@ -345,6 +353,7 @@ def _product_env(
             "HOST": "127.0.0.1",
             "DATA_DIR": str(data_dir),
             "DB_PATH": str(db_path),
+            "SQLITE_PATH": str(db_path),
             "DATABASE_PATH": str(db_path),
             "OLYMPUS_DB_PATH": str(data_dir / "olympus.db"),
             "OLYMPUS_UPLOAD_DIR": str(uploads_dir),
@@ -741,6 +750,7 @@ def _boot_and_probe(
     log: TextIO,
     screenshot_path: Path | None,
     verify_probe: _PersistenceProbe | None = None,
+    journey: BrowserJourney | None = None,
 ) -> _BootOutcome:
     port = _free_port()
     resolved = tuple(part.replace("{port}", str(port)) for part in argv)
@@ -875,7 +885,9 @@ def _boot_and_probe(
                     "before restart was not returned after restart"
                 )
 
-        if screenshot_path is not None:
+        if journey is not None and screenshot_path is not None:
+            journey.probe(url, boot_index, screenshot_path)
+        elif screenshot_path is not None:
             screenshot = _capture_screenshot(url, screenshot_path)
             checks.append(
                 {
@@ -914,26 +926,69 @@ def _boot_and_probe(
     )
 
 
-def _delivery_check_failures(receipt: dict[str, Any]) -> list[str]:
-    failures: list[str] = []
+def _delivery_check_failures(
+    receipt: dict[str, Any], *, spec: GoalSpec, plan: TaskPlan, run_dir: Path, version: str
+) -> tuple[list[str], list[str]]:
+    """Separate reproducible product failures from evidence that needs re-collection."""
+    rid = receipt.get("receipt_id")
     results = receipt.get("results")
-    if not isinstance(results, list):
-        return ["Delivery checks produced no verifiable results"]
-    for index, result in enumerate(results, start=1):
-        if not isinstance(result, dict):
-            failures.append(f"Delivery check {index} produced an unreadable result")
+    if (
+        not isinstance(rid, str)
+        or not re.fullmatch(r"delivery-[0-9a-f]{12}", rid)
+        or receipt.get("plan_hash") != plan.content_hash
+        or receipt.get("spec_hash") != spec.content_hash
+        or (plan.spec_id, plan.spec_hash) != (spec.spec_id, spec.content_hash)
+        or receipt.get("delivery_version") != version
+    ):
+        return [], ["Delivery receipt does not match this plan, specification or snapshot"]
+    if (
+        not isinstance(results, list) or not results
+        or len(results) != len(plan.delivery_checks)
+    ):
+        return [], ["Delivery receipt must contain exactly one result per planned check"]
+
+    failures: list[str] = []
+    gaps: list[str] = []
+    seen: set[tuple[str, int]] = set()
+    valid = {
+        (req.id, i) for req in spec.requirements
+        for i in range(1, len(req.acceptance_criteria) + 1)
+    }
+    for i, (check, result) in enumerate(zip(plan.delivery_checks, results, strict=True), 1):
+        key = (check.requirement_id, check.criterion_index)
+        label = f"Delivery check {i} ({key[0]}#{key[1]})"
+        if (
+            key in seen or key not in valid
+            or not isinstance(result, dict)
+            or type(result.get("criterion_index")) is not int
+            or (result.get("requirement_id"), result.get("criterion_index")) != key
+            or result.get("delivery_version") != version
+            or result.get("reason") not in (None, "")
+        ):
+            gaps.append(f"{label}: missing, duplicate or mismatched evidence")
             continue
-        label = (
-            f"Delivery check {index} "
-            f"({result.get('requirement_id', '?')}#{result.get('criterion_index', '?')})"
-        )
-        reason = result.get("reason")
-        exit_code = result.get("exit_code")
-        if isinstance(reason, str) and reason:
-            failures.append(f"{label} failed: {reason}")
-        elif exit_code != 0:
-            failures.append(f"{label} exited with code {exit_code}")
-    return failures
+        seen.add(key)
+        code = result.get("exit_code")
+        if type(code) is not int or not 0 <= code < 126:
+            gaps.append(f"{label}: invalid exit code")
+            continue
+        log = run_dir.resolve() / "artifacts" / rid / f"check-{i}.log"
+        header = f"command: {check.command}\nexit_code: {code}\n--- stdout ---\n".encode()
+        try:
+            if log.resolve(strict=True) != log or not stat.S_ISREG(log.lstat().st_mode):
+                raise ValueError("not a regular log")
+            with log.open("rb") as handle:
+                if handle.read(len(header)) != header:
+                    raise ValueError("wrong command or exit code")
+                handle.seek(0)
+                if hashlib.file_digest(handle, "sha256").hexdigest() != result.get("log_hash"):
+                    raise ValueError("wrong digest")
+        except (OSError, ValueError, RuntimeError):
+            gaps.append(f"{label}: missing or inconsistent log")
+            continue
+        if code:
+            failures.append(f"{label} exited with code {code}")
+    return failures, gaps
 
 
 def _write_report(
@@ -947,13 +1002,16 @@ def _write_report(
     data_dir: Path,
     workspace: Path,
     delivery_receipt: dict[str, Any] | None,
-) -> None:
+    browser_suite_sha256: str | None,
+) -> str:
     payload = {
+        "browser_suite_sha256": browser_suite_sha256,
         "passed": not failures,
         "deliverable_kind": spec.deliverable_kind.value if spec.deliverable_kind else None,
         "spec_hash": spec.content_hash,
         "plan_hash": plan.content_hash,
         "entrypoint": entrypoint,
+        "delivery_version": delivery_receipt.get("delivery_version") if delivery_receipt else None,
         "data_dir": str(data_dir),
         "materialized_workspace": str(workspace),
         "delivery_receipt_id": (
@@ -963,7 +1021,9 @@ def _write_report(
         "failures": failures,
     }
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    raw = json.dumps(payload, indent=2, ensure_ascii=False).encode()
+    report_path.write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _summary(passed: bool, failures: tuple[str, ...], checks: list[dict[str, Any]]) -> str:
@@ -986,6 +1046,7 @@ def verify_product_delivery(
     sandbox_root: Path | str | None = None,
     boot_timeout_seconds: float = 20.0,
     delivery_receipt: dict[str, Any] | None = None,
+    expected_suite_digest: str | None = None,
 ) -> ProductVerificationResult:
     """Verify the composed delivery boots from nothing and serves its primary surface."""
     artifacts = run_dir / "artifacts" / "verify_product"
@@ -997,6 +1058,7 @@ def verify_product_delivery(
     failures: list[str] = []
     entrypoint: str | None = None
     receipt: dict[str, Any] | None = None
+    journey: BrowserJourney | None = None
     sandbox: SandboxHandle | None = None
     workspace: Path | None = None
     data_dir_ctx = tempfile.TemporaryDirectory(prefix="olympus-product-data-")
@@ -1033,19 +1095,29 @@ def verify_product_delivery(
                 sandbox_root=sandbox_root,
             )
         delivery_passed = False
+        if plan.delivery_checks and not isinstance(receipt, dict):
+            receipt = {}
         if receipt is not None:
-            delivery_failures = _delivery_check_failures(receipt)
-            delivery_passed = not delivery_failures
+            delivery_failures, gaps = _delivery_check_failures(
+                receipt, spec=spec, plan=plan, run_dir=run_dir,
+                version=_delivery_version(workspace, sandbox.base_commit),
+            )
+            delivery_passed = not delivery_failures and not gaps
             failures.extend(delivery_failures)
+            failures.extend(gaps)
+            checks.append({
+                "name": "delivery_evidence",
+                "status": "unverified" if gaps else "passed",
+                "detail": "; ".join(gaps) or f"{len(plan.delivery_checks)} matching logs",
+            })
             checks.append(
                 {
                     "name": "delivery_checks",
-                    "status": "failed" if delivery_failures else "passed",
-                    "detail": (
-                        "; ".join(delivery_failures)
-                        if delivery_failures
-                        else "all declared delivery checks passed"
+                    "status": "failed" if delivery_failures else (
+                        "unverified" if gaps else "passed"
                     ),
+                    "detail": "; ".join(delivery_failures or gaps)
+                    or "all declared delivery checks passed",
                     "receipt_id": receipt.get("receipt_id"),
                 }
             )
@@ -1077,8 +1149,32 @@ def verify_product_delivery(
                 screenshot_target = (
                     artifacts / "home.png" if kind == DeliverableKind.WEB_APP else None
                 )
-                boot_log_path.touch(exist_ok=True)
-                with boot_log_path.open("a", encoding="utf-8") as log:
+                suite_path = os.environ.get("OLYMPUS_BROWSER_SUITE")
+                if screenshot_target is not None and suite_path is not None:
+                    try:
+                        candidate = BrowserJourney(
+                            Path(suite_path), workspace_root, spec.content_hash
+                        )
+                        if expected_suite_digest and candidate.digest != expected_suite_digest:
+                            raise ValueError("Browser suite changed during repair")
+                        journey = candidate
+                    except (ValueError, RuntimeError, OSError):
+                        problem = "Invalid or changed browser suite or GoalSpec mismatch"
+                        failures.append(problem)
+                        checks.append({
+                            "name": "browser_suite", "status": "unverified", "detail": problem,
+                        })
+                elif screenshot_target is not None and expected_suite_digest:
+                    failures.append("Browser suite disappeared during repair")
+                    checks.append({
+                        "name": "browser_suite", "status": "unverified", "detail": failures[-1],
+                    })
+                elif screenshot_target is not None:
+                    checks.append({
+                        "name": "browser_suite", "status": "skipped",
+                        "detail": "No independent browser suite configured",
+                    })
+                with boot_log_path.open("w", encoding="utf-8") as log:
                     first = _boot_and_probe(
                         argv=command.argv,
                         workspace=workspace,
@@ -1090,6 +1186,7 @@ def verify_product_delivery(
                         boot_index=1,
                         log=log,
                         screenshot_path=screenshot_target,
+                        journey=journey,
                     )
                     checks.extend(first.checks)
                     failures.extend(first.failures)
@@ -1107,7 +1204,8 @@ def verify_product_delivery(
                             timeout=boot_timeout_seconds,
                             boot_index=2,
                             log=log,
-                            screenshot_path=None,
+                            screenshot_path=screenshot_target if journey else None,
+                            journey=journey,
                             verify_probe=first.persistence_probe,
                         )
                         checks.extend(second.checks)
@@ -1171,6 +1269,37 @@ def verify_product_delivery(
                                 ),
                             }
                         )
+                if journey is not None and screenshot_target is not None:
+                    checks.extend(journey.checks)
+                    failed = any(c["status"] == "failed" for c in journey.checks)
+                    if journey.problem:
+                        failures.append(journey.problem)
+                    status = "failed" if failed else (
+                        "unverified" if journey.problem else (
+                            "passed" if all(c["status"] == "passed" for c in journey.checks)
+                            else "skipped"
+                        )
+                    )
+                    checks.append({
+                        "name": "browser_suite", "status": status,
+                        "detail": journey.problem or f"sha256:{journey.digest}",
+                    })
+                    if journey.shot_hash is not None:
+                        try:
+                            actual = hashlib.sha256(screenshot_target.read_bytes()).hexdigest()
+                        except OSError:
+                            actual = ""
+                        if actual == journey.shot_hash:
+                            screenshot_path = str(screenshot_target)
+                    if not screenshot_path and status != "skipped":
+                        failures.append("Missing or changed browser evidence; re-run verification")
+                    checks.append({
+                        "name": "screenshot",
+                        "status": "passed" if screenshot_path else (
+                            "skipped" if status == "skipped" else "unverified"
+                        ),
+                        "detail": journey.shot_hash or "Browser screenshot unavailable",
+                    })
         else:
             kind_label = spec.deliverable_kind.value if spec.deliverable_kind else "none"
             checks.append(
@@ -1190,7 +1319,8 @@ def verify_product_delivery(
 
     failures_tuple = tuple(failures)
     passed = not failures_tuple
-    _write_report(
+    suite_digest = journey.digest if journey else None
+    report_hash = _write_report(
         report_path=report_path,
         spec=spec,
         plan=plan,
@@ -1200,22 +1330,44 @@ def verify_product_delivery(
         data_dir=data_dir,
         workspace=workspace if workspace is not None else workspace_root,
         delivery_receipt=receipt,
+        browser_suite_sha256=suite_digest,
     )
-    screenshot_sha256: str | None = None
-    if screenshot_path:
+    evidence_hashes = {"report": report_hash}
+    if entrypoint is not None and boot_log_path.is_file():
+        with boot_log_path.open("rb") as handle:
+            evidence_hashes["boot_log"] = hashlib.file_digest(handle, "sha256").hexdigest()
+    screenshot_sha256 = journey.shot_hash if journey and screenshot_path else None
+    if screenshot_path and not journey:
         try:
-            import hashlib
-
             screenshot_sha256 = hashlib.sha256(Path(screenshot_path).read_bytes()).hexdigest()
         except OSError:
             screenshot_sha256 = None
+    if journey is not None:
+        # Preserve failed attempts before the next repair replaces the latest product files.
+        archive = artifacts / "rounds" / report_hash
+        try:
+            archive.mkdir(parents=True, exist_ok=False)
+            for name in ("report.json", "boot.log", "home.png"):
+                if name == "home.png" and not screenshot_path:
+                    continue
+                src = artifacts / name
+                if src.is_symlink() or not src.is_file():
+                    raise ValueError("Invalid verification artifact")
+                shutil.copyfile(src, archive / name)
+        except (ValueError, OSError):
+            problem = "Could not archive the browser verification round"
+            failures_tuple += (problem,)
+            passed = False
+            checks.append({"name": "artifact_integrity", "status": "unverified", "detail": problem})
     return ProductVerificationResult(
         passed=passed,
         summary=_summary(passed, failures_tuple, checks),
         failures=failures_tuple,
         report_path=str(report_path),
-        boot_log_path=str(boot_log_path) if boot_log_path.exists() else None,
+        boot_log_path=str(boot_log_path) if "boot_log" in evidence_hashes else None,
         screenshot_path=screenshot_path,
         checks=checks,
         screenshot_sha256=screenshot_sha256,
+        evidence_hashes=evidence_hashes,
+        browser_suite_sha256=suite_digest,
     )

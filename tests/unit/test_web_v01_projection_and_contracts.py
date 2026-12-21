@@ -720,3 +720,37 @@ def test_product_screenshot_endpoint_binds_to_event_seq_and_sha256(tmp_path: Pat
         ok2 = client.get(f"/api/runs/{run_id}/product-artifact/screenshot?v={seq2}&sha={sha2}")
         assert ok2.status_code == 200
         assert ok2.content == png2
+
+
+def test_product_evidence_hashes_are_rechecked_on_read(tmp_path: Path) -> None:
+    from hashlib import sha256
+
+    store = RunStore(tmp_path / "runs.db")
+    rid = _seed_approved_run(store)
+    app = AriadneApp(store=store, workspace_root=tmp_path)
+    verify_dir = app.artifacts_root / rid / "artifacts" / "verify_product"
+    verify_dir.mkdir(parents=True)
+    files = {"report": "report.json", "boot_log": "boot.log", "screenshot": "home.png"}
+    for filename in files.values():
+        (verify_dir / filename).write_bytes(b"original")
+    digest = sha256(b"original").hexdigest()
+    _append_product_verified(
+        store, rid, passed=True,
+        extra={
+            "evidence_hashes": {"report": digest, "boot_log": digest},
+            "screenshot_path": "home.png", "screenshot_sha256": digest,
+        },
+    )
+    with TestClient(create_fastapi_app(app)) as client:
+        base = f"/api/runs/{rid}"
+        for kind, name in files.items():
+            target = base + "/product-artifact/" + kind
+            assert client.get(target).content == b"original"
+            (verify_dir / name).write_bytes(b"changed")
+            assert client.get(target).status_code == 404
+            view = client.get(base).json()["projection"]["delivery_acceptance"]
+            product = view["product_verification"]
+            assert not product["passed"]
+            assert not product[f"has_{kind}"]
+            assert product["checks"][-1]["status"] == "unverified"
+            (verify_dir / name).write_bytes(b"original")

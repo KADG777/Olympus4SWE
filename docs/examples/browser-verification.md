@@ -1,0 +1,43 @@
+# 独立浏览器业务测试与交付证据复核
+
+这项检查在执行阶段的交付验收中运行，沿用两次本地启动和交付修复流程。浏览器访问本次交付快照启动的 Web 产品。测试入口由运行方指定，产品仓库中的脚本无法直接声明业务验收通过。
+
+## 为单个 Web 项目启用
+
+在 Olympus4SWE 仓库根目录准备 Chromium。目标应用应位于另一个工作区。
+
+```bash
+uv sync --group browser
+uv run --no-sync playwright install chromium
+export OLYMPUS_BROWSER_SUITE="$PWD/docs/examples/daily-notes.browser.json"
+```
+
+从这个终端使用原来的启动命令运行负责执行的 Olympus 进程，保留 browser 依赖组。已启动的服务需要重新加载环境。变量按进程生效，日常集示例只适用于对应的 R02 需求版本。其他项目请单独指定用例，或在启动前运行 `unset OLYMPUS_BROWSER_SUITE`。没有配置用例时，工作台会将业务测试标为未执行，原有启动检查仍可单独通过。
+
+## 编写用例
+
+按 [日常集示例](daily-notes.browser.json) 编写 JSON，保存在被测工作区之外。使用已批准 GoalSpec 的 `content_hash` 作为 `spec_hash`。验收人在运行前核对可见结果和选择器。用例只放测试数据，截图和预期结果会进入验收记录。
+
+- `before_restart` 至少一步。每一步用 `expected` 说明预期结果，按 `actions` 的顺序执行，末尾必须以 `visible` 或 `count` 断言页面状态。
+- `after_restart` 可选。第二次用全新浏览器上下文访问重启的服务，服务继续使用本轮临时数据目录。示例在重启前保存草稿并检查搜索结果，重启后读取、发布、搜索，再创建收藏夹并刷新检查。
+- `click` 和 `fill` 使用 CSS 选择器。`click` 可用 `response_path` 等待指定路径成功响应。`navigation` 按导航栏中的按钮名称定位，`reload` 刷新页面。浏览器限制为本地被测服务，关闭 Service Worker 和 WebSocket。
+- 每个阶段最多 24 步，每步最多 16 个动作。修复后会从头复测，沿用首轮用例摘要。需求版本、用例或测试环境有问题时，请先核实再重新验收。
+
+## 如何读结果
+
+在 Ariadne 打开运行，点「验收」。失败时查看第一个失败步骤、预期结果和现场截图。后续未执行步骤单列。成功时保留最后执行步骤的截图。浏览器断言失败进入已有的交付修复流程，仍受原有修复次数限制。
+
+每条已计划的交付检查必须有唯一对应的回执结果。系统核对需求、计划和交付版本，并按顺序验证命令、退出码和完整日志摘要。证据缺失或不一致时暂停交付，先恢复证据或重跑验收。浏览器通过不能抵消缺失的交付证据。工作台读取新记录时还会复核报告、启动日志和已记录的截图。
+
+带业务用例的轮次保存在运行目录下的 `artifacts/verify_product/rounds/<报告摘要>/`。验收事件记录用例和证据摘要。校验以运行事件库为可信来源，不能证明操作方没有同时修改事件和文件。
+
+## 离线回归
+
+```bash
+OLYMPUS_REQUIRE_BROWSER_TESTS=1 uv run --no-sync pytest -q \
+  tests/unit/test_verify_product.py tests/unit/test_web_product_journey_browser.py \
+  tests/unit/test_web_v01_projection_and_contracts.py \
+  tests/unit/test_web_run_progress_browser.py::test_browser_step_failure_and_missing_evidence_in_ariadne
+```
+
+测试使用真实 Chromium、本地服务和脚本化的执行驱动。无需模型密钥。
