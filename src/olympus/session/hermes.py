@@ -13,6 +13,7 @@ Hermes mirrors the T3 Chief-of-Staff workflow natively inside Olympus4SWE:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import sqlite3
@@ -2643,10 +2644,32 @@ class HermesService:
             if self.config.state_dir is not None
             else self.store.db_path.parent.resolve()
         )
+        eff_stage = self.config.stage_driver
+        eff_worker = self.config.worker_driver
+        eff_reviewer = self.config.reviewer_driver
+        eff_thinking: str | None = None
+        eff_pi_provider: str | None = None
+        env_home = os.getenv("OLYMPUS_HOME", "").strip()
+        effective_home = self.config.olympus_home or (Path(env_home) if env_home else None)
+        if effective_home is not None:
+            from olympus.harness.catalog import load_role_model_defaults
+
+            overrides = load_role_model_defaults(effective_home).resolve_driver_overrides(
+                stage_driver=eff_stage,
+                worker_driver=eff_worker,
+                reviewer_driver=eff_reviewer,
+            )
+            eff_stage = overrides["stage_driver"]
+            eff_worker = overrides["worker_driver"]
+            eff_reviewer = overrides["reviewer_driver"]
+            eff_thinking = overrides["thinking_level"]
+            eff_pi_provider = overrides["pi_provider"]
         exec_drivers = ExecutionDriversConfig.resolve(
-            stage_driver=self.config.stage_driver,
-            worker_driver=self.config.worker_driver,
-            reviewer_driver=self.config.reviewer_driver,
+            stage_driver=eff_stage,
+            worker_driver=eff_worker,
+            reviewer_driver=eff_reviewer,
+            thinking_level=eff_thinking,
+            pi_provider=eff_pi_provider,
             role_drivers=self.config.role_drivers or None,
         )
         self._worker_orchestrator = WorkerOrchestrator(
