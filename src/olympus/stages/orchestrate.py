@@ -2754,6 +2754,7 @@ class OrchestrateStage:
             DeliverableKind.REST_API,
         )
         repair_round = 0
+        suite_digest: str | None = None
         verified_repro_commands = self._load_post_dag_repros(run_dir)
         while True:
             product = verify_product_delivery(
@@ -2764,7 +2765,9 @@ class OrchestrateStage:
                 run_dir=run_dir,
                 sandbox_root=self.sandbox_root,
                 delivery_receipt=delivery_receipt,
+                expected_suite_digest=suite_digest,
             )
+            suite_digest = product.browser_suite_sha256 or suite_digest
             self.store.append_event(
                 run_id=run_id,
                 stage="verify",
@@ -2772,6 +2775,13 @@ class OrchestrateStage:
                 actor="chronos",
                 payload=product.as_payload(),
             )
+            if any(check.get("status") == "unverified" for check in product.checks):
+                # Missing evidence cannot be fixed by rewriting the candidate product.
+                detail.update(
+                    reason="post_dag_verification_failed", product_verified=False,
+                    failure=product.summary, repair_rounds=repair_round,
+                )
+                return RunStatus.AWAITING_HUMAN, detail
             repro_failures: list[str] = []
             if verified_repro_commands:
                 repro_failures, _still_failing = self._recheck_post_dag_repros(

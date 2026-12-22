@@ -17,6 +17,7 @@ from olympus.core.contracts import (
     TaskNode,
     TaskPlan,
 )
+from olympus.harness.delivery import run_delivery_checks
 from olympus.stages.verify_product import PRODUCT_VERIFIED_EVENT, verify_product_delivery
 
 _WEB_SERVER = """
@@ -188,6 +189,9 @@ def test_http_kind_boots_primary_surface_and_clean_restart(
     surfaces = [
         check for check in report["checks"] if check["name"].startswith("primary-surface-")
     ]
+    if kind == DeliverableKind.WEB_APP:
+        assert any(c["name"] == "browser_suite" and c["status"] == "skipped"
+                   for c in result.checks)
     assert len(boots) == 2 and len(surfaces) == 2
     assert all(check["status"] == "passed" for check in boots + surfaces)
     assert boots[0]["port"] != boots[1]["port"]
@@ -247,77 +251,145 @@ def test_non_http_deliverables_skip_boot_cleanly(
     assert report["deliverable_kind"] == (kind.value if kind else None)
 
 
-def test_precomputed_delivery_receipt_is_not_executed_twice(tmp_path: Path) -> None:
+def _checked_delivery(tmp_path: Path, command: str = "printf ok"):
     workspace, run_dir = _paths(tmp_path)
     spec = _spec(DeliverableKind.CLI)
-    failing_check = DeliveryCheck(
-        requirement_id="R1", criterion_index=1, command="exit 1"
-    )
-    plan = _plan(spec, delivery_checks=[failing_check])
-    receipt = {
-        "receipt_id": "delivery-preseeded",
-        "results": [
-            {
-                "requirement_id": "R1",
-                "criterion_index": 1,
-                "delivery_version": "sha256:" + "0" * 64,
-                "exit_code": 0,
-                "log_hash": "sha256:" + "1" * 64,
-            }
-        ],
-    }
-
-    result = verify_product_delivery(
-        spec=spec,
-        plan=plan,
+    check = DeliveryCheck(requirement_id="R1", criterion_index=1, command=command)
+    plan = _plan(spec, delivery_checks=[check])
+    kwargs = dict(
         workspace_root=workspace,
         overlay_dir=run_dir / "accepted_overlay",
         run_dir=run_dir,
         sandbox_root=tmp_path / "sandboxes",
-        boot_timeout_seconds=2.0,
-        delivery_receipt=receipt,
     )
+    receipt = run_delivery_checks(plan, **kwargs)
+    return dict(spec=spec, plan=plan, delivery_receipt=receipt, **kwargs)
 
-    # The declared command would fail if re-executed; the supplied receipt is authoritative.
-    assert result.passed is True, result.failures
-    assert any(
-        check["name"] == "delivery_checks" and check.get("receipt_id") == "delivery-preseeded"
-        for check in result.checks
-    )
-    assert not (run_dir / "artifacts" / "delivery-preseeded").exists()
+
+def test_archive_reuses_only_an_identical_round(tmp_path: Path) -> None:
+    from hashlib import sha256
+
+    from olympus.stages.verify_product import _archive_verification_round
+
+    for name in ("report.json", "boot.log", "home.png"):
+        (tmp_path / name).write_bytes(name.encode())
+    hashes = {
+        "report": sha256(b"report.json").hexdigest(),
+        "boot_log": sha256(b"boot.log").hexdigest(),
+    }
+    shot = sha256(b"home.png").hexdigest()
+    _archive_verification_round(tmp_path, hashes, shot)
+    archive = tmp_path / "rounds" / hashes["report"]
+    log = archive / "boot.log"
+    stamp = log.stat().st_mtime_ns
+    _archive_verification_round(tmp_path, hashes, shot)
+    assert log.stat().st_mtime_ns == stamp
+    log.write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        _archive_verification_round(tmp_path, hashes, shot)
+    assert log.read_bytes() == b"changed"
+    log.unlink()
+    with pytest.raises(ValueError):
+        _archive_verification_round(tmp_path, hashes, shot)
+    assert not log.exists()
+    log.symlink_to(tmp_path / "boot.log")
+    with pytest.raises(ValueError):
+        _archive_verification_round(tmp_path, hashes, shot)
+
+
+def test_precomputed_delivery_receipt_is_not_executed_twice(tmp_path: Path, monkeypatch) -> None:
+    args = _checked_delivery(tmp_path)
+    monkeypatch.setattr("olympus.stages.verify_product.run_delivery_checks",
+                        lambda *a, **kw: pytest.fail("unexpected second execution"))
+    result = verify_product_delivery(**args)
+    assert result.passed, result.failures
+    assert any(c.get("receipt_id") == args["delivery_receipt"]["receipt_id"]
+               for c in result.checks)
+
+
+@pytest.mark.parametrize("fault", [
+    "missing", "extra", "unknown", "bool_index", "bool_exit", "no_log", "changed_log",
+    "symlink", "plan_hash", "spec_hash", "wrong_version", "changed_code", "id", "header",
+])
+def test_incomplete_delivery_evidence_is_not_a_product_pass(tmp_path: Path, fault: str) -> None:
+    args = _checked_delivery(tmp_path)
+    receipt = args["delivery_receipt"]
+    row = receipt["results"][0]
+    log = args["run_dir"] / "artifacts" / receipt["receipt_id"] / "check-1.log"
+    if fault == "missing":
+        receipt["results"] = []
+    elif fault == "extra":
+        receipt["results"].append(row)
+    elif fault == "unknown":
+        row["requirement_id"] = "unrelated"
+    elif fault == "bool_index":
+        row["criterion_index"] = True
+    elif fault == "bool_exit":
+        row["exit_code"] = False
+    elif fault == "no_log":
+        log.unlink()
+    elif fault == "changed_log":
+        log.write_text("changed")
+    elif fault == "symlink":
+        log.symlink_to(log.rename(log.with_suffix(".old")))
+    elif fault in ("plan_hash", "spec_hash"):
+        receipt[fault] = "sha256:" + "1" * 64
+    elif fault == "wrong_version":
+        row["delivery_version"] = "sha256:" + "2" * 64
+    elif fault == "changed_code":
+        (args["overlay_dir"] / "app.py").write_text("print(1)")
+    elif fault == "id":
+        receipt["receipt_id"] = "../delivery-test"
+    else:
+        from hashlib import sha256
+
+        log.write_text("command: true")
+        row["log_hash"] = sha256(log.read_bytes()).hexdigest()
+    result = verify_product_delivery(**args)
+    if fault in ("no_log", "changed_log", "symlink", "header"):
+        assert any(c["name"] == "delivery_log:1:R1#1" and c["detail"] in result.failures
+                   for c in result.checks)
+    assert not result.passed
+    assert any(c["name"] == "delivery_evidence" and c["status"] == "unverified"
+               for c in result.checks)
+
+
+def test_declared_checks_need_an_actual_receipt(tmp_path: Path, monkeypatch) -> None:
+    args = _checked_delivery(tmp_path)
+    args.pop("delivery_receipt")
+    monkeypatch.setattr("olympus.stages.verify_product.run_delivery_checks",
+                        lambda *a, **kw: None)
+    result = verify_product_delivery(**args)
+    assert not result.passed
+    assert any(c["name"] == "delivery_evidence" and c["status"] == "unverified"
+               for c in result.checks)
 
 
 def test_failing_delivery_receipt_blocks_product_pass(tmp_path: Path) -> None:
-    workspace, run_dir = _paths(tmp_path)
-    spec = _spec(DeliverableKind.CLI)
-    plan = _plan(spec, delivery_checks=[DeliveryCheck(
-        requirement_id="R1", criterion_index=1, command="exit 1"
-    )])
-    receipt = {
-        "receipt_id": "delivery-failed",
-        "results": [
-            {
-                "requirement_id": "R1",
-                "criterion_index": 1,
-                "delivery_version": "sha256:" + "0" * 64,
-                "exit_code": 1,
-            }
-        ],
-    }
-
-    result = verify_product_delivery(
-        spec=spec,
-        plan=plan,
-        workspace_root=workspace,
-        overlay_dir=run_dir / "accepted_overlay",
-        run_dir=run_dir,
-        sandbox_root=tmp_path / "sandboxes",
-        boot_timeout_seconds=2.0,
-        delivery_receipt=receipt,
-    )
-
-    assert result.passed is False
+    result = verify_product_delivery(**_checked_delivery(tmp_path, "exit 1"))
+    assert not result.passed
     assert any("Delivery check 1" in failure and "exit" in failure for failure in result.failures)
+    assert not any(c["status"] == "unverified" for c in result.checks)
+
+
+@pytest.mark.parametrize("problem", ["spec", "location", "empty", "missing_assertion"])
+def test_wrong_browser_suite_is_unverified(tmp_path: Path, monkeypatch, problem: str) -> None:
+    workspace, _ = _paths(tmp_path)
+    _write_web_app(workspace, status=200)
+    suite = (workspace if problem == "location" else tmp_path) / "invalid.json"
+    spec = _spec(DeliverableKind.WEB_APP)
+    op = "click" if problem == "missing_assertion" else "visible"
+    suite.write_text(json.dumps({
+        "spec_hash": "stale" if problem == "spec" else spec.content_hash,
+        "before_restart": [] if problem == "empty" else [
+            {"expected": "Title", "actions": [{"op": op, "selector": "h1"}]},
+        ],
+    }))
+    monkeypatch.setenv("OLYMPUS_BROWSER_SUITE", str(suite))
+    result = _verify(tmp_path, kind=DeliverableKind.WEB_APP)
+    assert not result.passed
+    assert any(c["name"] == "browser_suite" and c["status"] == "unverified"
+               for c in result.checks)
 
 
 def test_product_verified_event_name_is_stable() -> None:

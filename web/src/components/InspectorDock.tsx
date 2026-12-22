@@ -1,3 +1,4 @@
+import { VerificationBadge } from "./BrowserEvidence";
 import { useEffect, useState, type ReactNode } from "react";
 
 import type { DagNode, DeliveryAcceptance, DeliveryCriterion, RunProjection } from "../api/types";
@@ -450,7 +451,7 @@ function ProductScreenshotCard({ shotUrl }: { shotUrl: string }) {
     setUnavailable(false);
   }, [shotUrl]);
   return (
-    <Card title={t("实机首页截图 (home.png)")}>
+    <Card title={t("浏览器现场截图")}>
       {unavailable ? (
         <Notice level="info">{t("当前轮次截图已被新一轮验证更新，等待最新验收结果同步。")}</Notice>
       ) : (
@@ -464,7 +465,7 @@ function ProductScreenshotCard({ shotUrl }: { shotUrl: string }) {
           <img
             key={shotUrl}
             src={shotUrl}
-            alt={t("实机首页截图")}
+            alt={t("浏览器现场截图")}
             onError={() => setUnavailable(true)}
           />
         </a>
@@ -500,9 +501,7 @@ function productDock(projection: RunProjection): DockContent {
     stages: (
       <>
         {verification ? (
-          <Badge variant={verification.passed ? "ok" : "bad"}>
-            {verification.passed ? tr("✓ 实机通过") : tr("✕ 实机未通过")}
-          </Badge>
+          <VerificationBadge verification={verification} />
         ) : null}
         {postDag ? <Badge variant={postDagVariant}>{postDagLabel}</Badge> : null}
         {postDag ? <Badge>{tr("{count} 轮记录", { count: postDag.total_rounds })}</Badge> : null}
