@@ -153,6 +153,7 @@ class SessionConfig:
     pi_provider: str | None = None
     thinking_level: str | None = None
     context_window: int | None = None
+    execution_drivers: ExecutionDriversConfig | None = None
     worker_max_steps: int | None = 40
     workspace_id: str | None = None
     workspace_mode: str = "brownfield"
@@ -542,6 +543,9 @@ class SessionRunner:
                 stage_driver=self.config.stage_driver,
                 worker_driver=self.config.worker_driver,
                 reviewer_driver=self.config.reviewer_driver,
+                pi_provider=self.config.pi_provider,
+                thinking_level=self.config.thinking_level,
+                execution_drivers=self.config.execution_drivers,
                 max_dispatches_per_turn=1,
             ),
             run_dispatcher=_dispatch_and_create,
@@ -1072,15 +1076,29 @@ class SessionRunner:
     # ------------------------------------------------------------------ internals
 
     def _drivers_config(self) -> ExecutionDriversConfig:
+        base = self.config.execution_drivers
         return ExecutionDriversConfig.resolve(
-            stage_driver=self.config.stage_driver,
-            worker_driver=self.config.worker_driver,
-            reviewer_driver=self.config.reviewer_driver,
-            role_drivers=self.config.role_drivers or None,
-            monitor_model=self.config.monitor_model,
-            pi_provider=self.config.pi_provider,
-            thinking_level=self.config.thinking_level,
-            context_window=self.config.context_window,
+            stage_driver=self.config.stage_driver or (base.stage_driver if base else None),
+            worker_driver=self.config.worker_driver or (base.worker_driver if base else None),
+            reviewer_driver=(
+                self.config.reviewer_driver or (base.reviewer_driver if base else None)
+            ),
+            role_drivers=(
+                self.config.role_drivers
+                or (base.role_drivers if base and base.role_drivers else None)
+            ),
+            stage_target=base.stage_target if base else None,
+            worker_target=base.worker_target if base else None,
+            reviewer_target=base.reviewer_target if base else None,
+            role_targets=base.role_targets if base and base.role_targets else None,
+            monitor_model=self.config.monitor_model or (base.monitor_model if base else None),
+            pi_provider=self.config.pi_provider or (base.pi_provider if base else None),
+            thinking_level=(
+                self.config.thinking_level or (base.thinking_level if base else None)
+            ),
+            context_window=(
+                self.config.context_window or (base.context_window if base else None)
+            ),
         )
 
     def _resolved_gate_policy(self, run_id: str | None) -> GatePolicyName:
@@ -1139,6 +1157,18 @@ class SessionRunner:
             )
         if (provider or "").strip().lower() == "mock":
             return MockLLMProvider(model_name=model) if model else MockLLMProvider()
+        from olympus.harness.driver_provider import build_driver_provider_if_prefixed
+
+        driver_prov = build_driver_provider_if_prefixed(
+            provider,
+            model=model,
+            workspace_root=self.workspace_root,
+            pi_provider=self.config.pi_provider,
+            thinking_level=self.config.thinking_level,
+            context_window=self.config.context_window,
+        )
+        if driver_prov is not None:
+            return driver_prov
         return build_provider(
             provider=provider or "auto",
             model=model,
@@ -1147,6 +1177,19 @@ class SessionRunner:
         )
 
     def _model_provider(self, model: str | None) -> LLMProvider:
+        if self.config.provider_builder is None:
+            from olympus.harness.driver_provider import build_driver_provider_if_prefixed
+
+            driver_prov = build_driver_provider_if_prefixed(
+                self.config.provider,
+                model=model or self.config.model,
+                workspace_root=self.workspace_root,
+                pi_provider=self.config.pi_provider,
+                thinking_level=self.config.thinking_level,
+                context_window=self.config.context_window,
+            )
+            if driver_prov is not None:
+                return driver_prov
         builder = self.config.provider_builder or build_provider
         kwargs: dict[str, Any] = {}
         if self.config.provider_builder is None:
