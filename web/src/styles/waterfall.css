@@ -14,6 +14,7 @@
 }
 
 .wf-actor {
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
@@ -42,72 +43,6 @@
   font-size: var(--text-xs);
   color: var(--text-muted);
   overflow-wrap: anywhere;
-}
-
-.wf-track {
-  display: block;
-  inline-size: 100%;
-  block-size: 6px;
-  margin-block-start: var(--space-1);
-  background: var(--surface-sunk);
-  border-radius: var(--shape-pill);
-  overflow: hidden;
-}
-
-.wf-bar {
-  display: block;
-  block-size: 100%;
-  margin-inline-start: var(--wf-offset, 0%);
-  inline-size: var(--wf-fill, 15%);
-  background: var(--rule-hard);
-  border-radius: var(--shape-pill);
-}
-
-.wf-row[data-status="accepted"] .wf-bar,
-.wf-row[data-status="done"] .wf-bar {
-  background: var(--ok);
-}
-
-.wf-row[data-status="running"] .wf-bar,
-.wf-row[data-status="verifying"] .wf-bar,
-.wf-row[data-status="active"] .wf-bar {
-  background: var(--live);
-}
-
-.wf-row[data-status="blocked"] .wf-bar,
-.wf-row[data-status="failed"] .wf-bar {
-  background: var(--bad);
-}
-
-.wf-track-untimed {
-  display: flex;
-  align-items: center;
-  background: transparent;
-  overflow: visible;
-}
-
-.wf-marker {
-  display: inline-block;
-  inline-size: 6px;
-  block-size: 6px;
-  border-radius: var(--shape-pill);
-  background: var(--rule-hard);
-}
-
-.wf-row[data-status="accepted"] .wf-marker,
-.wf-row[data-status="done"] .wf-marker {
-  background: var(--ok);
-}
-
-.wf-row[data-status="running"] .wf-marker,
-.wf-row[data-status="verifying"] .wf-marker,
-.wf-row[data-status="active"] .wf-marker {
-  background: var(--live);
-}
-
-.wf-row[data-status="blocked"] .wf-marker,
-.wf-row[data-status="failed"] .wf-marker {
-  background: var(--bad);
 }
 
 .wf-meta {

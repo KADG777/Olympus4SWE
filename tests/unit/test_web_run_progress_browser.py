@@ -2628,6 +2628,96 @@ def test_decision_center_tracks_recovery_across_live_events(export_plan, browser
     expect(page).to_have_url(re.compile(rf"event={final}#events$"))
 
 
+def test_collaboration_replays_one_cursor_across_views(export_plan, browser):
+    store, run_id, url, plan = export_plan
+    revision = store.get_run(run_id)["state_revision"]
+    anchor = datetime(2030, 1, 1, tzinfo=UTC)
+
+    def record(second, kind, task, actor="chronos", **payload):
+        with sqlite3.connect(store.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            event = store.append_event_in_tx(
+                conn, run_id=run_id, stage="orchestrate", actor=actor, event_type=kind,
+                payload={"task_id": task, **payload}, state_revision=revision,
+            )
+            conn.execute(
+                "UPDATE events SET created_at = ? WHERE run_id = ? AND event_seq = ?",
+                ((anchor + timedelta(seconds=second)).isoformat(), run_id, event.event_seq),
+            )
+        return event.event_seq
+
+    record(0, "task.leased", "AUTH", attempt=1, lease_generation=1)
+    record(10, "task.requeued", "AUTH", lease_generation=1)
+    record(11, "task.leased", "AUTH", attempt=2, lease_generation=2)
+    record(12, "task.accepted", "AUTH", lease_generation=1)  # Stale lease.
+    record(15, "task.verifying", "AUTH", lease_generation=2)
+    record(16, "task.accepted", "AUTH", lease_generation=2)
+    record(16, "task.leased", "NOTES", attempt=1, lease_generation=1)
+    record(17, "task.leased", "EXPORT", attempt=1, lease_generation=1)
+    for task in ("EXPORT", "NOTES"):
+        record(18, "budget.settled", task, f"hephaestus:{task}", input_tokens=5, output_tokens=3)
+    record(35, "task.verifying", "EXPORT", lease_generation=1)
+    record(36, "task.accepted", "EXPORT", lease_generation=1)
+    record(40, "task.blocked", "NOTES", lease_generation=1)
+    record(40.5, "task.accepted_with_risk", "NOTES", actor="zeus")
+    record(41, "review.verdict_recorded", "post-dag", "argus", passed=False, summary="缺少报告")
+    record(42, "review.verdict_recorded", "post-dag", "argus", passed=True)
+
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    writes = []
+    page.on("request", lambda req: writes.append(req.method)
+            if req.url.startswith(f"{url}/api/") and req.method != "GET" else None)
+    page.goto(f"{url}/?run={run_id}&lang=zh#waterfall")
+    page.get_by_role("button", name="打开协作视图").click()
+    expect = playwright.expect
+    panel = page.locator(".coop")
+    detail = panel.locator(".coop-detail")
+    slider = panel.get_by_role("slider", name="回放时刻")
+
+    def click(label):
+        panel.get_by_role("button", name=label, exact=True).click()
+
+    click("执行时序")
+    click("首次重试")
+    expect(panel.locator('.coop-attempt[data-state="active"]')).to_have_count(1)
+    expect(panel.locator(".coop-now")).to_contain_text("AUTH")
+    click("峰值并行")
+    expect(panel.locator('.coop-attempt[data-state="active"]')).to_have_count(2)
+    panel.locator(".coop-now").get_by_text("EXPORT").click()
+    at = slider.input_value()
+    click("角色分工")
+    expect(panel.locator(".coop-role").filter(has_text="Hephaestus")
+           .locator('.coop-tags [data-busy="true"]')).to_have_count(2)
+    expect(detail.locator("dd")).to_have_text(["1", "8", "0"])
+    expect(detail).not_to_contain_text("查看任务产物")
+    click("协作地图")
+    expect(slider).to_have_value(at)
+    expect(panel.locator('.coop-work[aria-pressed="true"]')).to_contain_text("EXPORT")
+    expect(panel.locator('.coop-work[data-tone="live"]')).to_have_count(2)
+    expect(panel.locator(".coop-canvas")).not_to_contain_text("交付复核")
+    click("审查未通过")
+    notes = panel.locator(".coop-work").filter(has_text="NOTES")
+    expect(notes).to_contain_text("未验证 · 人工接受")
+    expect(detail).to_contain_text("缺少报告")
+    expect(detail).not_to_contain_text("独立审查通过")
+    click("复核通过")
+    expect(detail).to_contain_text("独立审查通过")
+    click("执行开始")
+    panel.get_by_label("回放速度").select_option("1")
+    click("播放回放")
+    expect(slider).not_to_have_value("0")
+    click("暂停回放")
+    slider.press("End")
+    expect(slider).to_have_value("42000000")
+    click("回到最新")
+    expect(panel.locator(".coop-now")).to_have_count(0)
+    page.set_viewport_size({"width": 360, "height": 850})
+    for mode in ("执行时序", "角色分工", "协作地图"):
+        click(mode)
+        assert panel.evaluate("el => el.scrollWidth <= el.clientWidth")
+    assert not writes
+
+
 def test_collaboration_uses_linked_events_and_opens_evidence(export_plan, browser):
     store, run_id, url, plan = export_plan
 
@@ -2657,6 +2747,10 @@ def test_collaboration_uses_linked_events_and_opens_evidence(export_plan, browse
     panel = page.get_by_role("region", name="智能体协作地图")
     details = panel.locator(".coop-detail")
     expect(panel).not_to_contain_text("sk-hidden")
+    panel.get_by_role("button", name="执行时序", exact=True).click()
+    expect(panel).to_contain_text("当前计划缺少可核对的起止时间")
+    expect(panel.get_by_role("slider")).to_have_count(0)
+    panel.get_by_role("button", name="协作地图", exact=True).click()
     panel.locator(".coop-person").filter(has_text="Hermes").click()
     expect(panel.locator('.coop-links [data-lit="true"]')).to_have_count(0)
     panel.locator(".coop-person").filter(has_text="Hephaestus").press("Enter")

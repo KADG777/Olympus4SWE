@@ -22,7 +22,7 @@ type TimelineEvent =
   | { kind: "delivery"; point: Point };
 
 /** Retain the sub-millisecond part of RunEvent timestamps for ordering and overlap. */
-function timestamp(value?: string) {
+export function timestamp(value?: string) {
   const parts = value?.match(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.(\d{1,6}))?(?:Z|[+-]\d{2}:\d{2})$/);
   if (!parts || !value) return;
   const us = Date.parse(value) * 1000 + Number((parts[1] ?? "").padEnd(6, "0").slice(3));
