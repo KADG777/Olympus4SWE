@@ -380,6 +380,7 @@ class WorkerOrchestrator:
         self._thread_specs: dict[str, AcceptanceSpec] = {}
         self._thread_verification_rounds: dict[str, int] = {}
         self._thread_extra_rounds: dict[str, int] = {}
+        self._thread_last_verdicts: dict[str, str] = {}
         self._thread_escalation_drafts: dict[str, dict[str, Any]] = {}
         self._worker_vault_baselines: dict[str, str] = {}
         self._hydrated_threads: set[str] = set()
@@ -775,7 +776,7 @@ class WorkerOrchestrator:
                     )
                 if self.config.enable_holdout_isolation and self.holdout_vault.root.is_dir():
                     try:
-                        pre_flight_vault_hash = self.holdout_vault.snapshot_integrity_hash()
+                        pre_flight_vault_hash = self._snapshot_vault_hash_with_migration()
                         active_spec = frozen_spec or self._thread_specs.get(thread_id)
                         tier: VerificationRiskTier = (
                             active_spec.risk_tier if active_spec is not None else "standard"
@@ -1474,6 +1475,9 @@ class WorkerOrchestrator:
 
             # Stage 0: Verify out-of-repo holdout vault was not tampered with during builder turn.
             self._hydrate_verification_state(record.thread_id)
+            if self.holdout_vault.root.is_dir():
+                with suppress(HoldoutIntegrityError):
+                    self._snapshot_vault_hash_with_migration()
             expected_vault_hash = self._worker_vault_baselines.get(worker_id)
             if expected_vault_hash is not None:
                 intact, integrity_detail = self.holdout_vault.verify_integrity(expected_vault_hash)
@@ -1671,13 +1675,22 @@ class WorkerOrchestrator:
                         rnd = int(payload.get("round", 0) or 0)
                         if rnd > max_round:
                             max_round = rnd
+                        if ev_type == VERIFICATION_EVENT_ROUND_COMPLETED:
+                            raw_verdict = payload.get("verdict")
+                            if isinstance(raw_verdict, str) and raw_verdict in {
+                                "pass",
+                                "fail",
+                                "partial",
+                                "unverified_only",
+                            }:
+                                self._thread_last_verdicts[thread_id] = raw_verdict
                     elif ev_type == VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED:
                         extra_total += int(payload.get("extra_rounds", 0) or 0)
                     elif ev_type == "hermes.worker_vault_baseline":
                         wid = payload.get("worker_id")
                         vhash = payload.get("vault_manifest_hash")
                         if isinstance(wid, str) and isinstance(vhash, str) and wid and vhash:
-                            self._worker_vault_baselines.setdefault(wid, vhash)
+                            self._worker_vault_baselines[wid] = vhash
 
             if max_round > 0:
                 self._thread_verification_rounds[thread_id] = max_round
@@ -1692,6 +1705,48 @@ class WorkerOrchestrator:
                     self._thread_specs[thread_id] = loaded
             self._hydrated_threads.add(thread_id)
 
+    def _advance_worker_vault_baselines(self, prev_hash: str, new_hash: str) -> None:
+        """Advance tracked worker vault baselines after a legitimate control-plane vault write."""
+        if not prev_hash or not new_hash or prev_hash == new_hash:
+            return
+        # Ensure persisted workers across threads/restarts are hydrated before advancing.
+        persisted_threads: set[str] = set()
+        for rec in self.store.list_hermes_workers(limit=500):
+            if rec.thread_id:
+                persisted_threads.add(rec.thread_id)
+        for tid in persisted_threads:
+            self._hydrate_verification_state(tid)
+
+        updated_workers: list[str] = []
+        with self._lock:
+            for wid, tracked in list(self._worker_vault_baselines.items()):
+                if tracked == prev_hash:
+                    self._worker_vault_baselines[wid] = new_hash
+                    updated_workers.append(wid)
+        for wid in updated_workers:
+            record = self.store.get_hermes_worker(wid)
+            if record is None:
+                continue
+            run_id = self._ensure_backing_run(record.thread_id)
+            self._emit_event(
+                run_id,
+                event_type="hermes.worker_vault_baseline",
+                actor="hermes",
+                payload={
+                    "worker_id": wid,
+                    "thread_id": record.thread_id,
+                    "vault_manifest_hash": new_hash,
+                    "previous_manifest_hash": prev_hash,
+                },
+            )
+
+    def _snapshot_vault_hash_with_migration(self) -> str:
+        """Snapshot vault integrity hash, advancing baselines on verified legacy migration."""
+        new_hash, migrated_from_hash = self.holdout_vault.snapshot_integrity_with_migration()
+        if migrated_from_hash is not None and migrated_from_hash != new_hash:
+            self._advance_worker_vault_baselines(migrated_from_hash, new_hash)
+        return new_hash
+
     def _assert_vault_and_sandbox_clean(
         self,
         thread_id: str,
@@ -1704,7 +1759,7 @@ class WorkerOrchestrator:
         self._hydrate_verification_state(thread_id)
         if self.holdout_vault.root.is_dir():
             try:
-                self.holdout_vault.snapshot_integrity_hash()
+                self._snapshot_vault_hash_with_migration()
             except HoldoutIntegrityError as exc:
                 raise WorkerGuardrailError(str(exc)) from exc
             if worker_id is not None:
@@ -1903,7 +1958,15 @@ class WorkerOrchestrator:
             pilot_checklist_ids=[i.item_id for i in pilot_items],
             frozen_by=effective_frozen_by,
         )
+        prev_vault_hash = ""
+        if self.holdout_vault.root.is_dir():
+            try:
+                prev_vault_hash = self._snapshot_vault_hash_with_migration()
+            except HoldoutIntegrityError as exc:
+                raise WorkerGuardrailError(str(exc)) from exc
         spec_path = self.holdout_vault.save_acceptance_spec(spec)
+        new_vault_hash = self.holdout_vault.snapshot_integrity_hash()
+        self._advance_worker_vault_baselines(prev_vault_hash, new_vault_hash)
         with self._lock:
             self._thread_specs[thread_id] = spec
         run_id = self._ensure_backing_run(thread_id)
@@ -2024,28 +2087,36 @@ class WorkerOrchestrator:
             baseline=baseline,
         )
 
+        spec = self._resolve_acceptance_spec(thread_id, acceptance_spec_hash)
+        if acceptance_spec_hash and acceptance_spec_hash.strip() and spec is None:
+            raise WorkerGuardrailError(
+                f"Unknown or missing frozen acceptance_spec_hash: {acceptance_spec_hash!r}"
+            )
+
         with self._lock:
             used_rounds = self._thread_verification_rounds.get(thread_id, 0)
             max_allowed = MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds.get(thread_id, 0)
             if used_rounds >= max_allowed:
                 existing_draft = self._thread_escalation_drafts.get(thread_id)
+                last_verdict = self._thread_last_verdicts.get(thread_id, "fail")
+                blocked_verdict = last_verdict if last_verdict != "pass" else "fail"
                 return {
                     "blocked_by_stop_loss": True,
                     "stop_loss_triggered": True,
+                    "needs_rework": False,
                     "round_index": used_rounds,
                     "max_rounds": max_allowed,
-                    "verdict": "fail",
+                    "verdict": blocked_verdict,
                     "error": (
                         f"Independent verification stop-loss cap reached "
-                        f"({used_rounds}/{max_allowed} rounds). Escalate to Zeus/user "
-                        "before spending more verification budget."
+                        f"({used_rounds}/{max_allowed} rounds, last_verdict={blocked_verdict}). "
+                        "Escalate to Zeus/user before spending more verification budget."
                     ),
                     "escalation_draft": existing_draft,
                 }
             next_round = used_rounds + 1
             self._thread_verification_rounds[thread_id] = next_round
 
-        spec = self._resolve_acceptance_spec(thread_id, acceptance_spec_hash)
         resolved_tier: VerificationRiskTier = (
             risk_tier or (spec.risk_tier if spec is not None else "standard")
         )
@@ -2214,6 +2285,8 @@ class WorkerOrchestrator:
             verifier_model=resolved_model,
             unavailable_dep_names=unavail_names,
             artifacts_dir=artifacts_dir,
+            acceptance_spec=spec,
+            required_holdout_cases=selected_holdout,
             deterministic_holdout_items=det_items,
             deterministic_holdout_findings=det_findings,
             deterministic_artifact_paths=det_artifacts,
@@ -2221,6 +2294,8 @@ class WorkerOrchestrator:
             budget_ratio=budget_ratio,
         )
         receipt_path = self.holdout_vault.save_receipt(receipt)
+        with self._lock:
+            self._thread_last_verdicts[thread_id] = receipt.verdict
 
         self._emit_event(
             run_id,
@@ -2236,8 +2311,15 @@ class WorkerOrchestrator:
                 "blocking_count": len(receipt.blocking_findings),
                 "advisory_count": len(receipt.advisory_findings),
                 "unverified_count": len(receipt.unverified_items),
+                "acceptance_total": receipt.acceptance_total,
+                "acceptance_passed": receipt.acceptance_passed,
+                "acceptance_failed": receipt.acceptance_failed,
+                "acceptance_unverified": receipt.acceptance_unverified,
                 "holdout_passed": receipt.holdout_passed,
+                "holdout_failed": receipt.holdout_failed,
                 "holdout_total": receipt.holdout_total,
+                "isolation_level": receipt.isolation_level,
+                "isolation_mode": receipt.isolation_mode,
                 "artifact_paths": list(receipt.artifact_paths),
                 "receipt_path": str(receipt_path),
                 "receipt_hash": receipt.content_hash,
@@ -2248,12 +2330,15 @@ class WorkerOrchestrator:
 
         stop_loss_triggered = False
         escalation_draft: dict[str, Any] | None = None
-        if receipt.verdict == "fail" and next_round >= max_allowed:
+        if receipt.verdict != "pass" and next_round >= max_allowed:
             stop_loss_triggered = True
             if self.active_worker_ids(thread_id=thread_id):
                 self.cancel_all_active(
                     thread_id=thread_id,
-                    reason="Independent verification 2-round stop-loss triggered",
+                    reason=(
+                        "Independent verification 2-round stop-loss triggered "
+                        f"(verdict={receipt.verdict})"
+                    ),
                 )
             escalation_draft = build_stop_loss_escalation_draft(
                 receipt,
@@ -2271,9 +2356,15 @@ class WorkerOrchestrator:
                     "thread_id": thread_id,
                     "round": next_round,
                     "max_rounds": max_allowed,
+                    "verdict": receipt.verdict,
                     "escalation_id": None,
+                    "receipt_path": str(receipt_path),
                     "receipt_hash": receipt.content_hash,
                     "blocking_summary": [f.title for f in receipt.blocking_findings[:5]],
+                    "unverified_summary": [
+                        f"{item.item_id}: {item.title}"
+                        for item in receipt.unverified_items[:10]
+                    ],
                     "artifact_paths": list(receipt.artifact_paths),
                 },
             )
@@ -2282,6 +2373,7 @@ class WorkerOrchestrator:
             "round_index": next_round,
             "max_rounds": max_allowed,
             "verdict": receipt.verdict,
+            "needs_rework": receipt.verdict != "pass" and not stop_loss_triggered,
             "receipt": receipt.model_dump(mode="json"),
             "receipt_path": str(receipt_path),
             "warnings": warnings,
@@ -2356,10 +2448,15 @@ class WorkerOrchestrator:
             and card is not None
             and card.auto_accept_new_holdout
         ):
+            try:
+                prev_vault_hash = self._snapshot_vault_hash_with_migration()
+            except HoldoutIntegrityError as exc:
+                raise WorkerGuardrailError(str(exc)) from exc
             updated_manifest, reason = self.holdout_vault.apply_proposal(
                 proposal.proposal_id,
                 allow_auto_accept_new=True,
             )
+            self._advance_worker_vault_baselines(prev_vault_hash, updated_manifest.content_hash)
             self._emit_event(
                 run_id,
                 event_type=VERIFICATION_EVENT_HOLDOUT_UPDATED,

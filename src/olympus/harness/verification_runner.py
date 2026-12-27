@@ -570,6 +570,8 @@ def parse_verifier_receipt_output(
     verifier_model: str | None,
     unavailable_dep_names: Sequence[str],
     artifacts_dir: Path,
+    acceptance_spec: AcceptanceSpec | None = None,
+    required_holdout_cases: Sequence[HoldoutCase] = (),
     deterministic_holdout_items: Sequence[VerificationItemResult] = (),
     deterministic_holdout_findings: Sequence[VerificationFinding] = (),
     deterministic_artifact_paths: Sequence[str] = (),
@@ -596,7 +598,7 @@ def parse_verifier_receipt_output(
             parse_error = f"Independent verifier returned malformed JSON receipt: {exc}"
 
     items: list[VerificationItemResult] = list(deterministic_holdout_items)
-    seen_item_ids = {i.item_id for i in items}
+    seen_source_ids = {(i.source, i.item_id) for i in items}
     findings: list[VerificationFinding] = list(deterministic_holdout_findings)
     artifact_paths: list[str] = list(deterministic_artifact_paths)
     unverified_deps: list[str] = []
@@ -627,9 +629,9 @@ def parse_verifier_receipt_output(
                     item = VerificationItemResult.model_validate(entry)
                 except Exception:
                     continue
-                if item.item_id in seen_item_ids and item.source == "holdout":
+                if (item.source, item.item_id) in seen_source_ids and item.source == "holdout":
                     continue
-                seen_item_ids.add(item.item_id)
+                seen_source_ids.add((item.source, item.item_id))
                 items.append(item)
 
         raw_findings = parsed.get("findings") or []
@@ -679,6 +681,8 @@ def parse_verifier_receipt_output(
     )
     return validate_and_normalize_receipt(
         raw_receipt,
+        acceptance_spec=acceptance_spec,
+        required_holdout_cases=required_holdout_cases,
         unavailable_dep_names=unavailable_dep_names,
         existing_artifact_paths=sorted(existing_artifacts),
     )
@@ -692,10 +696,21 @@ def build_stop_loss_escalation_draft(
 ) -> dict[str, Any]:
     """Build a Zeus-compatible high-risk escalation draft when 2-round stop-loss trips."""
     blocking_titles = [f.title for f in receipt.blocking_findings[:5]]
+    unverified_titles = [
+        f"{item.item_id} ({item.title})" for item in receipt.unverified_items[:5]
+    ]
     evidence: list[str] = [
         f"Verification receipt (round {receipt.round_index}/{receipt.max_rounds}): {receipt_path}",
+        f"Verdict: {receipt.verdict}",
         f"Receipt content hash: {receipt.content_hash}",
-        f"Holdout regression score: {receipt.holdout_passed}/{receipt.holdout_total}",
+        (
+            f"Acceptance coverage: {receipt.acceptance_passed}/{receipt.acceptance_total} passed, "
+            f"{receipt.acceptance_failed} failed, {receipt.acceptance_unverified} unverified"
+        ),
+        (
+            f"Holdout regression score: {receipt.holdout_passed}/{receipt.holdout_total} "
+            f"({receipt.holdout_failed} failed)"
+        ),
     ]
     if acceptance_spec_hash:
         evidence.append(f"Frozen acceptance_spec_hash: {acceptance_spec_hash}")
@@ -703,6 +718,9 @@ def build_stop_loss_escalation_draft(
         evidence.append(f"Evidence artifact: {path}")
     for finding in receipt.blocking_findings[:3]:
         evidence.append(f"[BLOCKING] {finding.title}: {finding.description}")
+    for item in receipt.unverified_items[:5]:
+        reason = item.unverified_reason or item.observed or "not verified"
+        evidence.append(f"[UNVERIFIED] {item.item_id} ({item.title}): {reason}")
 
     limitations = [
         f"Unverified external dependency in sandbox: {dep}"
@@ -711,10 +729,16 @@ def build_stop_loss_escalation_draft(
     if receipt.isolation_level != "os_bwrap":
         limitations.append(f"Holdout isolation ran in degraded mode: {receipt.isolation_level}")
 
+    detail_parts: list[str] = []
+    if blocking_titles:
+        detail_parts.append("; ".join(blocking_titles))
+    if unverified_titles:
+        detail_parts.append("unverified: " + "; ".join(unverified_titles))
+    detail_str = " | ".join(detail_parts) if detail_parts else receipt.summary
     summary = (
-        f"Independent verification hit the {receipt.max_rounds}-round stop-loss cap with "
-        f"{len(receipt.blocking_findings)} blocking finding(s): "
-        + ("; ".join(blocking_titles) if blocking_titles else receipt.summary)
+        f"Independent verification hit the {receipt.max_rounds}-round stop-loss cap "
+        f"(verdict={receipt.verdict}, {len(receipt.blocking_findings)} blocking, "
+        f"{len(receipt.unverified_items)} unverified): {detail_str}"
     )
     return {
         "pause_kind": "verification_stop_loss",

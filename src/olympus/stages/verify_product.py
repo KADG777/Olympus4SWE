@@ -1171,8 +1171,8 @@ def _probe_static_html_renderer(
 
     try:
         server = ThreadingHTTPServer(("127.0.0.1", 0), _ReadOnlyRendererHandler)
-    except OSError:
-        return None, []
+    except OSError as exc:
+        return None, [f"Static HTML renderer server failed ({type(exc).__name__}): {exc}"]
     port = int(server.server_address[1])
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1975,7 +1975,11 @@ def _snapshot_data_dir(data_dir: Path) -> dict[str, tuple[int, str]]:
 
 
 def _probe_browser_render(url: str, screenshot_path: Path) -> tuple[str | None, list[str]]:
-    """Load ``url`` in Playwright Chromium, capture a screenshot, and collect uncaught JS errors."""
+    """Load ``url`` in Playwright Chromium, capture a screenshot, and collect uncaught JS errors.
+
+    Returns ``(screenshot_path, page_errors)`` on render, ``(None, [])`` when Playwright
+    is not installed, or ``(None, [diagnostic_error])`` when browser launch/capture raises.
+    """
     if importlib.util.find_spec("playwright") is None:
         return None, []
     page_errors: list[str] = []
@@ -1993,8 +1997,9 @@ def _probe_browser_render(url: str, screenshot_path: Path) -> tuple[str | None, 
                 page.screenshot(path=str(screenshot_path))
             finally:
                 browser.close()
-    except Exception:  # noqa: BLE001 - screenshots are strictly best-effort
-        return None, []
+    except Exception as exc:  # noqa: BLE001 - screenshots are best-effort; preserve error diagnostics
+        err_msg = f"Browser render probe error ({type(exc).__name__}): {exc}".strip()
+        return None, [err_msg]
     return str(screenshot_path), page_errors
 
 
@@ -2181,14 +2186,14 @@ def _boot_and_probe(
             journey.probe(url, boot_index, screenshot_path)
         elif screenshot_path is not None:
             screenshot, page_errors = _probe_browser_render(url, screenshot_path)
-            checks.append(
-                {
-                    "name": "screenshot",
-                    "status": "passed" if screenshot else "skipped",
-                    "detail": screenshot or "Playwright or browser binaries unavailable",
-                }
-            )
             if screenshot is not None:
+                checks.append(
+                    {
+                        "name": "screenshot",
+                        "status": "passed",
+                        "detail": screenshot,
+                    }
+                )
                 if page_errors:
                     err_summary = "; ".join(page_errors[:5])
                     checks.append(
@@ -2209,6 +2214,23 @@ def _boot_and_probe(
                             "detail": "no uncaught JS page errors on initial load",
                         }
                     )
+            elif page_errors:
+                err_summary = "; ".join(page_errors[:3])
+                checks.append(
+                    {
+                        "name": "screenshot",
+                        "status": "error",
+                        "detail": err_summary,
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "name": "screenshot",
+                        "status": "skipped",
+                        "detail": "Playwright package is not installed",
+                    }
+                )
     finally:
         _stop_process(process)
         log.flush()
@@ -2515,12 +2537,12 @@ def verify_product_delivery(
                         html_path=surface.renderer_html,
                         screenshot_path=artifacts / "home.png",
                     )
-                    checks.append({
-                        "name": "screenshot",
-                        "status": "passed" if screenshot_path else "skipped",
-                        "detail": screenshot_path or "Playwright or browser binaries unavailable",
-                    })
                     if screenshot_path is not None:
+                        checks.append({
+                            "name": "screenshot",
+                            "status": "passed",
+                            "detail": screenshot_path,
+                        })
                         if desktop_page_errors:
                             err_summary = "; ".join(desktop_page_errors[:5])
                             checks.append({
@@ -2538,6 +2560,18 @@ def verify_product_delivery(
                                 "status": "passed",
                                 "detail": "no uncaught JS page errors on initial load",
                             })
+                    elif desktop_page_errors:
+                        checks.append({
+                            "name": "screenshot",
+                            "status": "error",
+                            "detail": "; ".join(desktop_page_errors[:3]),
+                        })
+                    else:
+                        checks.append({
+                            "name": "screenshot",
+                            "status": "skipped",
+                            "detail": "Playwright package is not installed",
+                        })
                 else:
                     checks.append({
                         "name": "desktop_runtime", "status": "skipped_no_display",

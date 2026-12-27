@@ -9,8 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from olympus.core.contracts import WorkerSpec
+from olympus.core.fingerprint import content_hash
 from olympus.core.store import RunStore
 from olympus.core.verification_contracts import (
+    AcceptanceCriterion,
+    AcceptanceSpec,
     FastCheckSpec,
     HoldoutCase,
     LaunchCard,
@@ -311,7 +314,7 @@ def test_hermes_phase_b_full_loop_stop_loss_unlock_and_projection(tmp_path: Path
     assert r3_blocked["blocked_by_stop_loss"] is True
     assert verifier_calls["count"] == 2  # Did not spend a 3rd verifier LLM call!
 
-    # 7. Human unlocks 1 extra round -> Round 3 passes with honest unverified WeChat Pay.
+    # 7. Human unlocks 1 extra round -> Round 3 has unverified WeChat Pay -> partial (not pass).
     orch.unlock_extra_verification_round(thread_id, extra_rounds=1)
     r3 = orch.run_independent_verification(
         thread_id,
@@ -319,7 +322,9 @@ def test_hermes_phase_b_full_loop_stop_loss_unlock_and_projection(tmp_path: Path
         acceptance_spec_hash=spec_hash,
     )
     assert r3["round_index"] == 3
-    assert r3["verdict"] == "pass"
+    assert r3["verdict"] == "partial"
+    assert r3["stop_loss_triggered"] is True
+    assert r3["receipt"]["acceptance_unverified"] >= 1
     assert "wechat_pay" in r3["receipt"]["unverified_dependencies"]
     assert Path(r3["receipt_path"]).is_file()
     assert Path(r3["receipt_path"]).name == "round_3.json"
@@ -354,7 +359,7 @@ def test_hermes_phase_b_full_loop_stop_loss_unlock_and_projection(tmp_path: Path
     assert proj.spec_hash == spec_hash
     assert proj.fast_check_passed is True
     assert proj.current_round == 3
-    assert proj.verdict == "pass"
+    assert proj.verdict == "partial"
     assert proj.holdout_passed == 1
     assert proj.holdout_total == 1
     assert proj.latest_receipt_hash == r3["receipt"]["content_hash"]
@@ -620,4 +625,537 @@ def test_pre_verification_symlink_gate_and_fail_closed_spawn_leaves_no_leak(
     with pytest.raises(WorkerGuardrailError, match="symlink"):
         orch.run_independent_verification(tid, worker_id=w.worker_id)
     assert verifier_ran["count"] == 0
+    orch.shutdown()
+
+
+def test_two_round_stop_loss_covers_unverified_only_and_partial_verdicts(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path / "repo_stoploss_unverified")
+    olympus_home = tmp_path / "olympus_home"
+    store = RunStore(tmp_path / "store.db")
+
+    calls = {"n": 0}
+
+    def _verifier_handler(req: DriverTurnRequest) -> TurnOutcome:
+        calls["n"] += 1
+        art_dir = req.trace_path.parent
+        shot = art_dir / f"shot_{calls['n']}.png"
+        shot.write_bytes(b"\x89PNG\r\n\x1a\nshot")
+        if calls["n"] == 1:
+            # Round 1: zero passed items -> unverified_only
+            payload = {
+                "summary": "Round 1: could not run any live checks.",
+                "items": [
+                    {
+                        "item_id": "crit-1",
+                        "source": "acceptance_spec",
+                        "title": "Render homepage",
+                        "status": "unverified",
+                        "unverified_reason": "Playwright browser missing",
+                    }
+                ],
+                "findings": [],
+                "artifact_paths": [str(shot.resolve())],
+            }
+        else:
+            # Round 2: 1 passed + 1 unverified -> partial (still non-pass!)
+            payload = {
+                "summary": "Round 2: homepage passed but checkout unverified.",
+                "items": [
+                    {
+                        "item_id": "crit-1",
+                        "source": "acceptance_spec",
+                        "title": "Render homepage",
+                        "status": "passed",
+                        "evidence_ref": str(shot.resolve()),
+                    },
+                    {
+                        "item_id": "crit-2",
+                        "source": "acceptance_spec",
+                        "title": "Checkout payment",
+                        "status": "unverified",
+                        "unverified_reason": "No test payment gateway",
+                    },
+                ],
+                "findings": [],
+                "artifact_paths": [str(shot.resolve())],
+            }
+        return TurnOutcome(
+            completed=True,
+            stop_reason="end_turn",
+            final_content=f"```json\n{json.dumps(payload)}\n```",
+            steps_taken=1,
+            total_input_tokens=40,
+            total_output_tokens=30,
+            driver_name="verifier_ext",
+        )
+
+    verifier_driver = _RecordingDriver("verifier_ext", _verifier_handler)
+    builder_driver = _RecordingDriver("builder_ext", lambda req: TurnOutcome(
+        completed=True, stop_reason="end_turn", final_content="ok", steps_taken=1,
+        driver_name="builder_ext",
+    ))
+    registry = DriverRegistry(
+        factories={
+            "builder_ext": lambda: builder_driver,
+            "verifier_ext": lambda: verifier_driver,
+        }
+    )
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=ExecutionDriversConfig(
+            stage_driver="builder_ext",
+            worker_driver="builder_ext",
+            reviewer_driver="verifier_ext",
+        ),
+        driver_registry=registry,
+        project_slug="unverified-stoploss",
+        olympus_home=olympus_home,
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+    )
+    tid = "thread-unverified-sl"
+
+    # Round 1: unverified_only -> rework required, not yet at stop-loss cap.
+    r1 = orch.run_independent_verification(tid)
+    assert r1["round_index"] == 1
+    assert r1["verdict"] == "unverified_only"
+    assert r1["needs_rework"] is True
+    assert r1["stop_loss_triggered"] is False
+
+    # Round 2: partial (non-pass) at max_rounds=2 -> MUST trigger 2-round stop-loss escalation!
+    r2 = orch.run_independent_verification(tid)
+    assert r2["round_index"] == 2
+    assert r2["verdict"] == "partial"
+    assert r2["needs_rework"] is False
+    assert r2["stop_loss_triggered"] is True
+    assert r2["escalation_draft"] is not None
+    assert r2["escalation_draft"]["pause_kind"] == "verification_stop_loss"
+    assert any("crit-2" in ev for ev in r2["escalation_draft"]["hermes_evidence"])
+    assert any("round_2.json" in ev for ev in r2["escalation_draft"]["hermes_evidence"])
+
+    # Round 3 is blocked by stop-loss without spending another verifier LLM call.
+    r3 = orch.run_independent_verification(tid)
+    assert r3["blocked_by_stop_loss"] is True
+    assert r3["verdict"] == "partial"
+    assert calls["n"] == 2
+
+    # Event projection also reflects stop_loss_escalated.
+    run_id = orch._ensure_backing_run(tid)
+    proj = project_verification_summary(
+        [{"event_type": e.event_type, "payload": e.payload} for e in store.list_events(run_id)]
+    )
+    assert proj.current_phase == "stop_loss_escalated"
+    assert proj.stop_loss_triggered is True
+    assert proj.verdict == "partial"
+    assert proj.acceptance_total == 2
+    assert proj.acceptance_passed == 1
+    assert proj.acceptance_unverified == 1
+    orch.shutdown()
+
+
+def test_control_plane_spec_freeze_advances_worker_baseline_and_unknown_spec_fails_closed(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from olympus.session.worker_orchestrator import WorkerGuardrailError
+
+    repo = _init_git_repo(tmp_path / "repo_baseline_advance")
+    olympus_home = tmp_path / "olympus_home"
+    store = RunStore(tmp_path / "store.db")
+
+    def _builder_handler(req: DriverTurnRequest) -> TurnOutcome:
+        (req.workspace_path / "app.py").write_text("def ok(): return True\n", encoding="utf-8")
+        return TurnOutcome(
+            completed=True, stop_reason="end_turn", final_content="done", steps_taken=1,
+            driver_name="builder_ext",
+        )
+
+    def _verifier_handler(req: DriverTurnRequest) -> TurnOutcome:
+        shot = req.trace_path.parent / "ok.png"
+        shot.write_bytes(b"\x89PNG\r\n\x1a\nok")
+        payload = {
+            "summary": "Only reported acceptance item; omitted http holdout.",
+            "items": [
+                {
+                    "item_id": "crit-1",
+                    "source": "acceptance_spec",
+                    "title": "App works",
+                    "status": "passed",
+                    "evidence_ref": str(shot.resolve()),
+                }
+            ],
+            "findings": [],
+            "artifact_paths": [str(shot.resolve())],
+        }
+        return TurnOutcome(
+            completed=True,
+            stop_reason="end_turn",
+            final_content=f"```json\n{json.dumps(payload)}\n```",
+            steps_taken=1,
+            driver_name="verifier_ext",
+        )
+
+    registry = DriverRegistry(
+        factories={
+            "builder_ext": lambda: _RecordingDriver("builder_ext", _builder_handler),
+            "verifier_ext": lambda: _RecordingDriver("verifier_ext", _verifier_handler),
+        }
+    )
+    exec_drivers = ExecutionDriversConfig(
+        stage_driver="builder_ext",
+        worker_driver="builder_ext",
+        reviewer_driver="verifier_ext",
+    )
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=exec_drivers,
+        driver_registry=registry,
+        project_slug="baseline-advance",
+        olympus_home=olympus_home,
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+    )
+    orch.holdout_vault.save_launch_card(
+        LaunchCard(project_slug="baseline-advance", require_os_holdout_isolation_for_full=False)
+    )
+    # Seed an active non-command ('http') holdout case.
+    http_case = HoldoutCase(
+        case_id="http-health",
+        title="HTTP healthcheck returns 200",
+        domain="api",
+        kind="http",
+        steps=["GET /health"],
+    )
+    prop = orch.holdout_vault.propose_mutation(
+        action="add",
+        case_id=http_case.case_id,
+        rationale="Add http holdout",
+        proposed_case=http_case,
+    )
+    orch.holdout_vault.approve_and_apply_proposal(
+        prop.proposal_id,
+        expected_proposal_hash=prop.content_hash,
+    )
+
+    t1 = "thread-b1"
+    w1 = orch.spawn_worker(
+        WorkerSpec(
+            title="Implement ok()",
+            prompt="Write app.py",
+            worker_role="builder",
+            write_scope=["app.py"],
+        ),
+        thread_id=t1,
+    )
+    orch.check_workers(thread_id=t1, wait=True, wait_for="all")
+
+    # Legitimate control-plane spec freeze AFTER w1 finished must advance w1's baseline,
+    # NOT false-alarm as P0 holdout tamper!
+    frozen = orch.prepare_acceptance_spec(
+        t1,
+        task_summary="Simple helper change",
+        risk_tier="standard",
+        custom_criteria=[{"criterion_id": "crit-1", "title": "App works", "description": "ok()"}],
+        freeze=True,
+        frozen_by="user",
+    )
+    assert frozen["frozen"] is True
+
+    # Explicit unknown acceptance_spec_hash must fail closed without consuming a round.
+    with pytest.raises(
+        WorkerGuardrailError,
+        match="Unknown or missing frozen acceptance_spec_hash",
+    ):
+        orch.run_independent_verification(
+            t1,
+            worker_id=w1.worker_id,
+            acceptance_spec_hash="sha256:doesnotexist0000",
+        )
+
+    # Valid spec freeze allows verification without false tamper error, AND missing http holdout
+    # forces verdict='partial' (never false green pass!).
+    r1 = orch.run_independent_verification(
+        t1,
+        worker_id=w1.worker_id,
+        acceptance_spec_hash=frozen["spec_hash"],
+    )
+    assert r1["round_index"] == 1
+    assert r1["verdict"] == "partial"
+    assert r1["receipt"]["holdout_total"] == 1
+    assert r1["receipt"]["holdout_passed"] == 0
+
+    # Reload orchestrator and verify hydrated latest baseline matches without tamper false alarm.
+    orch_reloaded = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=exec_drivers,
+        driver_registry=registry,
+        project_slug="baseline-advance",
+        olympus_home=olympus_home,
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+    )
+    fast = orch_reloaded.run_local_fast_checks(t1, worker_id=w1.worker_id)
+    assert fast.passed is True
+
+    # Cold-start orchestrator freezing a new spec BEFORE hydrating t1 must still advance
+    # persisted w1's baseline rather than triggering false P0 holdout tamper.
+    orch_cold = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=exec_drivers,
+        driver_registry=registry,
+        project_slug="baseline-advance",
+        olympus_home=olympus_home,
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+    )
+    frozen_cold = orch_cold.prepare_acceptance_spec(
+        "thread-b2",
+        task_summary="Cross-thread cold freeze",
+        risk_tier="light",
+        custom_criteria=[{"criterion_id": "crit-2", "title": "Other check", "description": "ok"}],
+        freeze=True,
+        frozen_by="user",
+    )
+    assert frozen_cold["frozen"] is True
+    assert orch_cold.run_local_fast_checks(t1, worker_id=w1.worker_id).passed is True
+
+    # Authentic legacy 4-field on-disk manifest.json (no 'spec_hashes' key, real HASH_V0)
+    # + persisted worker baseline pointing to HASH_V0 must migrate seamlessly without false tamper.
+    raw_manifest = json.loads(orch_cold.holdout_vault.manifest_path.read_text(encoding="utf-8"))
+    raw_manifest.pop("spec_hashes", None)
+    legacy_v0_hash = content_hash(
+        {
+            "project_slug": raw_manifest["project_slug"],
+            "version": raw_manifest["version"],
+            "case_hashes": dict(sorted(raw_manifest["case_hashes"].items())),
+            "launch_card_hash": raw_manifest["launch_card_hash"],
+        }
+    )
+    raw_manifest["content_hash"] = legacy_v0_hash
+    orch_cold.holdout_vault.manifest_path.write_text(
+        json.dumps(raw_manifest, indent=2), encoding="utf-8"
+    )
+    run_id_t1 = orch_cold._ensure_backing_run(t1)
+    orch_cold._emit_event(
+        run_id_t1,
+        event_type="hermes.worker_vault_baseline",
+        actor="hermes",
+        payload={
+            "worker_id": w1.worker_id,
+            "thread_id": t1,
+            "vault_manifest_hash": legacy_v0_hash,
+        },
+    )
+    orch_legacy = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=exec_drivers,
+        driver_registry=registry,
+        project_slug="baseline-advance",
+        olympus_home=olympus_home,
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+    )
+    assert orch_legacy.run_local_fast_checks(t1, worker_id=w1.worker_id).passed is True
+    upgraded_disk = json.loads(orch_legacy.holdout_vault.manifest_path.read_text(encoding="utf-8"))
+    assert "spec_hashes" in upgraded_disk
+    assert orch_legacy._worker_vault_baselines[w1.worker_id] == upgraded_disk["content_hash"]
+    orch_legacy.shutdown()
+    orch_cold.shutdown()
+    orch_reloaded.shutdown()
+    orch.shutdown()
+
+
+def test_legacy_4field_manifest_v0_migration_and_real_tamper_guard(tmp_path: Path) -> None:
+    """Real pre-upgrade 4-field manifest (HASH_V0) upgrades baselines; real tamper still blocks."""
+    repo = _init_git_repo(tmp_path / "repo")
+    store = RunStore(tmp_path / "olympus.db")
+    olympus_home = tmp_path / "olympus_home"
+
+    def builder_handler(req: DriverTurnRequest) -> TurnOutcome:
+        (req.workspace_path / "app.py").write_text("def ok():\n    return 2\n", encoding="utf-8")
+        return TurnOutcome(
+            completed=True,
+            stop_reason="end_turn",
+            final_content="updated app.py",
+            steps_taken=1,
+            driver_name="builder_ext",
+        )
+
+    registry = DriverRegistry(
+        factories={"builder_ext": lambda: _RecordingDriver("builder_ext", builder_handler)}
+    )
+    exec_drivers = ExecutionDriversConfig(
+        stage_driver="builder_ext",
+        worker_driver="builder_ext",
+        reviewer_driver="builder_ext",
+    )
+
+    def _make_orch() -> WorkerOrchestrator:
+        return WorkerOrchestrator(
+            store=store,
+            workspace_root=repo,
+            state_dir=tmp_path / "state",
+            execution_drivers=exec_drivers,
+            driver_registry=registry,
+            project_slug="legacy-v0-migration",
+            olympus_home=olympus_home,
+            config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+        )
+
+    orch = _make_orch()
+    orch.holdout_vault.save_launch_card(
+        LaunchCard(
+            project_slug="legacy-v0-migration",
+            require_os_holdout_isolation_for_full=False,
+        )
+    )
+    case = HoldoutCase(
+        case_id="legacy-check",
+        title="Legacy check",
+        domain="core",
+        kind="command",
+        command="python3 -c 'import app; assert app.ok() == 2'",
+    )
+    prop = orch.holdout_vault.propose_mutation(
+        action="add",
+        case_id=case.case_id,
+        rationale="Add legacy holdout case",
+        proposed_case=case,
+    )
+    orch.holdout_vault.approve_and_apply_proposal(
+        prop.proposal_id,
+        expected_proposal_hash=prop.content_hash,
+    )
+
+    t1 = "thread-legacy-1"
+    w1 = orch.spawn_worker(
+        WorkerSpec(
+            title="Update app.py",
+            prompt="Return 2",
+            worker_role="builder",
+            write_scope=["app.py"],
+        ),
+        thread_id=t1,
+    )
+    orch.check_workers(thread_id=t1, wait=True, wait_for="all")
+
+    def _write_authentic_v0_manifest() -> str:
+        raw = json.loads(orch.holdout_vault.manifest_path.read_text(encoding="utf-8"))
+        raw.pop("spec_hashes", None)
+        v0 = content_hash(
+            {
+                "project_slug": raw["project_slug"],
+                "version": raw["version"],
+                "case_hashes": dict(sorted(raw["case_hashes"].items())),
+                "launch_card_hash": raw["launch_card_hash"],
+            }
+        )
+        raw["content_hash"] = v0
+        orch.holdout_vault.manifest_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+        return v0
+
+    # Scenario 1: Specs-empty real 4-field manifest (HASH_V0) + persisted worker baseline HASH_V0
+    # advances cleanly to 5-field HASH_V1_EMPTY without false tamper.
+    v0_empty_specs = _write_authentic_v0_manifest()
+    run_id = orch._ensure_backing_run(t1)
+    orch._emit_event(
+        run_id,
+        event_type="hermes.worker_vault_baseline",
+        actor="hermes",
+        payload={
+            "worker_id": w1.worker_id,
+            "thread_id": t1,
+            "vault_manifest_hash": v0_empty_specs,
+        },
+    )
+    orch_after_empty = _make_orch()
+    assert orch_after_empty.run_local_fast_checks(t1, worker_id=w1.worker_id).passed is True
+    dry_promo = orch_after_empty.promote_worker_changes(w1.worker_id, dry_run=True)
+    assert dry_promo.diff_gate_passed is True
+    assert not dry_promo.rejection_reason
+    migrated_empty_raw = json.loads(
+        orch_after_empty.holdout_vault.manifest_path.read_text(encoding="utf-8")
+    )
+    assert migrated_empty_raw["spec_hashes"] == {}
+    assert orch_after_empty._worker_vault_baselines[w1.worker_id] == (
+        migrated_empty_raw["content_hash"]
+    )
+    orch_after_empty.shutdown()
+
+    # Scenario 2: Real tamper — forged legacy manifest (no 'spec_hashes', bogus content_hash)
+    # MUST NOT advance worker baseline and MUST reject promotion with P0 holdout tamper detected.
+    v1_hash_before_tamper = migrated_empty_raw["content_hash"]
+    forged_manifest = dict(migrated_empty_raw)
+    forged_manifest.pop("spec_hashes", None)
+    forged_manifest["content_hash"] = "sha256:" + "f" * 64
+    orch.holdout_vault.manifest_path.write_text(
+        json.dumps(forged_manifest, indent=2), encoding="utf-8"
+    )
+    orch_forged = _make_orch()
+    rejected_forged = orch_forged.promote_worker_changes(w1.worker_id, dry_run=True)
+    assert rejected_forged.promoted is False
+    assert "P0 holdout tamper detected" in rejected_forged.rejection_reason
+    assert "spec_hashes" not in json.loads(
+        orch_forged.holdout_vault.manifest_path.read_text(encoding="utf-8")
+    )
+    orch_forged.shutdown()
+
+    # Scenario 3: Downgrade attack — worker already has persisted v1 baseline, attacker rewrites
+    # manifest.json to a syntactically valid 4-field HASH_V0 AND drops a valid frozen spec file
+    # into specs/ to alter disk state. Because worker's baseline is HASH_V1 (not HASH_V0),
+    # migration MUST NOT advance w1's baseline and promotion MUST reject as P0 holdout tamper.
+    orch.holdout_vault.manifest_path.write_text(
+        json.dumps(migrated_empty_raw, indent=2), encoding="utf-8"
+    )
+    assert orch.holdout_vault.snapshot_integrity_hash() == v1_hash_before_tamper
+    _write_authentic_v0_manifest()
+    injected_spec = AcceptanceSpec(
+        project_slug="legacy-v0-migration",
+        task_summary="Injected spec during downgrade attack",
+        risk_tier="light",
+        criteria=[
+            AcceptanceCriterion(
+                criterion_id="crit-injected",
+                title="Injected",
+                description="Should not bypass worker v1 baseline",
+            )
+        ],
+        frozen_by="user",
+    )
+    injected_spec_path = (
+        orch.holdout_vault.specs_dir / f"{injected_spec.content_hash.split(':', 1)[-1][:12]}.json"
+    )
+    injected_spec_path.write_text(
+        json.dumps(injected_spec.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    orch_downgrade = _make_orch()
+    rejected_downgrade = orch_downgrade.promote_worker_changes(w1.worker_id, dry_run=True)
+    assert rejected_downgrade.promoted is False
+    assert "P0 holdout tamper detected" in rejected_downgrade.rejection_reason
+    injected_spec_path.unlink()
+    orch_downgrade.shutdown()
+
+    # Scenario 4: Legacy 4-field manifest + tampered holdout case on disk -> still caught!
+    orch.holdout_vault.manifest_path.write_text(
+        json.dumps(migrated_empty_raw, indent=2), encoding="utf-8"
+    )
+    _write_authentic_v0_manifest()
+    case_path = orch.holdout_vault.cases_dir / "legacy-check.yaml"
+    original_case_text = case_path.read_text(encoding="utf-8")
+    case_path.write_text(
+        original_case_text.replace("Legacy check", "Tampered check"), encoding="utf-8"
+    )
+    orch_tampered = _make_orch()
+    rejected_tamper = orch_tampered.promote_worker_changes(w1.worker_id, dry_run=True)
+    assert rejected_tamper.promoted is False
+    assert "P0 holdout tamper detected" in rejected_tamper.rejection_reason
+    case_path.write_text(original_case_text, encoding="utf-8")
+    orch_tampered.shutdown()
     orch.shutdown()
