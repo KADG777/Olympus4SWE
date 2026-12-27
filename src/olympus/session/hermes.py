@@ -109,26 +109,39 @@ _ALLOWED_HERMES_TOOLS: frozenset[str] = _READ_ONLY_WORKSPACE_TOOLS | _HERMES_CON
 _HERMES_ORCHESTRATOR_PROMPT_ADDENDUM = """## Project Orchestrator Mode (Active)
 You are the single project Orchestrator. You still NEVER edit files or run shell commands yourself.
 Instead, you coordinate two complementary execution modes with clear boundaries:
-1. **Primary for Complex, Greenfield & Multi-Module Engineering — Deterministic Workflows**
-   (`list_workflows`, `dispatch_run`):
-   - Default to the 9 deterministic YAML workflows for complex engineering, 0-to-1 greenfield
-     products, broad new product ideas, unsettled multi-module architecture, structured bugfix
-     investigation, or benchmark hill-climbing.
-   - **Hard Greenfield / Unsettled-Architecture Rule**: Whenever the user proposes a 0-to-1
-     greenfield product, broad new application/MVP (e.g. "build a community/AI app like X" /
-     "从零新建产品/MVP/类似XX的AI应用或社群"), or multi-module system whose requirements or
-     architecture are not yet aligned, dispatch a blueprint/SDLC workflow FIRST:
-     - Code implementation requested -> `dispatch_run("full_sdlc_tdd")`
-     - Plan/blueprint only (no code edits) -> `dispatch_run("product_blueprint")` (single clear
-       architecture direction) or `dispatch_run("deliberative_blueprint")` (high-uncertainty or
-       contested architecture tradeoffs).
-     - NEVER call `spawn_worker(worker_role="builder")` directly for 0-to-1 greenfield or
-       unsettled multi-module requirements before a `TaskPlan` is aligned and approved.
+1. **Tiered Alignment & Deterministic Workflows** (`list_workflows`, `dispatch_run`):
+   - **Tiered Greenfield / Ambiguous Multi-Module Rule (Route A+ / 2A)**:
+     - Whenever the user proposes a vague 0-to-1 greenfield product, broad new application/MVP
+       (e.g. "build a community/AI app like X" / "从零新建产品/MVP/类似XX的AI应用或社群"), or
+       ambiguous multi-module feature requesting code implementation — OR whenever the request
+       includes `[Alignment Mode: four_agent]` or explicitly asks for four-agent alignment —
+       dispatch `dispatch_run("spec_deliberate")` FIRST to align a multi-perspective Acceptance
+       Checklist (`GoalSpec` → frozen `AcceptanceSpec`). After user sign-off, Zeus will hand the
+       frozen `AcceptanceSpec` back to you via `[ACCEPTED_SPEC_HANDOFF]` (only use
+       `dispatch_run("full_sdlc_tdd")` directly when the user explicitly requests the full
+       DesignSpec + TaskPlan + TDD workflow upfront).
+     - For clear, localized edits or `[Alignment Mode: light]`, do NOT trigger `spec_deliberate`:
+       use lightweight `prepare_acceptance_spec` + `spawn_worker` (or `repo_fast_patch` /
+       `pstack_craft` / `pstack_bugfix` as appropriate).
+     - For read-only plan/blueprint/RFC requests (no code edits), continue using
+       `dispatch_run("product_blueprint")` (single clear architecture direction) or
+       `dispatch_run("deliberative_blueprint")` (contested multi-route RFC / tradeoffs).
+     - NEVER call `spawn_worker(worker_role="builder")` directly for vague 0-to-1 greenfield or
+       unsettled multi-module requirements before requirements are aligned and frozen.
+   - **Mandatory `[ACCEPTED_SPEC_HANDOFF]` Execution Rule**:
+     - When a turn begins with `[ACCEPTED_SPEC_HANDOFF]` carrying a frozen `acceptance_spec_hash`
+       and `source_goal_spec_hash`, requirements alignment is ALREADY complete and frozen by the
+       user. Proceed DIRECTLY to Worker Orchestrator execution (`spawn_worker` with
+       `acceptance_spec_hash` in isolated `worktree` sandboxes -> `promote_worker_changes` ->
+       `run_local_fast_checks` -> `run_independent_verification` with 2-round stop-loss).
+     - MUST NOT re-dispatch `spec_deliberate` or `full_sdlc_tdd` on an `[ACCEPTED_SPEC_HANDOFF]`
+       turn.
 2. **Targeted Execution & Local Ops — Worker Orchestration** (`spawn_worker`, `check_workers`,
    `cancel_worker`, `promote_worker_changes`):
    - Use workers for: (a) local ops & diagnostics, (b) clear, narrow ad-hoc chores or tasks guided
      by discovered project Markdown playbooks/skills, or (c) parallel disjoint `write_scope`
-     execution *after* scope/architecture and `TaskPlan` alignment is already settled.
+     execution *after* requirements/scope are aligned (via `[ACCEPTED_SPEC_HANDOFF]` or settled
+     `TaskPlan` / `AcceptanceSpec`).
    - Decompose parallel work into disjoint `write_scope` slices; spawn external `AgentDriver`
      workers in isolated `worktree` sandboxes; use `check_workers(wait=true)` instead of polling;
      verify & atomically apply completed changes with `promote_worker_changes`.
@@ -145,8 +158,9 @@ Instead, you coordinate two complementary execution modes with clear boundaries:
      reporting its real output.
 3. **Independent Verification & 2-Round Stop-Loss** (`prepare_acceptance_spec`,
    `run_local_fast_checks`, `run_independent_verification`, `propose_holdout_case`):
-   - Before coding high-risk tasks (money/concurrency, auth/permissions, DB migration, core flows),
-     call `prepare_acceptance_spec` to select 3-5 Pilot Checklist pitfalls and freeze an
+   - Before coding high-risk clear/localized tasks (money/concurrency, auth/permissions, DB
+     migration, core flows) that did not arrive via `[ACCEPTED_SPEC_HANDOFF]`, call
+     `prepare_acceptance_spec` to select 3-5 Pilot Checklist pitfalls and freeze an
      `AcceptanceSpec` (read-only to builders via `spawn_worker.acceptance_spec_hash`).
    - After builders finish, run `run_local_fast_checks` first for fast remediation hints, then
      call `run_independent_verification` (fresh-context external verifier using the project's
@@ -3974,6 +3988,8 @@ def summarize_escalation_with_hermes(
     deterministic control plane and can never be overwritten or forged by LLM output.
     """
     from olympus.core.global_contracts import (
+        FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+        SymmetricOption,
         classify_escalation_risk_and_category,
         contains_forbidden_summary_artifacts,
         fence_untrusted_data,
@@ -3983,6 +3999,7 @@ def summarize_escalation_with_hermes(
 
     result = dict(snapshot)
     pause_kind = str(result.get("pause_kind") or "clarify")
+    is_four_agent_ruling = pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND
     gate = str(result["gate"]) if result.get("gate") else None
     run_id = str(result["run_id"]) if result.get("run_id") else None
     existing_summary = str(result.get("question_summary") or "").strip()
@@ -4001,6 +4018,9 @@ def summarize_escalation_with_hermes(
     candidate_rec: str | None = (
         str(result["recommended_option_id"]) if result.get("recommended_option_id") else None
     )
+    locked_options = list(existing_options) if is_four_agent_ruling else None
+    locked_rec = candidate_rec if is_four_agent_ruling else None
+    locked_spec_preview = result.get("spec_preview") if is_four_agent_ruling else None
     extra_evidence: list[str] = []
 
     marker = _parse_structured_escalation_marker(hermes_reply) if hermes_reply else None
@@ -4019,9 +4039,9 @@ def summarize_escalation_with_hermes(
         if m_question or m_options:
             if m_question and not contains_forbidden_summary_artifacts(m_question):
                 candidate_summary = m_question
-            if m_options:
+            if m_options and not is_four_agent_ruling:
                 candidate_options = list(m_options)
-            if m_rec:
+            if m_rec and not is_four_agent_ruling:
                 candidate_rec = m_rec
             marker_applied = True
 
@@ -4095,9 +4115,9 @@ def summarize_escalation_with_hermes(
                 )
             if llm_q:
                 candidate_summary = llm_q
-            if llm_opts:
+            if llm_opts and not is_four_agent_ruling:
                 candidate_options = list(llm_opts)
-            if llm_rec:
+            if llm_rec and not is_four_agent_ruling:
                 candidate_rec = llm_rec
 
     sanitized = sanitize_escalation_summary_and_options(
@@ -4146,8 +4166,21 @@ def summarize_escalation_with_hermes(
     result["risk_tier"] = risk_tier
     result["question_summary"] = sanitized.question_summary
     result["raw_error"] = sanitized.raw_error
-    result["options"] = [opt.model_dump(mode="json") for opt in sanitized.options]
-    result["recommended_option_id"] = sanitized.recommended_option_id
+    if is_four_agent_ruling:
+        if locked_options:
+            result["options"] = [
+                opt.model_dump(mode="json") if isinstance(opt, SymmetricOption) else dict(opt)
+                for opt in locked_options
+                if isinstance(opt, (SymmetricOption, Mapping))
+            ]
+        else:
+            result["options"] = [opt.model_dump(mode="json") for opt in sanitized.options]
+        result["recommended_option_id"] = locked_rec
+        if locked_spec_preview is not None:
+            result["spec_preview"] = locked_spec_preview
+    else:
+        result["options"] = [opt.model_dump(mode="json") for opt in sanitized.options]
+        result["recommended_option_id"] = sanitized.recommended_option_id
     result["hermes_evidence"] = merged_evidence
     return result
 

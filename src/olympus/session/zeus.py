@@ -29,10 +29,14 @@ from typing import Any, Literal, cast
 from pydantic import Field
 
 from olympus.core.contracts import (
+    ApprovalTarget,
     DelegationRecord,
     DelegationStatus,
+    DeliberationSummary,
+    GoalSpec,
     ProjectRecord,
     RunMode,
+    RunStatus,
     StrictModel,
     ZeusAttachment,
     ZeusDigest,
@@ -43,6 +47,11 @@ from olympus.core.contracts import (
     new_id,
     utc_now,
 )
+from olympus.core.four_agent_bridge import (
+    build_four_agent_spec_preview,
+    build_handoff_idempotency_key,
+    goal_spec_to_acceptance_spec,
+)
 from olympus.core.global_context import (
     DEFAULT_HANDOFF_MAX_CHARS,
     DEFAULT_PROFILE_MAX_CHARS,
@@ -52,12 +61,15 @@ from olympus.core.global_context import (
 )
 from olympus.core.global_contracts import (
     DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS,
+    FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
     HOST_EXEC_APPROVAL_PAUSE_KIND,
     MAX_ESCALATION_ROUNDS,
     EscalationCategory,
     EscalationPacket,
     EscalationRiskTier,
     EscalationRuling,
+    FourAgentSpecPreview,
+    PostApproveAction,
     SymmetricOption,
     build_effective_ruling_message,
     check_auto_resolve_allowed,
@@ -79,7 +91,8 @@ from olympus.core.global_store import (
 )
 from olympus.core.host_exec_policy import redact_secrets as redact_host_secrets
 from olympus.core.provisioning_rules import ProvisioningValidationError
-from olympus.core.store import RunStore
+from olympus.core.store import NotFoundError, RunStore
+from olympus.core.verification_contracts import AcceptanceSpec
 from olympus.harness.driver import (
     ActiveTurnHandle,
     AgentDriver,
@@ -91,6 +104,7 @@ from olympus.harness.driver import (
     default_driver_factories,
     format_prompt_with_images,
 )
+from olympus.harness.holdout_vault import HoldoutVault
 from olympus.memory import (
     DEFAULT_LESSONS_MAP_MAX_CHARS,
     RECALL_DEFAULT_MAX_CHARS,
@@ -127,6 +141,7 @@ from olympus.session.provisioning import (
 from olympus.session.runner import (
     SessionConfig,
     SessionRunner,
+    extract_run_four_agent_progress_readonly,
     extract_run_pause_snapshot,
     extract_run_pause_snapshot_readonly,
 )
@@ -333,6 +348,7 @@ class ZeusEscalationResumeResult(StrictModel):
 
     outcome: Literal["applied", "fenced"] = "applied"
     status: DelegationStatus = "running"
+    handoff_status: Literal["dispatched", "failed"] | None = None
     summary: str = ""
     dispatched_run_ids: list[str] = Field(default_factory=list)
     next_escalation: dict[str, Any] | None = None
@@ -690,6 +706,471 @@ def build_default_project_hermes_bridge(
     return _bridge
 
 
+def _load_run_deliberation_summary(
+    project_state_dir: Path,
+    run_id: str,
+) -> DeliberationSummary | None:
+    """Load persisted Stage 1 deliberation-align.json for a completed or paused run."""
+    for subdir in ("runs", "artifacts"):
+        candidate = project_state_dir / subdir / run_id / "deliberation-align.json"
+        if not candidate.is_file():
+            continue
+        try:
+            return DeliberationSummary.model_validate_json(
+                candidate.read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def _format_accepted_spec_handoff_message(
+    *,
+    handoff_key: str,
+    source_run_id: str,
+    source_goal_spec_hash: str,
+    acceptance_spec_hash: str,
+    spec_path: Path,
+    goal_spec: GoalSpec,
+    criteria_lines: Sequence[str],
+    out_of_scope: Sequence[str],
+) -> str:
+    """Format the structured [ACCEPTED_SPEC_HANDOFF] wake-up message for project Hermes."""
+    lines = [
+        "[ACCEPTED_SPEC_HANDOFF]",
+        f"handoff_key: {handoff_key}",
+        f"source_run_id: {source_run_id}",
+        f"source_goal_spec_hash: {source_goal_spec_hash}",
+        f"acceptance_spec_hash: {acceptance_spec_hash}",
+        f"spec_path: {spec_path}",
+        "frozen_by: user",
+        "",
+        "## Approved Goal",
+        goal_spec.goal.strip(),
+        "",
+        "## Acceptance Checklist",
+        *(criteria_lines or ["- (See persisted AcceptanceSpec JSON at spec_path)"]),
+    ]
+    if out_of_scope:
+        lines.extend(["", "## Out of Scope", *(f"- {item}" for item in out_of_scope)])
+    lines.extend(
+        [
+            "",
+            "## Execution Directive",
+            "This AcceptanceSpec has already been aligned via Stage 1 four-agent deliberation "
+            "and frozen by the user. Proceed directly with Worker Orchestration "
+            "(`spawn_worker` with `acceptance_spec_hash` in isolated `worktree` sandboxes -> "
+            "`promote_worker_changes` -> `run_local_fast_checks` -> "
+            "`run_independent_verification` with 2-round stop-loss). "
+            "Do NOT re-dispatch `spec_deliberate` or `full_sdlc_tdd`.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _build_hermes_handoff_retry_escalation(
+    *,
+    run_id: str,
+    goal_spec: GoalSpec,
+    goal_spec_hash: str,
+    acceptance_spec_hash: str,
+    handoff_key: str,
+    target_hermes_thread_id: str,
+    error_summary: str,
+    packet: EscalationPacket,
+    delib_summary: DeliberationSummary | None = None,
+) -> dict[str, Any]:
+    """Build a reachable user-inbox retry escalation when Hermes wake-up fails after freezing."""
+    clean_err = re.sub(r"\s+", " ", error_summary).strip()[:220]
+    if packet.spec_preview is not None:
+        preview_payload = packet.spec_preview.model_dump(mode="json")
+    else:
+        preview_payload = build_four_agent_spec_preview(
+            run_id=run_id,
+            goal_spec=goal_spec,
+            deliberation_summary=delib_summary,
+            can_handoff_to_hermes=True,
+            handoff_blocked_reason="",
+        ).model_dump(mode="json")
+
+    if clean_err and not contains_forbidden_summary_artifacts(clean_err):
+        summary_line = (
+            f"验货单已冻结（{acceptance_spec_hash[:19]}），但唤醒 Hermes 移交失败"
+            f"（可重试）：{clean_err}"
+        )
+    else:
+        summary_line = (
+            f"验货单已冻结（{acceptance_spec_hash[:19]}），但唤醒 Hermes 移交失败（可重试）。"
+            "请选择是否重新移交 Hermes 开始实现。"
+        )
+
+    retry_options = [
+        SymmetricOption(
+            option_id="handoff_hermes",
+            label="重试移交 Hermes 开始实现",
+            summary="复用已冻结的验货单，重新唤醒项目 Hermes 编排实现与独立验货",
+            failure_cost="若 Hermes 或模型提供方故障尚未恢复，本次重试可能再次失败",
+        ).model_dump(mode="json"),
+        SymmetricOption(
+            option_id="hold_for_now",
+            label="暂缓移交，保留已冻结验货单",
+            summary="保持当前验货单冻结状态，待排查故障后再手动继续",
+            failure_cost="项目实现暂停，需后续重新触发交接",
+            is_do_nothing_baseline=True,
+        ).model_dump(mode="json"),
+    ]
+    return {
+        "run_id": run_id,
+        "pause_kind": FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+        "gate": "spec",
+        "artifact_hash": goal_spec_hash,
+        "hermes_thread_id": target_hermes_thread_id,
+        "category": "failed",
+        "risk_tier": "medium",
+        "question_summary": summary_line[:800],
+        "raw_error": error_summary[:1000],
+        "recommended_option_id": "handoff_hermes",
+        "options": retry_options,
+        "spec_preview": preview_payload,
+        "hermes_evidence": [
+            f"handoff_key={handoff_key}",
+            f"acceptance_spec_hash={acceptance_spec_hash}",
+            f"handoff_error={clean_err[:160]}" if clean_err else "handoff_error=unknown",
+        ],
+    }
+
+
+def _handoff_approved_spec_to_hermes(
+    *,
+    project: ProjectRecord,
+    packet: EscalationPacket,
+    run_store: RunStore,
+    project_root: Path,
+    project_state_dir: Path,
+    provider: LLMProvider,
+    config: ZeusConfig,
+) -> ZeusEscalationResumeResult:
+    """Deterministically freeze AcceptanceSpec and idempotently wake project Hermes."""
+    run_id = packet.run_id or ""
+    if not run_id:
+        return ZeusEscalationResumeResult(
+            outcome="fenced",
+            status="paused",
+            summary="Cannot hand off to Hermes: missing source run_id.",
+        )
+
+    run_snap = run_store.get_run(run_id)
+    final_spec: GoalSpec | None = run_snap.get("spec")
+    if final_spec is None:
+        return ZeusEscalationResumeResult(
+            outcome="applied",
+            status="failed",
+            handoff_status="failed",
+            summary=f"Run {run_id} completed without a GoalSpec; cannot hand off to Hermes.",
+            dispatched_run_ids=[run_id],
+        )
+
+    goal_spec_hash = final_spec.content_hash
+    handoff_key = build_handoff_idempotency_key(
+        run_id=run_id,
+        goal_spec_hash=goal_spec_hash,
+    )
+
+    existing_events = run_store.list_events(run_id)
+    for ev in reversed(existing_events):
+        if (
+            ev.event_type == "handoff.hermes_dispatched"
+            and ev.payload.get("handoff_key") == handoff_key
+        ):
+            prior_runs = [
+                str(r)
+                for r in (ev.payload.get("dispatched_run_ids") or ())
+                if str(r).strip()
+            ]
+            prior_acc_hash = str(ev.payload.get("acceptance_spec_hash") or "")
+            merged_runs = list(dict.fromkeys([run_id, *prior_runs]))
+            return ZeusEscalationResumeResult(
+                outcome="applied",
+                status="dispatched" if prior_runs else "completed",
+                handoff_status="dispatched",
+                summary=(
+                    f"Idempotent handoff replay ({handoff_key}): AcceptanceSpec "
+                    f"{prior_acc_hash or 'frozen'} was already dispatched to Hermes."
+                ),
+                dispatched_run_ids=merged_runs,
+            )
+
+    vault = HoldoutVault(
+        project_slug=project.slug,
+        olympus_home=config.olympus_home,
+    )
+    delib_summary: DeliberationSummary | None = None
+    acceptance_spec: AcceptanceSpec | None = None
+    spec_path: Path | None = None
+    for ev in reversed(existing_events):
+        if (
+            ev.event_type == "handoff.acceptance_spec_frozen"
+            and ev.payload.get("handoff_key") == handoff_key
+        ):
+            frozen_hash = str(ev.payload.get("acceptance_spec_hash") or "").strip()
+            if frozen_hash:
+                loaded_spec = vault.load_acceptance_spec(frozen_hash)
+                if loaded_spec is not None:
+                    acceptance_spec = loaded_spec
+                    raw_path = str(ev.payload.get("spec_path") or "").strip()
+                    if raw_path and Path(raw_path).is_file():
+                        spec_path = Path(raw_path)
+                    else:
+                        short_hash = loaded_spec.content_hash.split(":", 1)[-1][:12]
+                        spec_path = vault.specs_dir / f"{short_hash}.json"
+            break
+
+    if acceptance_spec is None or spec_path is None:
+        delib_summary = _load_run_deliberation_summary(project_state_dir, run_id)
+        acceptance_spec = goal_spec_to_acceptance_spec(
+            final_spec,
+            project_slug=project.slug,
+            deliberation_summary=delib_summary,
+            source_run_id=run_id,
+            frozen_by="user",
+        )
+        spec_path = vault.save_acceptance_spec(acceptance_spec)
+        run_store.append_event(
+            run_id=run_id,
+            stage="handoff",
+            event_type="handoff.acceptance_spec_frozen",
+            actor="zeus",
+            payload={
+                "handoff_key": handoff_key,
+                "acceptance_spec_hash": acceptance_spec.content_hash,
+                "spec_path": str(spec_path),
+                "source_goal_spec_hash": goal_spec_hash,
+                "frozen_by": acceptance_spec.frozen_by,
+            },
+        )
+
+    target_hermes_thread_id = packet.hermes_thread_id
+    if not target_hermes_thread_id:
+        target_hermes_thread_id = run_store.get_or_create_hermes_thread(
+            workspace_root=project_root
+        ).thread_id
+
+    criteria_lines = [
+        f"- [{crit.criterion_id}] {crit.title}: {crit.description}"
+        for crit in acceptance_spec.criteria
+    ]
+    handoff_message = _format_accepted_spec_handoff_message(
+        handoff_key=handoff_key,
+        source_run_id=run_id,
+        source_goal_spec_hash=goal_spec_hash,
+        acceptance_spec_hash=acceptance_spec.content_hash,
+        spec_path=spec_path,
+        goal_spec=final_spec,
+        criteria_lines=criteria_lines,
+        out_of_scope=list(final_spec.out_of_scope),
+    )
+
+    global_ctx, project_ctx = resolve_hermes_context_snippets(
+        project_root,
+        olympus_home=config.olympus_home,
+        profile_max_chars=config.profile_max_chars,
+    )
+    lessons_ctx = resolve_hermes_memory_lessons(
+        project_root,
+        query=final_spec.goal,
+        olympus_home=config.olympus_home,
+    )
+    nyx_skills_dir = resolve_hermes_nyx_skills_dir(
+        project_root,
+        olympus_home=config.olympus_home,
+    )
+    wait = bool(config.wait)
+    executor = RunExecutionManager(
+        mode="thread" if wait else "subprocess",
+        state_dir=project_state_dir,
+    )
+    dispatcher = None
+    if not config.record_only:
+        base_session_cfg = SessionConfig(
+            workspace_root=project_root,
+            state_dir=project_state_dir,
+            workspace_mode=project.default_workspace_mode,
+            **_provider_session_overrides(provider),
+            stage_driver=config.stage_driver,
+            worker_driver=config.worker_driver,
+            reviewer_driver=config.reviewer_driver,
+            pi_provider=config.pi_provider,
+            thinking_level=config.thinking_level,
+            execution_drivers=config.execution_drivers,
+            provider_builder=lambda **_kwargs: provider,
+        )
+        dispatcher = executor.as_dispatcher(
+            base_config=base_session_cfg,
+            hermes_thread_id=target_hermes_thread_id,
+            wait=wait,
+        )
+
+    hermes = HermesService(
+        store=run_store,
+        provider=provider,
+        config=HermesConfig(
+            workspace_root=project_root,
+            max_steps=DEFAULT_SAFETY_MAX_STEPS,
+            default_workspace_mode=project.default_workspace_mode,
+            stage_driver=config.stage_driver,
+            worker_driver=config.worker_driver,
+            reviewer_driver=config.reviewer_driver,
+            pi_provider=config.pi_provider,
+            thinking_level=config.thinking_level,
+            execution_drivers=config.execution_drivers,
+            global_context_snippet=global_ctx,
+            project_context_snippet=project_ctx,
+            memory_lessons_snippet=lessons_ctx,
+            caller_mode="zeus_supervised",
+            enable_worker_orchestration=not config.record_only,
+            state_dir=project_state_dir,
+            nyx_skills_dir=nyx_skills_dir,
+            project_slug=project.slug,
+            olympus_home=config.olympus_home,
+        ),
+        run_dispatcher=dispatcher,
+        execution_tracker=executor,
+    )
+    try:
+        turn, _ = hermes.send_message(
+            handoff_message,
+            thread_id=target_hermes_thread_id,
+        )
+    except Exception as exc:  # noqa: BLE001 - preserve frozen spec and record retryable failure
+        err_text = str(exc).strip() or type(exc).__name__
+        run_store.append_event(
+            run_id=run_id,
+            stage="handoff",
+            event_type="handoff.hermes_failed",
+            actor="zeus",
+            payload={
+                "handoff_key": handoff_key,
+                "acceptance_spec_hash": acceptance_spec.content_hash,
+                "spec_path": str(spec_path),
+                "source_goal_spec_hash": goal_spec_hash,
+                "hermes_thread_id": target_hermes_thread_id,
+                "error": err_text[:400],
+            },
+        )
+        retry_esc = _build_hermes_handoff_retry_escalation(
+            run_id=run_id,
+            goal_spec=final_spec,
+            goal_spec_hash=goal_spec_hash,
+            acceptance_spec_hash=acceptance_spec.content_hash,
+            handoff_key=handoff_key,
+            target_hermes_thread_id=target_hermes_thread_id,
+            error_summary=err_text,
+            packet=packet,
+            delib_summary=delib_summary,
+        )
+        return ZeusEscalationResumeResult(
+            outcome="applied",
+            status="failed",
+            handoff_status="failed",
+            summary=(
+                f"AcceptanceSpec frozen ({acceptance_spec.content_hash}, "
+                f"handoff_key={handoff_key}), but Hermes handoff failed (retryable): {err_text}"
+            )[:400],
+            dispatched_run_ids=[run_id],
+            next_escalation=retry_esc,
+        )
+    finally:
+        hermes.close()
+        executor.shutdown(wait=wait)
+
+    if turn.stop_reason.startswith("provider_error"):
+        err_msg = turn.assistant_message.content.strip()[:300] or turn.stop_reason
+        run_store.append_event(
+            run_id=run_id,
+            stage="handoff",
+            event_type="handoff.hermes_failed",
+            actor="zeus",
+            payload={
+                "handoff_key": handoff_key,
+                "acceptance_spec_hash": acceptance_spec.content_hash,
+                "spec_path": str(spec_path),
+                "source_goal_spec_hash": goal_spec_hash,
+                "hermes_thread_id": target_hermes_thread_id,
+                "error": err_msg,
+            },
+        )
+        retry_esc = _build_hermes_handoff_retry_escalation(
+            run_id=run_id,
+            goal_spec=final_spec,
+            goal_spec_hash=goal_spec_hash,
+            acceptance_spec_hash=acceptance_spec.content_hash,
+            handoff_key=handoff_key,
+            target_hermes_thread_id=target_hermes_thread_id,
+            error_summary=err_msg,
+            packet=packet,
+            delib_summary=delib_summary,
+        )
+        return ZeusEscalationResumeResult(
+            outcome="applied",
+            status="failed",
+            handoff_status="failed",
+            summary=(
+                f"AcceptanceSpec frozen ({acceptance_spec.content_hash}, "
+                f"handoff_key={handoff_key}), but Hermes handoff failed (retryable): {err_msg}"
+            )[:400],
+            dispatched_run_ids=[run_id],
+            next_escalation=retry_esc,
+        )
+
+    new_run_ids = [run.run_id for run in turn.dispatched_runs]
+    run_store.append_event(
+        run_id=run_id,
+        stage="handoff",
+        event_type="handoff.hermes_dispatched",
+        actor="zeus",
+        payload={
+            "handoff_key": handoff_key,
+            "acceptance_spec_hash": acceptance_spec.content_hash,
+            "spec_path": str(spec_path),
+            "source_goal_spec_hash": goal_spec_hash,
+            "hermes_thread_id": target_hermes_thread_id,
+            "dispatched_run_ids": new_run_ids,
+        },
+    )
+    next_esc = extract_hermes_escalation_draft(
+        run_store,
+        turn,
+        caller_mode="zeus_supervised",
+        provider=provider,
+    )
+    merged_runs = list(dict.fromkeys([run_id, *new_run_ids]))
+    resumed_status: DelegationStatus
+    if next_esc is not None:
+        resumed_status = "awaiting_human"
+    elif turn.stop_reason == "unverified_claim_blocked":
+        resumed_status = "failed"
+    elif new_run_ids:
+        resumed_status = aggregate_delegation_status(
+            [r.status for r in turn.dispatched_runs], fallback="dispatched"
+        )
+    else:
+        resumed_status = "completed"
+
+    reply_text = turn.assistant_message.content.strip()
+    summary_text = (
+        reply_text
+        or f"AcceptanceSpec frozen ({acceptance_spec.content_hash}) and handed off to Hermes."
+    )[:400]
+    return ZeusEscalationResumeResult(
+        outcome="applied",
+        status=resumed_status,
+        handoff_status="dispatched",
+        summary=summary_text,
+        dispatched_run_ids=merged_runs,
+        next_escalation=next_esc,
+    )
+
+
 def build_default_escalation_resume_bridge(
     *,
     provider: LLMProvider,
@@ -709,9 +1190,66 @@ def build_default_escalation_resume_bridge(
         effective_ruling_text = build_effective_ruling_message(packet, ruling)
 
         if packet.run_id and ruling.action != "bounce_hermes":
+            is_four_agent_ruling = packet.pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND
+            effective_post_action: PostApproveAction | None = None
+            if is_four_agent_ruling:
+                if ruling.post_approve_action in (
+                    "handoff_hermes",
+                    "promote_design",
+                    "revise_only",
+                ):
+                    effective_post_action = ruling.post_approve_action
+                elif ruling.selected_option_id in (
+                    "handoff_hermes",
+                    "promote_design",
+                    "revise_only",
+                ):
+                    effective_post_action = cast(PostApproveAction, ruling.selected_option_id)
+                elif ruling.approve_gate is True:
+                    effective_post_action = "handoff_hermes"
+                else:
+                    effective_post_action = "revise_only"
+
+            if is_four_agent_ruling and effective_post_action == "handoff_hermes":
+                try:
+                    existing_run = run_store.get_run(packet.run_id)
+                except NotFoundError:
+                    existing_run = None
+                if (
+                    existing_run is not None
+                    and existing_run.get("status") == RunStatus.COMPLETED
+                ):
+                    existing_spec: GoalSpec | None = existing_run.get("spec")
+                    if existing_spec is not None and run_store.is_approved(
+                        run_id=packet.run_id,
+                        target=ApprovalTarget.GOAL_SPEC,
+                        target_id=existing_spec.spec_id,
+                        target_hash=existing_spec.content_hash,
+                    ):
+                        existing_events = run_store.list_events(packet.run_id)
+                        has_frozen = any(
+                            ev.event_type == "handoff.acceptance_spec_frozen"
+                            for ev in existing_events
+                        )
+                        hash_matches = (
+                            not packet.artifact_hash
+                            or packet.artifact_hash == existing_spec.content_hash
+                        )
+                        if hash_matches or has_frozen:
+                            return _handoff_approved_spec_to_hermes(
+                                project=project,
+                                packet=packet,
+                                run_store=run_store,
+                                project_root=project_root,
+                                project_state_dir=project_state_dir,
+                                provider=provider,
+                                config=config,
+                            )
+
             session_cfg = SessionConfig(
                 workspace_root=project_root,
                 state_dir=project_state_dir,
+                workflow_explicit=False,
                 workspace_mode=project.default_workspace_mode,
                 **_provider_session_overrides(provider),
                 stage_driver=config.stage_driver,
@@ -726,9 +1264,15 @@ def build_default_escalation_resume_bridge(
             outcome, envelope = runner.apply_escalation_ruling(
                 run_id=packet.run_id,
                 expected_artifact_hash=packet.artifact_hash,
-                ruling_message=effective_ruling_text,
+                ruling_message=(
+                    ruling.ruling_message.strip()
+                    if is_four_agent_ruling
+                    else effective_ruling_text
+                ),
                 approve_gate=ruling.approve_gate,
                 selected_option_id=ruling.selected_option_id,
+                fork_rulings=ruling.fork_rulings,
+                post_approve_action=effective_post_action,
             )
             if outcome == "fenced" or envelope is None:
                 return ZeusEscalationResumeResult(
@@ -736,6 +1280,22 @@ def build_default_escalation_resume_bridge(
                     status="paused",
                     summary=f"Run {packet.run_id} state changed before ruling applied (fenced).",
                 )
+
+            if (
+                is_four_agent_ruling
+                and effective_post_action == "handoff_hermes"
+                and envelope.status.value == "completed"
+            ):
+                return _handoff_approved_spec_to_hermes(
+                    project=project,
+                    packet=packet,
+                    run_store=run_store,
+                    project_root=project_root,
+                    project_state_dir=project_state_dir,
+                    provider=provider,
+                    config=config,
+                )
+
             next_esc = extract_run_pause_snapshot(run_store, packet.run_id)
             if next_esc is not None:
                 next_esc["hermes_thread_id"] = packet.hermes_thread_id
@@ -1060,6 +1620,59 @@ def _detect_registered_project_hijack(
     return None
 
 
+def _read_unrecovered_hermes_handoff_failures_readonly(
+    db_path: Path,
+    run_ids: Sequence[str],
+) -> set[str]:
+    """Return run_ids that have a handoff.hermes_failed event not superseded by dispatched."""
+    if not run_ids or not db_path.is_file():
+        return set()
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = open_sqlite_readonly(db_path, timeout=5.0)
+        placeholders = ", ".join("?" for _ in run_ids)
+        rows = conn.execute(
+            f"""
+            SELECT run_id, event_type, payload_json
+            FROM events
+            WHERE run_id IN ({placeholders})
+              AND event_type IN ('handoff.hermes_failed', 'handoff.hermes_dispatched')
+            ORDER BY run_id ASC, event_seq ASC
+            """,
+            tuple(run_ids),
+        ).fetchall()
+        key_state_by_run: dict[str, dict[str, str]] = {}
+        for row in rows:
+            rid = str(row["run_id"])
+            ev_type = str(row["event_type"])
+            raw_payload = str(row["payload_json"] or "{}")
+            try:
+                payload = json.loads(raw_payload)
+            except ValueError:
+                payload = {}
+            handoff_key = (
+                str(payload.get("handoff_key") or "")
+                if isinstance(payload, Mapping)
+                else ""
+            )
+            states = key_state_by_run.setdefault(rid, {})
+            if ev_type == "handoff.hermes_failed":
+                states[handoff_key] = "failed"
+            elif ev_type == "handoff.hermes_dispatched":
+                states[handoff_key] = "dispatched"
+        return {
+            rid
+            for rid, states in key_state_by_run.items()
+            if any(state == "failed" for state in states.values())
+        }
+    except sqlite3.Error:
+        return set()
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def _read_runs_by_ids_readonly(
     db_path: Path,
     run_ids: Sequence[str],
@@ -1320,6 +1933,14 @@ class ZeusToolkit:
                             "type": "string",
                             "enum": ["async", "sync"],
                             "description": "Execution mode (default 'async').",
+                        },
+                        "alignment_mode": {
+                            "type": "string",
+                            "enum": ["auto", "four_agent", "light"],
+                            "description": (
+                                "Optional Stage 1 alignment mode hint for Hermes "
+                                "('auto', 'four_agent', or 'light')."
+                            ),
                         },
                     },
                     "required": ["project_ref", "objective"],
@@ -1808,6 +2429,7 @@ class ZeusToolkit:
         constraints: Sequence[str],
         depends_on: Sequence[str],
         mode: str,
+        alignment_mode: str = "auto",
     ) -> dict[str, Any]:
         if project.status != "active":
             return {
@@ -1822,6 +2444,14 @@ class ZeusToolkit:
             return {"ok": False, "error": "objective must be a non-empty string."}
         if mode not in ("async", "sync"):
             return {"ok": False, "error": f"Invalid mode {mode!r}; expected 'async' or 'sync'."}
+        if alignment_mode not in ("auto", "four_agent", "light"):
+            return {
+                "ok": False,
+                "error": (
+                    f"Invalid alignment_mode {alignment_mode!r}; "
+                    "expected 'auto', 'four_agent', or 'light'."
+                ),
+            }
 
         pending_esc_id = self._awaiting_user_by_project.get(project.project_id)
         if pending_esc_id is not None:
@@ -1871,10 +2501,15 @@ class ZeusToolkit:
         )
         self._service.store.create_delegation(delegation)
 
+        forwarded_objective = (
+            f"{clean_objective}\n[Alignment Mode: {alignment_mode}]"
+            if alignment_mode in ("four_agent", "light")
+            else clean_objective
+        )
         try:
             bridge_res = self._service.project_bridge(
                 project,
-                clean_objective,
+                forwarded_objective,
                 clean_constraints,
                 mode,
             )
@@ -2172,6 +2807,7 @@ class ZeusToolkit:
         raw_depends = args.get("depends_on")
         depends_on = [str(d) for d in raw_depends] if isinstance(raw_depends, list) else []
         mode = str(args.get("mode") or "async").strip()
+        alignment_mode = str(args.get("alignment_mode") or "auto").strip()
         project = self._service.store.get_project(ref)
         return self._delegate_to_project_impl(
             project=project,
@@ -2179,6 +2815,7 @@ class ZeusToolkit:
             constraints=constraints,
             depends_on=depends_on,
             mode=mode,
+            alignment_mode=alignment_mode,
         )
 
     def _exec_get_delegation_receipt(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -3303,10 +3940,21 @@ class ZeusService:
             ).encode()
             artifact_hash = hashlib.sha256(hash_src).hexdigest()[:16]
 
-        force_user = category != "infra_error" and (
-            category == "emergency"
-            or risk_tier == "high"
-            or round_index >= MAX_ESCALATION_ROUNDS
+        raw_spec_preview = draft.get("spec_preview")
+        spec_preview: FourAgentSpecPreview | None = None
+        if isinstance(raw_spec_preview, FourAgentSpecPreview):
+            spec_preview = raw_spec_preview
+        elif isinstance(raw_spec_preview, Mapping):
+            with contextlib.suppress(ValueError):
+                spec_preview = FourAgentSpecPreview.model_validate(raw_spec_preview)
+
+        force_user = pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND or (
+            category != "infra_error"
+            and (
+                category == "emergency"
+                or risk_tier == "high"
+                or round_index >= MAX_ESCALATION_ROUNDS
+            )
         )
         merged_evidence = list(
             dict.fromkeys(
@@ -3342,6 +3990,7 @@ class ZeusService:
             raw_error=sanitized.raw_error,
             recommended_option_id=sanitized.recommended_option_id,
             options=options,
+            spec_preview=spec_preview,
             hermes_evidence=merged_evidence,
             known_limitations=[
                 str(x).strip()
@@ -3390,14 +4039,23 @@ class ZeusService:
                 "summary": resume_res.summary or f"Escalation {packet.escalation_id} fenced.",
             }
 
+        applied_patch: dict[str, Any] = {
+            "resume_outcome": "applied",
+            "resume_status": resume_res.status,
+            "resume_summary": resume_res.summary,
+        }
+        if resume_res.handoff_status is not None:
+            applied_patch["handoff_status"] = resume_res.handoff_status
+        elif (
+            packet.pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND
+            and resume_res.status == "failed"
+        ):
+            applied_patch["handoff_status"] = "failed"
+
         applied = self.store.mark_escalation_applied(
             packet.escalation_id,
             status="applied",
-            ruling_payload_patch={
-                "resume_outcome": "applied",
-                "resume_status": resume_res.status,
-                "resume_summary": resume_res.summary,
-            },
+            ruling_payload_patch=applied_patch,
         )
         delegation = self.store.get_delegation(packet.delegation_id)
         merged_runs = list(
@@ -3745,10 +4403,12 @@ class ZeusService:
         self,
         escalation_id: str,
         *,
-        ruling_message: str,
+        ruling_message: str = "",
         ruling_request_id: str | None = None,
         selected_option_id: str | None = None,
         approve_gate: bool | None = None,
+        fork_rulings: dict[str, str] | None = None,
+        post_approve_action: PostApproveAction | None = None,
         persist_profile_rule: str | None = None,
         apply_suggested_rule: bool = False,
     ) -> dict[str, Any]:
@@ -3780,10 +4440,21 @@ class ZeusService:
                 "escalation": packet.model_dump(mode="json"),
             }
         clean_msg = ruling_message.strip()
-        if not clean_msg and not selected_option_id and approve_gate is not True:
+        clean_forks = {
+            str(k).strip(): str(v).strip()
+            for k, v in (fork_rulings or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
+        if (
+            not clean_msg
+            and not selected_option_id
+            and approve_gate is not True
+            and not clean_forks
+            and post_approve_action is None
+        ):
             raise ValueError(
                 "User escalation ruling requires ruling_message, selected_option_id, "
-                "or approve_gate=True"
+                "approve_gate=True, fork_rulings, or post_approve_action"
             )
 
         ruling = EscalationRuling(
@@ -3794,7 +4465,18 @@ class ZeusService:
             selected_option_id=selected_option_id,
             approve_gate=approve_gate,
             grounding_refs=["user_direct_ruling"],
+            fork_rulings=clean_forks,
+            post_approve_action=post_approve_action,
         )
+        ruling_payload: dict[str, Any] = {
+            "ruling_message": clean_msg,
+            "selected_option_id": selected_option_id,
+            "approve_gate": approve_gate,
+        }
+        if clean_forks:
+            ruling_payload["fork_rulings"] = clean_forks
+        if post_approve_action is not None:
+            ruling_payload["post_approve_action"] = post_approve_action
         recorded, replayed = self.store.record_escalation_ruling(
             packet.escalation_id,
             status="user_resolved",
@@ -3802,11 +4484,7 @@ class ZeusService:
             resolution_source="user",
             ruling_request_id=req_id,
             grounding_refs=["user_direct_ruling"],
-            ruling_payload={
-                "ruling_message": clean_msg,
-                "selected_option_id": selected_option_id,
-                "approve_gate": approve_gate,
-            },
+            ruling_payload=ruling_payload,
         )
         if replayed:
             return {
@@ -3867,11 +4545,24 @@ class ZeusService:
                 ),
             }
         else:
-            res = self._push_ruling_downward(
-                packet=recorded,
-                ruling=ruling,
-                zeus_thread_id=recorded.zeus_thread_id,
-            )
+            try:
+                res = self._push_ruling_downward(
+                    packet=recorded,
+                    ruling=ruling,
+                    zeus_thread_id=recorded.zeus_thread_id,
+                )
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    self.store.record_escalation_ruling(
+                        recorded.escalation_id,
+                        status="awaiting_user",
+                        scope="user_inbox",
+                        ruling_payload={
+                            "resume_error": str(exc)[:400],
+                            "failed_ruling_request_id": req_id,
+                        },
+                    )
+                raise
         rule_text = (persist_profile_rule or "").strip()
         if not rule_text and apply_suggested_rule and recorded.profile_rule_suggestion:
             rule_text = recorded.profile_rule_suggestion.strip()
@@ -4563,13 +5254,58 @@ class ZeusService:
         runs: list[dict[str, Any]] = []
         state_db_error: str | None = None
         if delegation.dispatched_run_ids and state_dir is not None:
+            db_path = state_dir / "olympus.db"
             runs, raw_statuses, state_db_error = _read_runs_by_ids_readonly(
-                state_dir / "olympus.db",
+                db_path,
                 delegation.dispatched_run_ids,
             )
-            if state_db_error is None and raw_statuses:
+            effective_statuses: list[str] = list(raw_statuses)
+            if state_db_error is None:
+                unrecovered_handoff_failures = (
+                    _read_unrecovered_hermes_handoff_failures_readonly(
+                        db_path,
+                        delegation.dispatched_run_ids,
+                    )
+                )
+                open_retry_run_ids: set[str] = set()
+                if unrecovered_handoff_failures:
+                    open_escs_for_check = self.store.list_escalations(
+                        delegation_id=delegation.delegation_id,
+                        status=("open", "awaiting_user"),
+                    )
+                    open_retry_run_ids = {
+                        esc.run_id
+                        for esc in open_escs_for_check
+                        if esc.run_id and esc.run_id in unrecovered_handoff_failures
+                    }
+                effective_statuses = []
+                for run_entry in runs:
+                    run_id_str = str(run_entry.get("run_id") or "")
+                    run_status_str = str(run_entry.get("status") or "").lower()
+                    if run_id_str and run_id_str in unrecovered_handoff_failures:
+                        effective_status = (
+                            "awaiting_human"
+                            if run_id_str in open_retry_run_ids
+                            else "failed"
+                        )
+                        run_entry["handoff_status"] = "failed"
+                        run_entry["effective_status"] = effective_status
+                        effective_statuses.append(effective_status)
+                    elif run_status_str and run_status_str != "missing":
+                        effective_statuses.append(run_status_str)
+                    if not run_id_str or run_status_str in (
+                        "missing",
+                        "completed",
+                        "cancelled",
+                        "failed",
+                    ):
+                        continue
+                    progress = extract_run_four_agent_progress_readonly(db_path, run_id_str)
+                    if progress is not None:
+                        run_entry["four_agent_progress"] = progress
+            if state_db_error is None and effective_statuses:
                 new_status = aggregate_delegation_status(
-                    raw_statuses,
+                    effective_statuses,
                     fallback=delegation.status,
                 )
                 if new_status != delegation.status:
@@ -4595,7 +5331,6 @@ class ZeusService:
                     if esc.status != "superseded"
                 ]
                 tracked_keys = {(esc.run_id, esc.artifact_hash) for esc in existing_tracked}
-                db_path = state_dir / "olympus.db"
                 for run_id in delegation.dispatched_run_ids:
                     snap = extract_run_pause_snapshot_readonly(db_path, run_id)
                     if snap is None:
