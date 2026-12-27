@@ -211,20 +211,11 @@ def _rel_path_from_home(path_str: str, olympus_home: Path) -> str:
 
 
 def _probe_drivers() -> list[ZeusDriverStatus]:
-    """Probe built-in external coding agent drivers without raising on missing binaries."""
-    from olympus.harness.codebuddy import codebuddy_available
-    from olympus.harness.codex import codex_available
-    from olympus.harness.opencode import opencode_available
-    from olympus.harness.pi import pi_available
+    """Probe built-in external coding agent drivers using the canonical catalog roster."""
+    from olympus.harness.catalog import builtin_driver_availability_probes
 
-    probes: tuple[tuple[str, Callable[[], bool]], ...] = (
-        ("pi", pi_available),
-        ("opencode", opencode_available),
-        ("codebuddy", codebuddy_available),
-        ("codex", codex_available),
-    )
     results: list[ZeusDriverStatus] = []
-    for name, fn in probes:
+    for name, fn in builtin_driver_availability_probes():
         try:
             avail = bool(fn())
             detail = "available" if avail else "not found on PATH"
@@ -1783,6 +1774,10 @@ class ZeusWebBridge:
                 self._distilling_threads.discard(thread_id)
 
     def get_engine_status(self, *, refresh: bool = False) -> ZeusEngineStatusResponse:
+        if refresh:
+            from olympus.harness.cli_env import clear_cli_binary_cache
+
+            clear_cli_binary_cache()
         runs = self.run_store.list_runs(limit=None, include_archived=True)
         total_runs = len(runs)
         active_runs = sum(1 for r in runs if str(r.get("status") or "") in _ACTIVE_RUN_STATUSES)

@@ -33,6 +33,11 @@ from typing import Any
 from olympus.core.contracts import new_id, utc_now
 from olympus.core.fingerprint import content_hash
 from olympus.core.store import RunStore
+from olympus.harness.cli_env import (
+    build_cli_subprocess_env,
+    resolve_cli_binary,
+    run_probe_command,
+)
 from olympus.harness.driver import (
     ActiveTurnHandle,
     DriverEvent,
@@ -182,25 +187,29 @@ def _error_preview(error: Any) -> str:
     return ""
 
 
-def _binary_command(binary: str) -> list[str]:
+def _binary_command(binary: str, *, env: Mapping[str, str] | None = None) -> list[str]:
     """Run a Node bundle (``zcode.cjs`` / ``.js``) through Node; run binaries directly."""
     if Path(binary).suffix.lower() in {".cjs", ".js", ".mjs"}:
-        node = shutil.which("node") or "node"
+        node = resolve_cli_binary("node", env=env) or "node"
         return [node, binary]
     return [binary]
 
 
 def _resolve_binary(binary: str | None) -> str:
     requested = (binary or os.getenv("OLYMPUS_ZCODE_BIN", "") or "zcode").strip()
-    candidate = Path(requested).expanduser()
-    if candidate.is_file():
-        return str(candidate.resolve())
-    resolved = shutil.which(requested)
+    resolved = resolve_cli_binary(
+        "zcode",
+        binary=binary,
+        env_vars=("OLYMPUS_ZCODE_BIN",),
+        allow_non_executable_extensions=(".cjs", ".js", ".mjs"),
+    )
     if resolved is None:
         raise ZCodeNotAvailableError(
             f"ZCodeDriver requires the ZCode CLI but {requested!r} was not found. "
             + _INSTALL_HINT
         )
+    if Path(resolved).suffix.lower() in {".cjs", ".js", ".mjs"}:
+        return str(Path(resolved).resolve())
     return resolved
 
 
@@ -208,24 +217,9 @@ def _probe_env() -> dict[str, str]:
     """Build a minimal probe environment without inherited secret values."""
     return {
         key: value
-        for key, value in os.environ.items()
+        for key, value in build_cli_subprocess_env().items()
         if not _SECRET_ENV_RE.search(key) and not key.upper().startswith("ZCODE_")
     }
-
-
-def _kill_probe(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
-        with suppress(OSError):
-            proc.kill()
-        return
-    killpg = getattr(os, "killpg", None)
-    if killpg is not None:
-        with suppress(ProcessLookupError, PermissionError, OSError):
-            killpg(proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-    with suppress(ProcessLookupError, OSError):
-        proc.kill()
 
 
 def _probe_structured_output(binary: str, env: Mapping[str, str]) -> bool:
@@ -234,28 +228,17 @@ def _probe_structured_output(binary: str, env: Mapping[str, str]) -> bool:
     with _help_cache_lock:
         if cache_key in _help_cache:
             return _help_cache[cache_key]
-    proc: subprocess.Popen[str] | None = None
-    try:
-        proc = subprocess.Popen(
-            [*_binary_command(binary), "--help"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=dict(env),
-            start_new_session=True,
-        )
-        stdout, stderr = proc.communicate(timeout=_HELP_PROBE_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    result = run_probe_command(
+        [*_binary_command(binary, env=env), "--help"],
+        env=env,
+        timeout_seconds=_HELP_PROBE_TIMEOUT_SECONDS,
+    )
+    if result.timed_out or result.error is not None:
+        detail = result.error or "probe timed out"
         raise ZCodeNotAvailableError(
-            f"ZCodeDriver could not run {binary!r} --help: {exc}. {_INSTALL_HINT}"
-        ) from exc
-    finally:
-        if proc is not None:
-            _kill_probe(proc)
-            with suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=2)
-    combined = f"{stdout}\n{stderr}"
+            f"ZCodeDriver could not run {binary!r} --help: {detail}. {_INSTALL_HINT}"
+        )
+    combined = result.combined_output
     supports_stream = "--output-format" in combined and "stream-json" in combined
     supports_json = "--json" in combined
     if not (supports_stream or supports_json):
@@ -341,11 +324,13 @@ def _prepare_zcode_runtime(
     request: DriverTurnRequest,
 ) -> tuple[dict[str, str], Path | None, bool, tuple[str, ...]]:
     """Build isolated env, private home dir, ownership flag, and redaction secrets."""
-    env = build_sandbox_env(
-        request.workspace_path,
-        host_root=request.env_root,
-        tmp_dir=_read_only_tmp_dir(request),
-        strip_olympus_home=request.strip_olympus_home,
+    env = build_cli_subprocess_env(
+        build_sandbox_env(
+            request.workspace_path,
+            host_root=request.env_root,
+            tmp_dir=_read_only_tmp_dir(request),
+            strip_olympus_home=request.strip_olympus_home,
+        )
     )
     secrets = _collect_redaction_secrets(env)
     for key in list(env):
@@ -635,7 +620,7 @@ class _ZCodeTurn:
         self._owns_home = owns_home
         self._redaction_secrets = secrets
         self._trace.set_secrets(secrets)
-        command = self._build_command()
+        command = self._build_command(env=env)
         if self._request.masked_host_paths:
             command = wrap_command_with_holdout_isolation(
                 command,
@@ -664,7 +649,7 @@ class _ZCodeTurn:
             return f"{system_prompt} {self._request.user_prompt}"
         return self._request.user_prompt
 
-    def _build_command(self) -> list[str]:
+    def _build_command(self, *, env: Mapping[str, str] | None = None) -> list[str]:
         request = self._request
         mode = "plan" if (request.read_only or request.disable_tools) else "yolo"
         if request.disable_tools:
@@ -674,7 +659,7 @@ class _ZCodeTurn:
         else:
             disallowed = _HEADLESS_DISALLOWED_TOOLS
         command = [
-            *_binary_command(self._binary),
+            *_binary_command(self._binary, env=env),
             "--prompt",
             self._prompt_text(),
             "--cwd",
