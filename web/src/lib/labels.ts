@@ -48,6 +48,7 @@ export const WORKFLOW_LABELS = localized<Record<string, string>>({
   hermes_orchestrator: "Hermes 自由编排",
   product_blueprint: "产品蓝图",
   full_sdlc_tdd: "全流程 TDD",
+  full_sdlc_tdd_review: "全流程 TDD · 完整需求评审",
   investigate: "只读调查",
   pstack_arena: "多方案竞赛",
   pstack_bugfix: "故障修复",
@@ -60,6 +61,7 @@ export const WORKFLOW_SELECT_LABELS = localized<Record<string, string>>({
   deliberative_blueprint: "deliberative_blueprint · 多方论证蓝图（双阶段盲议 + 人工选型）",
   product_blueprint: "product_blueprint · 产品蓝图（仅规划，不写代码）",
   full_sdlc_tdd: "full_sdlc_tdd · 全流程研发（含沙盒写代码 + 验收）",
+  full_sdlc_tdd_review: "full_sdlc_tdd_review · 完整需求评审与全流程研发",
   repo_fast_patch: "repo_fast_patch · 快速补丁（跳过架构直改代码）",
 });
 
@@ -70,6 +72,8 @@ export const WORKFLOW_SUMMARY = localized<Record<string, string>>({
     "需求对齐 → 白盒架构 → Wave 0/1/2 任务拆解后结束；含 3 道人工关口，不写仓库代码。",
   full_sdlc_tdd:
     "需求对齐 → 白盒架构 → 任务拆解 → 隔离沙盒并发写代码与冷启动验收；含 3 道人工关口。",
+  full_sdlc_tdd_review:
+    "四个智能体拆解需求、独立分析、交叉评审并汇总。需求、架构和计划分别由人工确认，再进入执行与验收。",
   repo_fast_patch: "跳过白盒架构，基于 GoalSpec 拆解后直接改代码并验收；人工关口全自动放行。",
 });
 

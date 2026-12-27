@@ -14,6 +14,7 @@ import type {
 import { useT } from "../i18n";
 import { localizedTable } from "../i18n/localized";
 import { APPROVAL_BUTTONS, APPROVAL_LABELS, localizeError, taskBlocker, type Variant } from "../lib/labels";
+import { waitingForFullReview } from "../lib/workflowCatalog";
 import type { ApprovalOrigin, Workbench, WorkbenchState } from "../state/workbench";
 import { PlanDeliveryReview } from "./PlanDeliveryReview";
 import { RequirementComparison } from "./RequirementComparison";
@@ -209,7 +210,8 @@ export function ApprovalReviewCard({
     else void workbench?.approve(action);
   };
   const awaitingResynthesis = action === "approve_spec" && Boolean(projection?.pending_resynthesis);
-  const approveDisabled = disabled || awaitingResynthesis;
+  const awaitingReview = action === "approve_spec" && waitingForFullReview(projection);
+  const approveDisabled = disabled || awaitingResynthesis || awaitingReview;
   const submitRevision = () => {
     const feedback = revisionFeedback.trim();
     if (!feedback) return;
@@ -299,7 +301,8 @@ export function ApprovalReviewCard({
           disabled={approveDisabled}
           onClick={onApprove}
         >
-          {awaitingResynthesis ? t("等待需求融合完成…") : button.label}
+          {awaitingResynthesis ? t("等待需求融合完成…")
+            : awaitingReview ? t("多维评审完成后可批准") : button.label}
         </button>
         {revisionOpen ? (
           <div className="approval-revise" data-revise-panel={action}>

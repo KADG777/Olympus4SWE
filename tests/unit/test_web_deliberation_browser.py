@@ -289,7 +289,10 @@ def test_stage1_panel_confirms_choice_and_disposes_blocking_note(tmp_path: Path)
         supervisor.shutdown()
 
 
-def test_stage1_four_agent_panel_ruling_override_and_round_history(tmp_path: Path) -> None:
+@pytest.mark.parametrize("workflow", ["deliberative_blueprint", "full_sdlc_tdd_review"])
+def test_stage1_four_agent_panel_ruling_override_and_round_history(
+    tmp_path: Path, workflow: str
+) -> None:
     from tests.unit.test_four_agent_deliberation import _four_agent_responder
 
     repo = tmp_path / "repo"
@@ -311,7 +314,7 @@ def test_stage1_four_agent_panel_ruling_override_and_round_history(tmp_path: Pat
     run_id = supervisor.start_run(
         title="做一个小红书",
         raw_input="做一个小红书",
-        workflow_name="deliberative_blueprint",
+        workflow_name=workflow,
         workspace_root=repo,
         workspace_mode="greenfield",
         sync=True,

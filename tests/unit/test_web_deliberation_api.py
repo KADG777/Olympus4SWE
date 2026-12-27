@@ -563,6 +563,65 @@ def test_stage2_blocking_dissent_repair_add_option_and_sse_full_loop(tmp_path: P
         assert "deliberation.direction_selected" in sse.text
 
 
+@pytest.mark.parametrize("needs_clarification", [False, True])
+def test_full_review_executes_before_spec_approval(
+    tmp_path: Path, needs_clarification: bool
+) -> None:
+    from tests.unit.test_four_agent_deliberation import _four_agent_responder
+
+    responder = _four_agent_responder(blocking_ambiguity=needs_clarification)
+    with _make_client(tmp_path, responder) as (store, client):
+        # A valid structured GoalSpec is exactly the input that used to bypass both nodes.
+        raw = _confirmed_spec().model_dump_json()
+        body = {"raw_input": raw, "workflow_name": "full_sdlc_tdd_review", "sync": True}
+        started = client.post("/api/runs", json=body)
+        assert started.status_code == 200, started.text
+        rid = started.json()["run_id"]
+        if needs_clarification:
+            projection = client.get(f"/api/runs/{rid}").json()["projection"]
+            assert projection["workflow"]["paused"]["node"] == "align"
+            assert not any(
+                ev.event_type == "deliberation.agent_started" for ev in store.list_events(rid)
+            )
+            clarified = client.post(
+                f"/api/runs/{rid}/command",
+                json={
+                    "action": "clarify",
+                    "answers": {"A1": "移动端优先图文笔记社区"},
+                    "sync": True,
+                },
+            )
+            assert clarified.status_code == 200, clarified.text
+
+        proj = client.get(f"/api/runs/{rid}").json()["projection"]
+        assert proj["workflow"]["paused"]["node"] == "gate_spec"
+        assert proj["workflow"]["node_statuses"]["critic"] == "completed"
+        assert proj["spec_approved"] is False
+        assert proj["design"] is None and proj["plan"] is None
+        assert proj["raw_input"] == raw
+        events = store.list_events(rid)
+        assert [ev.payload["node"] for ev in events if ev.event_type == "graph.node_started"] == [
+            "align", "critic", "gate_spec"
+        ]
+        turns = [ev for ev in events if ev.event_type == "deliberation.agent_completed"]
+        assert len(turns) == 8
+        assert {ev.payload["role"] for ev in turns} == {
+            "captain", "researcher", "logician", "contrarian"
+        }
+        review = proj["deliberation"]["stage1"]["four_agent"]
+        assert review["active_phase"] == "ready"
+        assert len(review["rounds"][0]["reports"]) == 3
+        assert len(review["rounds"][0]["debate_messages"]) == 3
+
+        # Normal delivery keeps its old intake route, with no extra model calls.
+        regular = client.post("/api/runs", json={**body, "workflow_name": "full_sdlc_tdd"})
+        assert regular.status_code == 200, regular.text
+        normal_events = store.list_events(regular.json()["run_id"])
+        assert [
+            ev.payload["node"] for ev in normal_events if ev.event_type == "graph.node_started"
+        ] == ["intake", "gate_spec"]
+
+
 def test_supervisor_approve_spec_routes_into_stage2_deliberation(tmp_path: Path) -> None:
     seed = _confirmed_spec()
     with _make_client(tmp_path, _scripted_responder(seed)) as (_, client):

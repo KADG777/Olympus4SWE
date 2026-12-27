@@ -143,7 +143,7 @@ def test_hermes_store_workspace_scoped_threads_and_messages(tmp_path: Path) -> N
         store.reset_hermes_thread("hermes-missing")
 
 
-def test_investigate_manifest_is_read_only_and_catalog_exposes_all_10_workflows() -> None:
+def test_investigate_manifest_is_read_only_and_catalog_exposes_all_workflows() -> None:
     investigate = load_workflow("investigate")
     assert investigate.autonomy == "read_only"
 
@@ -153,6 +153,7 @@ def test_investigate_manifest_is_read_only_and_catalog_exposes_all_10_workflows(
     summary = {entry["name"]: entry for entry in ordered_summary}
     assert set(summary) == {
         "full_sdlc_tdd",
+        "full_sdlc_tdd_review",
         "product_blueprint",
         "deliberative_blueprint",
         "repo_fast_patch",
@@ -177,6 +178,9 @@ def test_investigate_manifest_is_read_only_and_catalog_exposes_all_10_workflows(
     assert summary["deliberative_blueprint"]["dispatch_mode"] == "collaborative"
     assert summary["deliberative_blueprint"]["cost_tier"] == "very_high"
     assert summary["full_sdlc_tdd"]["dispatch_mode"] == "collaborative"
+    assert summary["full_sdlc_tdd_review"]["dispatch_mode"] == "collaborative"
+    assert summary["full_sdlc_tdd_review"]["mutates_workspace"] is True
+    assert summary["full_sdlc_tdd_review"]["cost_tier"] == "very_high"
     assert summary["pstack_bugfix"]["dispatch_mode"] == "autonomous"
     assert summary["pstack_bugfix"]["default_scope_enforcement"] == "advisory"
     assert summary["repo_fast_patch"]["default_scope_enforcement"] == "strict"
@@ -537,6 +541,8 @@ def test_session_runner_auto_workflow_clarify_then_dispatch(
 def test_cli_hermes_commands_and_session_hillclimb_option(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Local driver preferences must not bypass the scripted provider in this offline test.
+    monkeypatch.setenv("OLYMPUS_HOME", str(tmp_path / "home"))
     ws = _sample_workspace(tmp_path)
     state_dir = tmp_path / "state"
     runner = CliRunner()

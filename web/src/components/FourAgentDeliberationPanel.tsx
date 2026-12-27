@@ -27,6 +27,7 @@ import type {
   SpecialistReport,
 } from "../api/types";
 import { useI18n } from "../i18n";
+import { waitingForFullReview } from "../lib/workflowCatalog";
 import type { Workbench } from "../state/workbench";
 import { Badge, Button } from "./ui";
 
@@ -621,6 +622,7 @@ export function FourAgentDeliberationPanel({
   const hasRoundUnresolved = unresolvedForks.length > 0;
   const canApprove = Boolean(
     spec &&
+      !waitingForFullReview(workbench.state.projection) &&
       !specApproved &&
       !hasStage2 &&
       !isRunning &&

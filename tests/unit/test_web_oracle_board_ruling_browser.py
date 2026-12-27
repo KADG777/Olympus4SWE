@@ -378,6 +378,58 @@ def test_compare_workflows_requires_explicit_choice_and_submit(board_server, bro
     page.close()
 
 
+def test_full_review_uses_one_workflow_for_preview_and_submit(board_server, browser):
+    store, _, url = board_server
+    page = browser.new_page(viewport={"width": 1440, "height": 980})
+    expect = playwright.expect
+    submissions = []
+    page.on("request", lambda req: submissions.append(req.post_data_json)
+            if req.method == "POST" and req.url == f"{url}/api/runs" else None)
+    page.goto(f"{url}/runs?lang=zh")
+    page.locator("#btn-issue-oracle").click()
+    form = page.locator("#new-run-dialog")
+    intent = form.locator("#new-run-input")
+    intent.fill("小黑书需要图文发布、搜索、收藏与私有草稿。")
+    current = form.locator(".oracle-workflow-name code")
+    toggle = form.get_by_role("checkbox", name="完整需求评审", exact=True)
+    expect(toggle).not_to_be_checked()
+    expect(current).to_have_text("full_sdlc_tdd")
+    toggle.check()
+    expect(current).to_have_text("full_sdlc_tdd_review")
+    expect(form.locator("#new-run-workflow-meta dl")).to_contain_text("需求对齐 → 多维评审")
+    expect(form.locator("#new-run-workflow-meta dl")).to_contain_text("3 道关口")
+    expect(form.locator("#new-run-review-note")).to_contain_text("增加模型用量")
+    form.get_by_role("button", name="打开工作流库").click()
+    library = page.locator("#workflow-library-dialog")
+    expect(library.get_by_label("预览工作流")).to_have_value("full_sdlc_tdd_review")
+    library.get_by_label("预览工作流").select_option("investigate")
+    library.get_by_role("button", name="关闭工作流库").click()
+    expect(toggle).to_be_checked()
+    toggle.uncheck()
+    expect(current).to_have_text("full_sdlc_tdd")
+    form.locator("[data-scope-mode='spec_only']").click()
+    expect(toggle).to_have_count(0)
+    form.locator("[data-scope-mode='brownfield']").click()
+    form.locator("#new-run-advanced summary").click()
+    form.locator("#new-run-workflow").select_option("full_sdlc_tdd_review")
+    expect(toggle).to_be_checked()
+    intent.fill("只查搜索失败的原因，暂不改代码")
+    expect(form.locator("#new-run-submit")).to_be_disabled()
+    intent.fill("小黑书需要图文发布与收藏。")
+    page.set_viewport_size({"width": 375, "height": 820})
+    assert form.evaluate("el => el.scrollWidth <= el.clientWidth")
+    assert not submissions
+    with page.expect_response(
+        lambda res: res.url == f"{url}/api/runs" and res.request.method == "POST"
+    ) as started:
+        form.locator("#new-run-submit").click()
+    assert started.value.ok, started.value.text()
+    assert len(submissions) == 1
+    assert submissions[0]["workflow_name"] == "full_sdlc_tdd_review"
+    assert store.get_run(started.value.json()["run_id"])["workflow_name"] == "full_sdlc_tdd_review"
+    page.close()
+
+
 def test_workflow_advice_compares_candidates_and_keeps_manual_choice(board_server, browser):
     _, _, url = board_server
     page = browser.new_page(viewport={"width": 1440, "height": 900})
