@@ -403,9 +403,15 @@ def _is_concrete_path_allowed(
 def _build_agent_permissions(request: DriverTurnRequest) -> dict[str, Any]:
     """Translate DriverTurnRequest scope flags into OpenCode declarative permissions."""
     if request.disable_tools:
+        if request.mcp_servers:
+            dt_perms: dict[str, Any] = {"*": "deny", "external_directory": "deny"}
+            for spec in request.mcp_servers:
+                dt_perms[f"{spec.name}_*"] = "allow"
+                dt_perms[spec.name] = "allow"
+            return dt_perms
         return {"*": "deny"}
     if request.read_only:
-        return {
+        ro_perms: dict[str, Any] = {
             "*": "deny",
             "read": "allow",
             "grep": "allow",
@@ -413,6 +419,10 @@ def _build_agent_permissions(request: DriverTurnRequest) -> dict[str, Any]:
             "list": "allow",
             "external_directory": "deny",
         }
+        for spec in request.mcp_servers:
+            ro_perms[f"{spec.name}_*"] = "allow"
+            ro_perms[spec.name] = "allow"
+        return ro_perms
     if request.host_exec_mode:
         return {
             "*": "allow",
@@ -1407,6 +1417,7 @@ class OpenCodeDriver:
 
     name = "opencode"
     records_usage_internally = True
+    supports_mcp_servers = True
 
     def __init__(
         self,
