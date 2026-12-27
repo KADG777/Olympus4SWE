@@ -377,6 +377,17 @@ dialog::backdrop {
   cursor: pointer;
 }
 
+.oracle-review {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--surface-sunk);
+}
+.oracle-review[data-enabled="true"] { border-color: var(--accent); }
+.oracle-review .dialog-check { color: var(--text-ink); font-weight: var(--font-weight-medium); }
+.oracle-review input { accent-color: var(--accent); }
+.oracle-review p { margin: var(--space-1) 0 0; }
+
 .dialog-disclosures {
   display: flex;
   flex-direction: column;

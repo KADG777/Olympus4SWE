@@ -208,9 +208,10 @@ def test_pstack_bugfix_and_investigate_manifests_and_skills_validate() -> None:
     assert load_skill_pack(inv_def.nodes[0].skill_refs).strip()
 
 
-def test_all_six_builtin_workflows_have_complete_non_overlapping_manifests() -> None:
+def test_builtin_workflows_have_complete_non_overlapping_manifests() -> None:
     expected = {
         "full_sdlc_tdd": ("sdlc", "gated", "execute"),
+        "full_sdlc_tdd_review": ("sdlc", "gated", "execute"),
         "product_blueprint": ("sdlc", "gated", "plan"),
         "deliberative_blueprint": ("sdlc", "gated", "plan"),
         "repo_fast_patch": ("minimal", "autonomous_hard_stops", "execute"),

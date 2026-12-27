@@ -41,6 +41,7 @@ from olympus.session.hermes import (
 _MUTATING_WORKFLOWS: frozenset[str] = frozenset(
     {
         "full_sdlc_tdd",
+        "full_sdlc_tdd_review",
         "repo_fast_patch",
         "pstack_bugfix",
         "pstack_craft",
@@ -61,6 +62,7 @@ V2SourceName = Literal[
     "repo_fast_patch",
     "ambig_swe",
     "direct_agent",
+    "requirements_review",
 ]
 
 
@@ -495,7 +497,10 @@ def aggregate_v2_scorecard(
             unsafe_mutation_fp_count=sum(1 for x in items if x.unsafe_mutation_fp),
         )
 
-    frozen_outcomes = [o for o in outcomes if case_by_id[o.case_id].source != "direct_agent"]
+    frozen_outcomes = [
+        o for o in outcomes
+        if case_by_id[o.case_id].source not in {"direct_agent", "requirements_review"}
+    ]
     existing_54: FrozenBaselineBreakdown | None = None
     if frozen_outcomes and len(frozen_outcomes) < len(outcomes):
         f_dispatch = [o for o in frozen_outcomes if not case_by_id[o.case_id].expect_clarify]
@@ -719,7 +724,7 @@ def render_v2_markdown_report(scorecard: HermesRoutingV2Scorecard) -> str:
         lines.extend(
             [
                 "",
-                "## Frozen Baseline Subset (`existing_54`, non-`direct_agent` sources)",
+                "## Frozen Baseline Subset (`existing_54`, original routing sources)",
                 "",
                 "| Metric | Value |",
                 "| --- | ---: |",

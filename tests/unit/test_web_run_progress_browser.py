@@ -1396,6 +1396,20 @@ def test_discussion_review_rechecks_each_spec_and_only_stages_feedback(workbench
     page.close()
 
 
+def test_full_review_draft_alone_cannot_be_approved(workbench, browser):
+    store, _, url = workbench
+    run_id = store.create_run(title="需求评审尚未完成", workflow_name="full_sdlc_tdd_review")
+    store.save_spec(run_id, _quality_spec())
+    store.set_run_status(run_id, RunStatus.AWAITING_HUMAN, actor="align", stage="align")
+    page = browser.new_page()
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    approve = page.locator("#btn-approve-spec")
+    playwright.expect(approve).to_be_disabled()
+    playwright.expect(approve).to_have_text("多维评审完成后可批准")
+    playwright.expect(page.locator('[data-revise-toggle="approve_spec"]')).to_be_enabled()
+    page.close()
+
+
 def test_requirement_quality_review_to_explicit_revision(workbench, browser):
     store, _, url = workbench
     run_id = store.create_run(title="日常集 · 需求评审")

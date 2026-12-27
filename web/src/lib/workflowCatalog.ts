@@ -1,12 +1,23 @@
-import type { TaskType, WorkflowSummary, WorkspaceMode } from "../api/types";
+import type { RunProjection, TaskType, WorkflowSummary, WorkspaceMode } from "../api/types";
 import { tr } from "../i18n";
 import { discussionDepth } from "./discussionDepth";
 import { NODE_LABELS, WORKFLOW_LABELS, WORKFLOW_SELECT_LABELS } from "./labels";
+
+export const REVIEW_WORKFLOW = "full_sdlc_tdd_review";
+
+// An alignment draft can exist before the reviewer starts or after a failed round.
+export function waitingForFullReview(run?: RunProjection | null): boolean {
+  if (run?.workflow_name !== REVIEW_WORKFLOW) return false;
+  const review = run.deliberation?.stage1?.four_agent;
+  return run.workflow.node_statuses.critic !== "completed" ||
+    review?.active_phase !== "ready" || !review.rounds?.length;
+}
 
 const SCENARIOS = new Map([
   ["product_blueprint", "确认需求与架构，生成任务计划后停止，不编写代码"],
   ["deliberative_blueprint", "比较多条架构路线，由人选定方向后规划"],
   ["full_sdlc_tdd", "从产品需求出发，完成开发、集成与验收"],
+  [REVIEW_WORKFLOW, "先对齐需求并完成四智能体评审，人工确认后继续开发与验收"],
   ["investigate", "调查已有仓库中的故障，保留定位证据"],
   ["repo_fast_patch", "修正已定位的小范围错误或配置"],
   ["direct_agent", "交给外部智能体处理一次性脚本或杂项"],
@@ -68,7 +79,7 @@ export function workflowConstraint(flow: WorkflowSummary, specOnly: boolean, noE
 
 // Match explicit intent locally. Neither typing nor comparing may dispatch a run.
 export function workflowAdvice(input: string, mode: WorkspaceMode, task: TaskType,
-  defaultName: string, catalog: WorkflowSummary[]) {
+  defaultName: string, catalog: WorkflowSummary[], fullReview = false) {
   const planning = /(?:仅|只)(?:做|需|要|需要|生成|输出)?(?:规划|方案|设计|蓝图)|plan only|blueprint only/i.test(input);
   const investigate = /只(?:查(?!询)|调查|排查|分析|定位)|只读(?:调查|分析|排查)|investigate only/i.test(input);
   const noEdits = planning || investigate ||
@@ -112,10 +123,14 @@ export function workflowAdvice(input: string, mode: WorkspaceMode, task: TaskTyp
       /社区|平台|商城|网站|跨模块|多模块|community|platform|website/i.test(input)) {
     reason = "这类产品涉及多个业务模块，需要先确认架构，再按依赖并行开发，最后集成验收。";
   }
+  if (fullReview && first === "full_sdlc_tdd" && byName(REVIEW_WORKFLOW)) {
+    first = REVIEW_WORKFLOW;
+    reason = "已选择完整需求评审，详细需求也会先对齐并接受多维评审。";
+  }
   const primary = byName(first) ?? byName(defaultName) ?? byName("product_blueprint");
   const alternate = [second, defaultName, "product_blueprint", "deliberative_blueprint"]
     .map(byName).find(flow => flow && flow !== primary);
-  const discussion = primary && ["product_blueprint", "deliberative_blueprint", "full_sdlc_tdd"]
+  const discussion = !fullReview && primary && ["product_blueprint", "deliberative_blueprint", "full_sdlc_tdd"]
     .includes(primary.name) ? depth : undefined;
   // Never substitute a planning-only workflow for an execution default.
   const adaptive = defaultName === "product_blueprint" && primary?.name === "deliberative_blueprint"
