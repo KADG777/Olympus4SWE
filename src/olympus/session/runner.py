@@ -30,6 +30,7 @@ from olympus.core.contracts import (
     RunEvent,
     RunMode,
     RunStatus,
+    SpecBlockersUnresolvedError,
     TaskNode,
     TaskPlan,
     TaskStatus,
@@ -79,7 +80,7 @@ from olympus.session.contracts import (
     TokenUsageSummary,
 )
 from olympus.session.policy import InteractiveMinimalPolicy
-from olympus.session.router import parse_reply
+from olympus.session.router import ReplyIntent, parse_reply
 from olympus.stages.align import (
     AlignStage,
     _normalize_clarification_text,
@@ -830,7 +831,14 @@ class SessionRunner:
             definition=definition,
         )
 
-    def reply(self, *, run_id: str, message: str) -> SessionEnvelope:
+    def reply(
+        self,
+        *,
+        run_id: str,
+        message: str,
+        accept_risk: bool = False,
+        risk_reason: str = "",
+    ) -> SessionEnvelope:
         """Route one free-form reply and continue the same workflow."""
         text = message.strip()
         hermes_thread = self.store.get_hermes_thread(run_id)
@@ -967,14 +975,23 @@ class SessionRunner:
         explicit_revision = _parse_explicit_revision_directive(text)
         if explicit_revision is not None:
             return self._revise(run_id, definition, snap, explicit_revision)
-        intent = parse_reply(
-            provider=self._provider(run_id),
-            message=text,
-            snapshot=snap,
-            pause_kind=pause_kind,
-            gate=gate,
-            completed=False,
-        )
+        resolved_gate = gate or self._gate_from_node(node, definition=definition)
+        if (
+            accept_risk
+            or (text.casefold() == "approve" and pause_kind != PauseKind.CLARIFY)
+        ) and (resolved_gate is not None or pause_kind == PauseKind.PLAN_HANDOFF):
+            intent = ReplyIntent(
+                action="approve", message="Deterministic explicit gate approval"
+            )
+        else:
+            intent = parse_reply(
+                provider=self._provider(run_id),
+                message=text,
+                snapshot=snap,
+                pause_kind=pause_kind,
+                gate=gate,
+                completed=False,
+            )
         if intent.action == "clarify":
             if snap.get("spec") is None:
                 clarify_text = intent.feedback.strip() or text
@@ -1039,13 +1056,22 @@ class SessionRunner:
                     return paused
                 return self._continue(run_id, definition)
             try:
-                self._approve_gate(
-                    run_id,
-                    pending_gate,
-                    expected_revision=(
-                        int(latest_snap["state_revision"]) if pending_gate == "spec" else None
-                    ),
-                )
+                if pending_gate == "spec" and (accept_risk or risk_reason):
+                    self._approve_gate(
+                        run_id,
+                        pending_gate,
+                        expected_revision=int(latest_snap["state_revision"]),
+                        accept_risk=accept_risk,
+                        reason=risk_reason,
+                    )
+                else:
+                    self._approve_gate(
+                        run_id,
+                        pending_gate,
+                        expected_revision=(
+                            int(latest_snap["state_revision"]) if pending_gate == "spec" else None
+                        ),
+                    )
             except (ValueError, ConcurrencyConflictError) as exc:
                 return self._emit_pause(
                     run_id,
@@ -1418,7 +1444,13 @@ class SessionRunner:
 
         spec: GoalSpec | None = final["spec"]
         plan: TaskPlan | None = final["plan"]
-        if spec is not None and spec.unresolved_blockers():
+        spec_approved = spec is not None and self.store.is_approved(
+            run_id=run_id,
+            target=ApprovalTarget.GOAL_SPEC,
+            target_id=spec.spec_id,
+            target_hash=spec.content_hash,
+        )
+        if spec is not None and spec.unresolved_blockers() and not spec_approved:
             self._mark_awaiting_human(run_id, final, "gate_spec", "unresolved blockers")
             return self._emit_pause(
                 run_id, PauseKind.CLARIFY, node="gate_spec", reason="unresolved blockers"
@@ -2052,10 +2084,16 @@ class SessionRunner:
         gate: str,
         *,
         expected_revision: int | None = None,
+        accept_risk: bool = False,
+        reason: str = "",
     ) -> None:
         if gate == "spec":
             self.control.confirm_spec(
-                run_id=run_id, approver="human", expected_revision=expected_revision
+                run_id=run_id,
+                approver="human",
+                accept_risk=accept_risk,
+                reason=reason,
+                expected_revision=expected_revision,
             )
         elif gate == "design":
             self.control.approve_design(run_id=run_id, approver="human")
@@ -2618,6 +2656,8 @@ class SessionRunner:
         selected_option_id: str | None = None,
         fork_rulings: Mapping[str, str] | None = None,
         post_approve_action: PostApproveAction | None = None,
+        accept_risk: bool = False,
+        risk_reason: str = "",
     ) -> tuple[Literal["applied", "fenced"], SessionEnvelope | None]:
         """Deterministically push a Zeus/User ruling into a paused run with hash fencing."""
         if self.config.workflow_explicit and _yaml_workflow_path(self.config.workflow) is None:
@@ -2638,6 +2678,8 @@ class SessionRunner:
                     selected_option_id=selected_option_id,
                     fork_rulings=fork_rulings,
                     post_approve_action=post_approve_action,
+                    accept_risk=accept_risk,
+                    risk_reason=risk_reason,
                 )
 
         snapshot = extract_run_pause_snapshot(self.store, run_id)
@@ -2656,6 +2698,8 @@ class SessionRunner:
                 selected_option_id=selected_option_id,
                 fork_rulings=fork_rulings,
                 post_approve_action=post_approve_action,
+                accept_risk=accept_risk,
+                risk_reason=risk_reason,
             )
 
         is_clean_approval_gate = bool(
@@ -2664,6 +2708,7 @@ class SessionRunner:
             and (
                 snapshot.get("pause_kind") == "approval"
                 or not snapshot.get("unresolved_blockers")
+                or accept_risk
             )
         )
         if is_clean_approval_gate:
@@ -2689,7 +2734,52 @@ class SessionRunner:
                 effective_message = "approve"
         if not effective_message:
             return "fenced", None
-        envelope = self.reply(run_id=run_id, message=effective_message)
+        initial_snap = self.store.get_run(run_id)
+        initial_spec: GoalSpec | None = initial_snap.get("spec")
+        initial_spec_hash = initial_spec.content_hash if initial_spec is not None else ""
+        if (
+            snapshot.get("gate") == "spec"
+            and not accept_risk
+            and approve_gate is True
+            and effective_message.casefold() == "approve"
+            and initial_spec is not None
+            and initial_spec.unresolved_blockers()
+        ):
+            raise SpecBlockersUnresolvedError(
+                f"Cannot confirm spec with unresolved blockers: "
+                f"{', '.join(initial_spec.unresolved_blockers())}. "
+                "Resolve them via clarify or explicitly pass accept_risk=True with a reason.",
+                blockers=initial_spec.unresolved_blocker_items(),
+            )
+        effective_risk_reason = risk_reason.strip() or (
+            ruling_message.strip()
+            if accept_risk and ruling_message.strip().lower() != "approve"
+            else ""
+        )
+        if accept_risk and not effective_risk_reason:
+            effective_risk_reason = "用户一键确认按当前规格与默认假设推进"
+        envelope = self.reply(
+            run_id=run_id,
+            message=effective_message,
+            accept_risk=accept_risk,
+            risk_reason=effective_risk_reason,
+        )
+        if (
+            snapshot.get("gate") == "spec"
+            and not accept_risk
+            and envelope.status == SessionStatus.NEEDS_INPUT
+            and envelope.unresolved_blockers
+        ):
+            latest_spec: GoalSpec | None = self.store.get_run(run_id).get("spec")
+            if latest_spec is not None and (
+                not initial_spec_hash or latest_spec.content_hash == initial_spec_hash
+            ):
+                raise SpecBlockersUnresolvedError(
+                    envelope.message
+                    or f"Cannot confirm spec with unresolved blockers: "
+                    f"{', '.join(envelope.unresolved_blockers)}",
+                    blockers=latest_spec.unresolved_blocker_items(),
+                )
         return "applied", envelope
 
     def _apply_four_agent_spec_ruling(
@@ -2702,6 +2792,8 @@ class SessionRunner:
         selected_option_id: str | None,
         fork_rulings: Mapping[str, str] | None,
         post_approve_action: PostApproveAction | None,
+        accept_risk: bool = False,
+        risk_reason: str = "",
     ) -> tuple[Literal["applied", "fenced"], SessionEnvelope | None]:
         """Handle one-card Stage 1 four-agent GoalSpec ruling, revision, or promotion."""
         effective_action: PostApproveAction
@@ -2842,36 +2934,57 @@ class SessionRunner:
             return "fenced", None
 
         remaining_blockers = list(latest_spec.unresolved_blockers())
+        remaining_blocker_items = latest_spec.unresolved_blocker_items()
+        effective_risk_reason = ""
         if remaining_blockers:
-            if not initial_spec_hash or latest_spec.content_hash == initial_spec_hash:
-                blocker_ids = ", ".join(
-                    b.removeprefix("ambiguity:") for b in remaining_blockers
-                )
-                raise ValueError(
-                    f"仍有未裁决的阻断分歧（{blocker_ids}），请先为每个阻断分歧选择方案、"
-                    "填写自定义决定，或在底部补充明确裁决后再确认。"
-                    f" (unresolved blockers: {', '.join(remaining_blockers)})"
-                )
-            envelope = self._emit_pause(
-                run_id,
-                PauseKind.APPROVAL,
-                node=gate_node,
-                gate="spec",
-                reason="GoalSpec updated with new pending decisions; awaiting user ruling.",
+            blocker_ids = ", ".join(
+                b.removeprefix("ambiguity:") for b in remaining_blockers
             )
-            return "applied", envelope
+            if accept_risk:
+                effective_risk_reason = (
+                    risk_reason.strip()
+                    or clean_msg
+                    or f"用户一键确认按当前规格与默认假设推进（跳过未决分歧：{blocker_ids}）"
+                )
+            elif not initial_spec_hash or latest_spec.content_hash == initial_spec_hash:
+                raise SpecBlockersUnresolvedError(
+                    f"仍有未裁决的阻断分歧（{blocker_ids}），请先补答或明确选择按当前规格与默认假设直接开跑。"
+                    f" (unresolved blockers: {', '.join(remaining_blockers)})",
+                    blockers=remaining_blocker_items,
+                )
+            else:
+                envelope = self._emit_pause(
+                    run_id,
+                    PauseKind.APPROVAL,
+                    node=gate_node,
+                    gate="spec",
+                    reason="GoalSpec updated with new pending decisions; awaiting user ruling.",
+                )
+                return "applied", envelope
 
         if effective_action == "handoff_hermes":
-            envelope = self.reply(run_id=run_id, message="approve")
+            envelope = self.reply(
+                run_id=run_id,
+                message="approve",
+                accept_risk=accept_risk,
+                risk_reason=effective_risk_reason,
+            )
             if (
                 envelope.status == SessionStatus.NEEDS_INPUT
                 and envelope.unresolved_blockers
                 and (not initial_spec_hash or latest_spec.content_hash == initial_spec_hash)
             ):
-                raise ValueError(
+                refreshed_spec = self.store.get_run(run_id).get("spec")
+                refreshed_items = (
+                    refreshed_spec.unresolved_blocker_items()
+                    if refreshed_spec is not None
+                    else remaining_blocker_items
+                )
+                raise SpecBlockersUnresolvedError(
                     envelope.message
                     or f"Cannot confirm spec with unresolved blockers: "
-                    f"{', '.join(envelope.unresolved_blockers)}"
+                    f"{', '.join(envelope.unresolved_blockers)}",
+                    blockers=refreshed_items,
                 )
             return "applied", envelope
 
@@ -2881,6 +2994,8 @@ class SessionRunner:
                 run_id,
                 "spec",
                 expected_revision=int(latest_snap["state_revision"]),
+                accept_risk=accept_risk,
+                reason=effective_risk_reason,
             )
         except ConcurrencyConflictError:
             return "fenced", None
