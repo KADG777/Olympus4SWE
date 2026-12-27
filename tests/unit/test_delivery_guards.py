@@ -16,7 +16,9 @@ from olympus.core.contracts import (
     DesignSpec,
     GoalSpec,
     RequirementItem,
+    RunStatus,
     TaskPlan,
+    TaskStatus,
 )
 from olympus.core.control import RunControl
 from olympus.core.dag import PlanValidationError, delivery_coverage_issues, validate_plan
@@ -27,6 +29,7 @@ from olympus.providers.base import LLMResponse, MockLLMProvider
 from olympus.stages.align import AlignStage
 from olympus.stages.orchestrate import OrchestrateStage
 from olympus.stages.technology_stack import technology_stack_check
+from olympus.stages.verify_product import verify_product_delivery
 
 
 def _product() -> tuple[GoalSpec, DesignSpec, TaskPlan]:
@@ -68,6 +71,8 @@ def test_missing_criterion_cannot_be_hidden_by_equal_totals() -> None:
     spec, _, plan = _product()
     assert not validate_plan(plan, spec)
     assert not delivery_coverage_issues(plan, spec)
+    stale = plan.model_copy(update={"spec_hash": "stale"})
+    assert any("spec_hash" in issue for issue in delivery_coverage_issues(stale, spec))
     for replacement, problem in [
         (plan.delivery_checks[0], "Duplicate"),
         (plan.delivery_checks[-1].model_copy(update={"criterion_index": 4}), "unknown"),
@@ -121,6 +126,35 @@ def test_preflight_blocks_approval_and_legacy_resume_before_leasing(
     assert not any(e.event_type == "task.leased" for e in store.list_events(rid))
 
 
+@pytest.mark.parametrize(("workflow", "count", "expected"), [
+    ("repo_fast_patch", 1, RunStatus.COMPLETED),
+    ("full_sdlc_tdd", 24, RunStatus.AWAITING_HUMAN),
+    ("full_sdlc_tdd_review", 24, RunStatus.AWAITING_HUMAN),
+])
+def test_dispatch_matches_approval_and_rechecks_guards_after_acceptance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workflow: str, count: int, expected: RunStatus,
+) -> None:
+    spec, _, plan = _product()
+    plan = plan.model_copy(update={
+        "design_id": None, "design_hash": None, "delivery_checks": plan.delivery_checks[:count],
+        "tasks": [plan.tasks[0].model_copy(update={"status": TaskStatus.ACCEPTED})],
+    })
+    store = RunStore(tmp_path / "test.db")
+    rid = store.create_run(title="resume", workflow_name=workflow)
+    store.save_spec(rid, spec)
+    provider = MockLLMProvider()
+    AlignStage(store=store, provider=provider, workspace_root=tmp_path).confirm_spec(run_id=rid)
+    store.save_plan(rid, plan)
+    RunControl(store).approve_plan(rid)
+    stage = OrchestrateStage(store=store, provider=provider, workspace_root=tmp_path)
+    assert stage._delivery_guards_ok(
+        run_id=rid, spec=spec, plan=plan, snap=store.get_run(rid),
+    )
+    # Simulate a guard invalidated between preflight and final verification.
+    monkeypatch.setattr(stage, "_delivery_guards_ok", lambda **_: False)
+    assert stage.run_execution(run_id=rid)["status"] == expected
+
+
 def test_planner_can_correct_missing_key_before_approval(tmp_path: Path) -> None:
     spec, _, plan = _product()
     store = RunStore(tmp_path / "test.db")
@@ -170,10 +204,12 @@ def test_only_explicit_default_dependencies_and_entries_count(tmp_path: Path) ->
     assert check()["status"] == "unverified"
     (tmp_path / "server.js").write_text("import express from 'express'\nexpress().listen(80)")
     pkg["engines"]["node"] = "20.x"
-    assert "expected Node.js 24" in check()["detail"]
+    result = check()
+    assert result["status"] == "failed" and "expected Node.js 24" in result["detail"]
     pkg["engines"]["node"] = "24.x"
     pkg["dependencies"]["vue"] = "^2.7.0"
-    assert "found major 2" in check()["detail"]
+    result = check()
+    assert result["status"] == "failed" and "found major 2" in result["detail"]
     pkg["dependencies"]["vue"] = "^3.5.22"
     pkg["scripts"]["build"] = "node fallback.js"
     (tmp_path / "fallback.js").write_text("// import vite from 'vite'\nimport('vite')")
@@ -196,6 +232,9 @@ def test_lockfile_and_unsafe_or_stale_evidence(tmp_path: Path) -> None:
     lock.write_text(json.dumps({"packages": {"": {}}}))
     assert check()["status"] == "failed"
     lock.write_text("{")
+    assert check()["status"] == "unverified"
+    lock.unlink()
+    lock.symlink_to(tmp_path / "absent")
     assert check()["status"] == "unverified"
     lock.unlink()
     lock.symlink_to(tmp_path / "package.json")
@@ -233,3 +272,117 @@ def test_runtime_requires_a_direct_dependency_and_checks_locked_major(tmp_path: 
     }}))
     result = technology_stack_check(tmp_path, design, plan, entrypoint="npm start")
     assert result["status"] == "failed" and "expected vue 3" in result["detail"]
+
+    lock = tmp_path / "package-lock.json"
+    data = json.loads(lock.read_text())
+    data["packages"]["node_modules/vue"]["version"] = "3.5.22"
+    data["packages"]["node_modules/express"]["dev"] = True
+    lock.write_text(json.dumps(data))
+    result = technology_stack_check(tmp_path, design, plan, entrypoint="npm start")
+    assert result["status"] == "failed" and "express is dev-only" in result["detail"]
+
+
+def test_extensionless_react_directory_import(tmp_path: Path) -> None:
+    _, design, plan = _product()
+    design = design.model_copy(update={"architecture_summary": "Use React 19."})
+    plan = plan.model_copy(update={
+        "design_hash": design.content_hash,
+        "tasks": [plan.tasks[0].model_copy(update={"objective": "Render the UI"})],
+    })
+    (tmp_path / "package.json").write_text('{"dependencies":{"react":"^19.0.0"}}')
+    (tmp_path / "index.html").write_text('<script type="module" src="/main.jsx"></script>')
+    (tmp_path / "main.jsx").write_text("import App from './App'")
+    (tmp_path / "App").mkdir()
+    (tmp_path / "App" / "index.tsx").write_text("import React from 'react'")
+    assert technology_stack_check(tmp_path, design, plan, entrypoint=None)["status"] == "passed"
+
+
+def test_entry_imports_stay_inside_delivery(tmp_path: Path) -> None:
+    _, design, plan = _product()
+    root = tmp_path / "delivery"
+    root.mkdir()
+    (root / "package.json").write_text(json.dumps(_node_app(root)))
+    (root / "main.ts").write_text("import App from './views/App'")
+    (root / "views").mkdir()
+    app = root / "views" / "App.tsx"
+    app.write_text("import '../shared/page.jsx'")
+    (root / "shared").mkdir()
+    (root / "shared" / "page.jsx").write_text("import {createApp} from 'vue'")
+
+    def status():
+        return technology_stack_check(root, design, plan, entrypoint="npm start")["status"]
+
+    assert status() == "passed"
+    (root / "views" / "App.vue").write_text("<script setup>import Vue from 'vue'</script>")
+    assert status() == "unverified"  # Ambiguous .tsx and .vue resolutions.
+    (root / "main.ts").write_text("import App from './views/App.vue'")
+    assert status() == "passed"
+    (root / "main.ts").write_text("import App from './views/App.tsx'")
+    outside = tmp_path / "outside.js"
+    outside.write_text("import {createApp} from 'vue'")
+    app.write_text("import '../../outside.js'")
+    assert status() == "unverified"
+    app.write_text("import '../redirect'")
+    (root / "redirect.js").symlink_to(outside)
+    assert status() == "unverified"
+
+
+@pytest.mark.parametrize(("summary", "expected"), [
+    ("使用 Express 和 Vue 3（无需 Redis）", "failed"),
+    ("Use Express and Vue 3 (no Redis)", "failed"),
+    ("Use Express and Vue 3 without Redis", "failed"),
+    ("Use badges to express status and react to changes.", "skipped"),
+    ("Express (optional) or native HTTP.", "skipped"),
+    ("Use Vue 3 (or React).", "skipped"),
+])
+def test_qualifiers_and_english_verbs(tmp_path: Path, summary: str, expected: str) -> None:
+    _, design, plan = _product()
+    design = design.model_copy(update={"architecture_summary": summary})
+    plan = plan.model_copy(update={
+        "design_hash": design.content_hash,
+        "tasks": [plan.tasks[0].model_copy(update={"objective": "Render the UI"})],
+    })
+    (tmp_path / "package.json").write_text("{}")
+    result = technology_stack_check(tmp_path, design, plan, entrypoint=None)
+    assert result["status"] == expected
+    if expected == "failed":
+        assert "vue missing" in result["detail"] and "express missing" in result["detail"]
+
+
+def test_healthy_rest_api_cannot_hide_a_missing_express_dependency(tmp_path: Path) -> None:
+    spec, design, plan = _product()
+    spec = spec.model_copy(update={"deliverable_kind": DeliverableKind.REST_API})
+    design = design.model_copy(update={
+        "spec_hash": spec.content_hash, "architecture_summary": "Use Express for the REST API.",
+    })
+    plan = plan.model_copy(update={
+        "spec_hash": spec.content_hash, "design_hash": design.content_hash, "delivery_checks": [],
+        "tasks": [plan.tasks[0].model_copy(update={"objective": "Serve the API"})],
+    })
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    overlay = tmp_path / "run" / "accepted_overlay"
+    overlay.mkdir(parents=True)
+    (overlay / "package.json").write_text("{}")
+    (overlay / "app.py").write_text("""
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(b'{"status":"ok"}')
+
+ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
+""")
+    result = verify_product_delivery(
+        spec=spec, plan=plan, design=design, workspace_root=repo, overlay_dir=overlay,
+        run_dir=overlay.parent, sandbox_root=tmp_path / "sandboxes", boot_timeout_seconds=8,
+    )
+    checks = {check["name"]: check for check in result.checks}
+    for boot in (1, 2):
+        assert checks[f"primary-surface-{boot}"]["status"] == "passed"
+    assert not result.passed and checks["technology_stack"]["status"] == "failed"
+    assert "express missing" in checks["technology_stack"]["detail"]

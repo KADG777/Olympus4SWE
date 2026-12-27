@@ -3689,9 +3689,7 @@ class OrchestrateStage:
             # Recheck persisted approvals and resumes against the exact dispatch snapshot.
             # No worker, lease, or budget should be acquired for an incomplete plan.
             issues = delivery_coverage_issues(
-                plan, snap["spec"], required=requires_delivery_checks(snap) or (
-                    snap["mode"] == RunMode.EXECUTION and bool(plan.delivery_checks)
-                ),
+                plan, snap["spec"], required=requires_delivery_checks(snap)
             )
             if issues:
                 raise PlanValidationError(issues)

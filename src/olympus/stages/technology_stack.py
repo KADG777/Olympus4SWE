@@ -25,6 +25,13 @@ _UNCERTAIN = re.compile(
 _USE = re.compile(
     r"使用|采用|基于|通过|技术栈|\b(?:use[sd]?|using|via|with|stack)\b", re.I | re.ASCII
 )
+_AS_PACKAGE = re.compile(rf"(?:{_USE.pattern}|[、+])[\s:：]*$", _USE.flags)
+_EXCLUSION = re.compile(
+    r"[（(]\s*(?:无需|不用|不使用|不依赖|\b(?:no|without|avoid)\b)\s*"
+    r"(?!longer\b)[\w.-][^（）()\n]*[）)]", re.I,
+)
+_CLAUSE = re.compile(r"[。；;，\n]|\.\s+|,\s+(?=no\b|without\b|not\b)|(?=\bwithout\s+|无需)", re.I)
+_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue")
 _IMPORT = re.compile(
     r"""(?m)^[ \t]*(?:import\s+(?!type\b)(?:[^;'"\n]+\s+from\s*)?|"""
     r"""(?:(?:const|let|var)\s+[^=\n]+=\s*)?require\(\s*)['"]([^'"\n]+)['"]"""
@@ -39,7 +46,8 @@ def _expected(design: DesignSpec, plan: TaskPlan) -> dict[str, str | None]:
     texts = [design.architecture_summary]
     texts.extend(t.objective for t in plan.tasks if t.kind == TaskKind.IMPLEMENT)
     for index, text in enumerate(texts):
-        for clause in re.split(r"[。；;，\n]|\.\s+", text):
+        # "(no Redis)" is independent. "(optional)" and "(or React)" qualify the choice.
+        for clause in _CLAUSE.split(_EXCLUSION.sub(" ", text)):
             if _UNCERTAIN.search(clause):
                 continue
             if index and not _USE.search(clause):
@@ -48,8 +56,8 @@ def _expected(design: DesignSpec, plan: TaskPlan) -> dict[str, str | None]:
                 name = match["name"].lower().removesuffix(".js")
                 if name == "node" and not match["major"]:
                     continue
-                if name in ("react", "express") and match["name"].islower() and not (
-                    _USE.search(clause) or match["major"]
+                if name in ("react", "express") and match["name"] == name and not (
+                    _AS_PACKAGE.search(clause[:match.start()]) or match["major"]
                 ):
                     continue  # Common English verbs.
                 if not choices.get(name):
@@ -57,16 +65,27 @@ def _expected(design: DesignSpec, plan: TaskPlan) -> dict[str, str | None]:
     return choices
 
 
-def _read(root: Path, name: str, *, limit: int = 256 * 1024) -> str:
-    """Read only bounded regular files below the snapshot, never following symlinks."""
+def _checked_path(root: Path, name: str | Path) -> Path:
+    """Normalize relative imports one segment at a time without following links."""
     rel = Path(name)
-    if rel.anchor or ".." in rel.parts:
+    if rel.anchor:
         raise ValueError("invalid relative path")
     path = root
     for part in rel.parts:
+        if part == "..":
+            if path == root:
+                raise ValueError("import escapes delivery")
+            path = path.parent
+            continue
         path /= part
-        if path.is_symlink():
+        if path.is_symlink() or path.is_junction():
             raise ValueError("symlink")
+    return path
+
+
+def _read(root: Path, name: str, *, limit: int = 256 * 1024) -> str:
+    """Read only bounded regular files below the snapshot, never following symlinks."""
+    path = _checked_path(root, name)
     if not path.is_file():
         return ""
     with path.open("rb") as stream:
@@ -82,22 +101,36 @@ def _object(value: Any) -> dict[str, Any]:
     return value
 
 
+def _module(root: Path, name: str) -> str | None:
+    base = _checked_path(root, name).relative_to(root)
+    if base.suffix:
+        return base.as_posix() if base.suffix in _EXTENSIONS else None
+    # Do not guess between competing resolutions in different bundlers.
+    matches = [
+        stem.with_suffix(ext)
+        for stem in (base, base / "index") if stem.name
+        for ext in _EXTENSIONS if _checked_path(root, stem.with_suffix(ext)).is_file()
+    ]
+    return matches[0].as_posix() if len(matches) == 1 else None
+
+
 def _entry_imports(root: Path, script: str) -> set[str]:
     """Trace a small, static import graph. Dynamic imports alone cannot prove default use."""
     pending = [script]
     seen: set[str] = set()
     imports: set[str] = set()
     while pending and len(seen) < 24:
-        current = pending.pop()
-        if current in seen:
+        current = _module(root, pending.pop())
+        if current is None or current in seen:
             continue
         seen.add(current)
         source = re.sub(r"/\*.*?\*/", "", _read(root, current), flags=re.S)
+        if current.endswith(".vue"):
+            source = "\n".join(re.findall(r"<script\b[^>]*>(.*?)</script>", source, re.S))
         for ref in _IMPORT.findall(source):
-            if ref.startswith("./") and len(pending) < 24:
-                child = Path(current).parent / ref
-                if child.suffix in {".ts", ".js", ".mjs", ".cjs", ".mts", ".cts"}:
-                    pending.append(child.as_posix())
+            if ref.startswith(("./", "../")):
+                if len(pending) + len(seen) < 24:
+                    pending.append((Path(current).parent / ref).as_posix())
             else:
                 imports.add(ref.split("/", 1)[0])
     return imports
@@ -139,7 +172,7 @@ def _manifest_evidence(
     scripts = _object(manifest.get("scripts", {}))
     locked = None
     for filename in ("npm-shrinkwrap.json", "package-lock.json"):
-        if (root / filename).exists():
+        if _checked_path(root, filename).exists():
             lock = _object(json.loads(_read(root, filename, limit=4 * 1024 * 1024)))
             locked = _object(lock.get("packages"))
             break
@@ -168,7 +201,10 @@ def _manifest_evidence(
             if not package:
                 failures.append(f"{name} absent from {filename}")
                 continue
-            versions.append(str(_object(package).get("version", "")))
+            entry = _object(package)
+            if name == "express" and entry.get("dev") is True:
+                failures.append(f"express is dev-only in {filename}")
+            versions.append(str(entry.get("version", "")))
         if major:
             for version in versions:
                 pin = _PIN.fullmatch(version)
