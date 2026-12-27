@@ -3274,10 +3274,12 @@ def test_minimal_bwrap_mount_args_mounts_node_toolchain_prefixes_without_exposin
                 return False
             cur = cur.parent
 
+    from olympus.tools import aci as aci_mod
+
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
     monkeypatch.setattr(hillclimb_mod, "_UNTRUSTED_PATH_PREFIXES", (isolated_tmp,))
     monkeypatch.setattr(tempfile_mod, "gettempdir", lambda: str(isolated_tmp))
-    monkeypatch.setattr(hillclimb_mod, "_has_world_writable_ancestor", _hermetic_ww_check)
+    monkeypatch.setattr(aci_mod, "_has_world_writable_ancestor", _hermetic_ww_check)
 
     mount_args = hillclimb_mod._minimal_bwrap_mount_args(
         ["npm", "--version"],
@@ -3383,3 +3385,202 @@ def test_hillclimb_bwrap_executes_node_and_npm_without_mounting_home(
         assert str(Path.home().resolve()) not in ro_binds
         assert str(Path.home() / ".ssh") not in ro_binds
         assert str(Path.home() / ".olympus") not in ro_binds
+
+
+def test_hillclimb_rejects_host_root_symlink_and_injects_shim_env_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 regression: block escaping symlinks into host_root & inject shim manager roots."""
+    import olympus.stages.hillclimb as hillclimb_mod
+    from olympus.tools.aci import toolchain_env_overrides
+
+    fake_home = tmp_path / "home"
+    local_bin = fake_home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    host_repo = tmp_path / "host_repo"
+    host_bin = host_repo / "bin"
+    host_bin.mkdir(parents=True)
+    leak_target = host_bin / "leak_tool"
+    leak_target.write_text("#!/bin/sh\necho LEAK\n", encoding="utf-8")
+    leak_target.chmod(0o755)
+    leak_link = local_bin / "leak_tool"
+    leak_link.symlink_to(leak_target)
+
+    sandbox_wt = tmp_path / "sandbox_wt"
+    sandbox_wt.mkdir()
+    metric_tmp = tmp_path / "metric_tmp"
+    metric_tmp.mkdir()
+
+    # 1. _minimal_bwrap_mount_args must NEVER ro-bind host_repo via escaping symlink
+    mount_args = hillclimb_mod._minimal_bwrap_mount_args(
+        [str(leak_link)],
+        cwd_resolved=sandbox_wt.resolve(),
+        metric_tmp=metric_tmp.resolve(),
+        host_root=host_repo.resolve(),
+        trusted_bin_dirs=[local_bin],
+    )
+    ro_binds = {
+        mount_args[i + 1]
+        for i in range(len(mount_args) - 2)
+        if mount_args[i] == "--ro-bind"
+    }
+    assert str(host_repo.resolve()) not in ro_binds
+    assert str(host_bin.resolve()) not in ro_binds
+
+    # 2. _resolve_trusted_executable rejects symlink targeting host_repo (abs & bare)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(hillclimb_mod, "_trusted_bin_dirs", lambda **_: [local_bin])
+    for token in (str(leak_link), "leak_tool"):
+        resolved, err = hillclimb_mod._resolve_trusted_executable(
+            token, host_root=host_repo, sandbox_root=sandbox_wt
+        )
+        assert resolved is None and err is not None, (token, resolved, err)
+
+    # 3. toolchain_env_overrides injects verified shim roots without exposing $HOME
+    import tempfile as tempfile_mod
+
+    from olympus.tools import aci as aci_mod
+
+    isolated_tmp = (tmp_path / "isolated_tmp").resolve()
+    isolated_tmp.mkdir(parents=True, exist_ok=True)
+    tmp_root_res = tmp_path.resolve()
+
+    def _hermetic_ww_check(path: Path) -> bool:
+        cur = path
+        while True:
+            try:
+                mode = cur.stat().st_mode
+            except OSError:
+                return True
+            if mode & 0o002:
+                return True
+            if cur == tmp_root_res or cur.parent == cur:
+                return False
+            cur = cur.parent
+
+    monkeypatch.setattr(aci_mod, "_UNTRUSTED_BIN_PREFIXES", (isolated_tmp,))
+    monkeypatch.setattr(tempfile_mod, "gettempdir", lambda: str(isolated_tmp))
+    monkeypatch.setattr(aci_mod, "_has_world_writable_ancestor", _hermetic_ww_check)
+
+    volta_bin = fake_home / ".volta" / "bin"
+    asdf_shims = fake_home / ".asdf" / "shims"
+    nodenv_shims = fake_home / ".nodenv" / "shims"
+    mise_shims = fake_home / ".local" / "share" / "mise" / "shims"
+    for d in (volta_bin, asdf_shims, nodenv_shims, mise_shims):
+        d.mkdir(parents=True)
+    overrides = toolchain_env_overrides(
+        [volta_bin, asdf_shims, nodenv_shims, mise_shims],
+        cache_root=metric_tmp,
+    )
+    assert overrides["VOLTA_HOME"] == str((fake_home / ".volta").resolve())
+    assert overrides["ASDF_DIR"] == str((fake_home / ".asdf").resolve())
+    assert overrides["ASDF_DATA_DIR"] == str((fake_home / ".asdf").resolve())
+    assert overrides["NODENV_ROOT"] == str((fake_home / ".nodenv").resolve())
+    assert overrides["MISE_DATA_DIR"] == str((fake_home / ".local" / "share" / "mise").resolve())
+    assert overrides["MISE_CACHE_DIR"] == str(metric_tmp / "mise_cache")
+    assert "HOME" not in overrides
+
+
+def test_hillclimb_rejects_sandbox_symlink_to_sys_executable_and_node_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #575 P0/P1: reject sandbox symlink -> sys.executable and block Node CLI flags."""
+    import olympus.stages.hillclimb as hillclimb_mod
+
+    host_repo = (tmp_path / "host_repo").resolve()
+    sandbox_wt = (tmp_path / "sandbox_wt").resolve()
+    host_repo.mkdir()
+    sandbox_wt.mkdir()
+
+    # 1. Symlink inside sandbox_root pointing to sys.executable MUST be rejected
+    #    (CPython locates pyvenv.cfg relative to unresolved argv[0]).
+    fake_venv_bin = sandbox_wt / "fake_venv" / "bin"
+    fake_venv_bin.mkdir(parents=True)
+    (sandbox_wt / "fake_venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    sandbox_python = fake_venv_bin / "python"
+    sandbox_python.symlink_to(Path(sys.executable))
+
+    resolved, err = hillclimb_mod._resolve_trusted_executable(
+        str(sandbox_python), host_root=host_repo, sandbox_root=sandbox_wt
+    )
+    assert resolved is None and err is not None
+
+    # Symlink inside host_root pointing to sys.executable MUST also be rejected.
+    host_fake_bin = host_repo / "fake_venv" / "bin"
+    host_fake_bin.mkdir(parents=True)
+    host_python = host_fake_bin / "python"
+    host_python.symlink_to(Path(sys.executable))
+    resolved_host, err_host = hillclimb_mod._resolve_trusted_executable(
+        str(host_python), host_root=host_repo, sandbox_root=sandbox_wt
+    )
+    assert resolved_host is None and err_host is not None
+
+    # Exact sys.executable and its resolved target remain accepted.
+    for exact_py in (str(Path(sys.executable)), str(Path(sys.executable).resolve())):
+        ok_exe, ok_err = hillclimb_mod._resolve_trusted_executable(
+            exact_py, host_root=host_repo, sandbox_root=sandbox_wt
+        )
+        assert ok_err is None and ok_exe == exact_py
+
+    # 2. All Issue #575 Node flags (standalone, =value, uppercase, underscore, -c/-r/data:)
+    #    are rejected by hillclimb._parse_safe_argv.
+    fake_bin = (tmp_path / "trusted_node_bin").resolve()
+    fake_bin.mkdir()
+    fake_node = fake_bin / "node"
+    fake_node.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_node.chmod(0o755)
+    monkeypatch.setattr(hillclimb_mod, "_trusted_bin_dirs", lambda **_: [fake_bin])
+    monkeypatch.setattr(hillclimb_mod._aci, "_has_world_writable_ancestor", lambda _p: False)
+    monkeypatch.setattr(hillclimb_mod, "_UNTRUSTED_PATH_PREFIXES", ())
+    monkeypatch.setattr(
+        hillclimb_mod.tempfile,
+        "gettempdir",
+        lambda: str(tmp_path / "nonexistent_tmp"),
+    )
+
+    forbidden_flags = [
+        "--check",
+        "--run",
+        "--test-global-setup",
+        "--test-rerun-failures",
+        "--redirect-warnings",
+        "--cpu-prof",
+        "--cpu-prof-dir",
+        "--cpu-prof-name",
+        "--heap-prof",
+        "--heap-prof-dir",
+        "--heap-prof-name",
+        "--prof",
+        "--diagnostic-dir",
+        "--report-dir",
+        "--report-directory",
+        "--report-filename",
+        "--watch",
+        "--watch-path",
+        "--inspect",
+        "--inspect-brk",
+        "--inspect-wait",
+    ]
+    for flag in forbidden_flags:
+        for cmd in (
+            f"node --test {flag} t.test.mjs",
+            f"node --test {flag}=out t.test.mjs",
+            f"node --test {flag.upper()}=out t.test.mjs",
+            f"node --test --{flag[2:].replace('-', '_')} t.test.mjs",
+        ):
+            argv, parse_err = hillclimb_mod._parse_safe_argv(
+                cmd, host_root=host_repo, sandbox_root=sandbox_wt
+            )
+            assert argv is None and parse_err is not None, f"Should have rejected: {cmd}"
+
+    for cmd in (
+        "node --test -c t.test.mjs",
+        "node --test -kc t.test.mjs",
+        "node --test -r ./evil.js t.test.mjs",
+        "node --test -kr t.test.mjs",
+        "node --test --import=data:text/javascript,process.exit(1)",
+    ):
+        argv, parse_err = hillclimb_mod._parse_safe_argv(
+            cmd, host_root=host_repo, sandbox_root=sandbox_wt
+        )
+        assert argv is None and parse_err is not None, f"Should have rejected: {cmd}"
