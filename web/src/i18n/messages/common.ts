@@ -18,8 +18,29 @@ export const EN: Record<string, string> = {
   "{message}。下一步：{nextStep}。": "{message}. Next step: {nextStep}.",
 
   // workflows
+  "Hermes 自由编排": "Hermes Orchestration",
+  "Hermes 编排执行中": "Hermes orchestrating",
+  "Hermes 编排已中断（已取消）": "Hermes interrupted (cancelled)",
+  "Hermes 编排已中断（已取消 · {reason}）": "Hermes interrupted (cancelled · {reason})",
+  "Hermes 编排已中断（执行失败）": "Hermes interrupted (failed)",
+  "Hermes 编排已中断（失败 · {reason}）": "Hermes interrupted (failed · {reason})",
   "产品蓝图": "Product Blueprint",
   "全流程 TDD": "Full SDLC (TDD)",
+  "完整需求评审": "Full requirements review",
+  "多维评审完成后可批准": "Approval requires a completed review",
+  "全流程 TDD · 完整需求评审": "Full SDLC (TDD) · Full requirements review",
+  "full_sdlc_tdd_review · 完整需求评审与全流程研发":
+    "full_sdlc_tdd_review · Full requirements review and delivery",
+  "先对齐需求并完成四智能体评审，人工确认后继续开发与验收":
+    "Align requirements and run a four-agent review before human approval, development and verification",
+  "四个智能体拆解需求、独立分析、交叉评审并汇总。需求、架构和计划分别由人工确认，再进入执行与验收。":
+    "Four agents break down the brief, investigate, debate and synthesize. Approve the requirements, design and plan before implementation and verification.",
+  "即使已有完整规格，也先对齐需求，再由四个智能体评审。会增加模型用量和等待时间。":
+    "Always align requirements and run a four-agent review, even for a complete spec. This uses more model calls and takes longer.",
+  "已启用完整需求评审，评审结束后等待你确认需求。":
+    "Full review is on. You will be asked to approve the reviewed requirements.",
+  "已选择完整需求评审，详细需求也会先对齐并接受多维评审。":
+    "Full review is selected. Even a detailed brief goes through alignment and multi-agent review.",
   "快速补丁": "Fast Patch",
   "product_blueprint · 产品蓝图（仅规划，不写代码）":
     "product_blueprint · Product blueprint (plan only, writes no code)",
@@ -124,6 +145,8 @@ export const EN: Record<string, string> = {
   "待验收": "Verifying",
   "阻塞": "Blocked",
   "失败": "Failed",
+  "超时": "Timed out",
+  "排队中": "Queued",
   "已暂停": "Paused",
   "就绪": "Ready",
   "已取消": "Cancelled",

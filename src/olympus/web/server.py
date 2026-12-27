@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import uvicorn
 from fastapi import Body, FastAPI, Request
@@ -36,10 +36,20 @@ from olympus.harness.catalog import (
     load_role_model_defaults,
     save_role_model_defaults,
 )
+from olympus.session.attachments import (
+    MAX_ATTACHMENT_BYTES,
+    MULTIPART_OVERHEAD_BYTES,
+    AttachmentNotFoundError,
+    AttachmentTooLargeError,
+    AttachmentValidationError,
+    parse_multipart_first_file,
+)
 from olympus.stages.align import has_pending_resynthesis
 from olympus.web.demos import list_benchmark_presets, materialize_benchmark_demo, seed_demo_runs
 from olympus.web.projection import (
+    FederatedWorkspaceIndex,
     build_board_payload,
+    build_federated_workspace_index,
     build_run_projection,
     build_workspace_counts,
     read_recorded_attempt,
@@ -76,6 +86,8 @@ from olympus.web.schemas import (
 )
 from olympus.web.supervisor import RunSupervisor
 from olympus.web.zeus_schemas import (
+    ArchiveProjectRequest,
+    CancelZeusTurnRequest,
     CreateZeusThreadRequest,
     EscalationListResponse,
     EscalationOverrideResponse,
@@ -88,14 +100,17 @@ from olympus.web.zeus_schemas import (
     NyxSearchRequest,
     NyxSearchResponse,
     OverrideEscalationRequest,
+    RenameProjectRequest,
     ResolveEscalationRequest,
     SendZeusMessageRequest,
+    SteerZeusThreadRequest,
     UpdateNyxProjectRequest,
     UpdateProfileRequest,
     UpdateProjectAliasesRequest,
     UpdateZeusRuntimeConfigRequest,
     UpdateZeusThreadRequest,
     UpsertNyxLessonRequest,
+    ZeusAttachmentUploadResponse,
     ZeusDigestListResponse,
     ZeusDigestResponse,
     ZeusEngineStatusResponse,
@@ -104,6 +119,7 @@ from olympus.web.zeus_schemas import (
     ZeusProjectMessagesResponse,
     ZeusProjectResponse,
     ZeusRuntimeConfigResponse,
+    ZeusSteerResponse,
     ZeusStreamSnapshot,
     ZeusThreadDetailResponse,
     ZeusThreadListResponse,
@@ -325,6 +341,86 @@ class _ResolvedRunContext:
     is_root: bool
 
 
+@dataclass(frozen=True)
+class _FederatedProjectSource:
+    """Discovered project-scoped ``olympus.db`` eligible for read federation."""
+
+    db_path: Path
+    state_dir: Path
+    project_root: str | None = None
+    fallback_workspace: dict[str, Any] | None = None
+
+
+def _probe_readonly_board_state(db_path: Path) -> tuple[tuple[Any, ...], tuple[str, ...]]:
+    """Read lightweight board fingerprint and active worktree paths without write locks."""
+    try:
+        with contextlib.closing(open_sqlite_readonly(db_path)) as conn:
+            run_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(MAX(rowid), 0) AS max_rowid,
+                       COALESCE(SUM(state_revision), 0) AS rev_sum,
+                       COALESCE(MAX(updated_at), '') AS max_updated
+                FROM runs
+                """
+            ).fetchone()
+            ev_row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS max_rowid FROM events"
+            ).fetchone()
+            ap_row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS max_rowid FROM approvals"
+            ).fetchone()
+            ws_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(MAX(rowid), 0) AS max_rowid,
+                       COALESCE(MAX(updated_at), '') AS max_updated
+                FROM workspaces
+                """
+            ).fetchone()
+            plan_rows = conn.execute(
+                "SELECT plan_json FROM runs WHERE status != 'cancelled' AND plan_json IS NOT NULL"
+            ).fetchall()
+    except sqlite3.Error:
+        try:
+            st = db_path.stat()
+            return (("stat", st.st_mtime_ns, st.st_size), ())
+        except OSError:
+            return (("missing",), ())
+
+    worktrees: list[str] = []
+    seen_wt: set[str] = set()
+    for plan_row in plan_rows:
+        try:
+            data = json.loads(plan_row["plan_json"])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for task in data.get("tasks") or ():
+            if not isinstance(task, dict):
+                continue
+            raw = task.get("worktree_path")
+            if isinstance(raw, str) and raw.strip() and raw not in seen_wt:
+                seen_wt.add(raw)
+                worktrees.append(raw)
+
+    fingerprint = (
+        int(run_row["cnt"]),
+        int(run_row["max_rowid"]),
+        int(run_row["rev_sum"]),
+        str(run_row["max_updated"]),
+        int(ev_row["cnt"]),
+        int(ev_row["max_rowid"]),
+        int(ap_row["cnt"]),
+        int(ap_row["max_rowid"]),
+        int(ws_row["cnt"]),
+        int(ws_row["max_rowid"]),
+        str(ws_row["max_updated"]),
+    )
+    return fingerprint, tuple(worktrees)
+
+
 class AriadneApp:
     """Pure-Python request dispatcher backing the Ariadne HTTP/SSE console."""
 
@@ -400,12 +496,61 @@ class AriadneApp:
         self.default_workspace_id = str(workspace["workspace_id"])
         return workspace
 
-    def list_workspaces_payload(self) -> dict[str, Any]:
-        counts = build_workspace_counts(self.store)
-        workspaces = [
-            {**workspace, **counts.get(str(workspace["workspace_id"]), {})}
-            for workspace in self.store.list_workspaces()
-        ]
+    def _archived_project_keys(self) -> tuple[set[str], set[str]]:
+        archived_ids: set[str] = set()
+        archived_roots: set[str] = set()
+        global_db = self.olympus_home / "global.db"
+        if not global_db.is_file():
+            return archived_ids, archived_roots
+        try:
+            with contextlib.closing(open_sqlite_readonly(global_db)) as conn:
+                rows = conn.execute(
+                    "SELECT project_id, root_path FROM projects WHERE status = 'archived'"
+                ).fetchall()
+        except sqlite3.Error:
+            return archived_ids, archived_roots
+        for row in rows:
+            pid = str(row["project_id"] or "").strip()
+            if pid:
+                archived_ids.add(pid)
+            raw_root = str(row["root_path"] or "").strip()
+            if raw_root:
+                with contextlib.suppress(OSError):
+                    archived_roots.add(str(Path(raw_root).expanduser().resolve()))
+                archived_roots.add(raw_root)
+        return archived_ids, archived_roots
+
+    def list_workspaces_payload(self, *, include_archived: bool = True) -> dict[str, Any]:
+        extra_stores, fallback_workspaces = self._federated_store_inputs()
+        ws_index = build_federated_workspace_index(
+            (self.store, *extra_stores),
+            fallback_workspaces=fallback_workspaces,
+        )
+        counts = build_workspace_counts(
+            self.store,
+            extra_stores=extra_stores,
+            fallback_workspaces=fallback_workspaces,
+            workspace_index=ws_index,
+        )
+        archived_ids, archived_roots = self._archived_project_keys()
+        workspaces: list[dict[str, Any]] = []
+        for workspace in ws_index.workspaces:
+            ws_id = str(workspace["workspace_id"])
+            raw_root = str(workspace.get("root_path") or "").strip()
+            resolved_root = raw_root
+            if raw_root:
+                with contextlib.suppress(OSError):
+                    resolved_root = str(Path(raw_root).expanduser().resolve())
+            is_archived = (
+                ws_id in archived_ids
+                or raw_root in archived_roots
+                or resolved_root in archived_roots
+            )
+            if not include_archived and is_archived:
+                continue
+            workspaces.append(
+                {**workspace, **counts.get(ws_id, {}), "is_archived": is_archived}
+            )
         return {"ok": True, "workspaces": workspaces}
 
     def create_workspace(self, payload: CreateWorkspaceRequest) -> dict[str, Any]:
@@ -652,11 +797,22 @@ class AriadneApp:
         workspace_source: Literal["explicit", "server_default", "none"] = "none"
         if workspace_id:
             workspace = self.store.get_workspace(workspace_id)
-            if workspace is None:
-                raise ValueError(f"Unknown workspace_id: {workspace_id}")
-            bound_id = str(workspace["workspace_id"])
-            target = Path(str(workspace["root_path"]))
-            workspace_source = "explicit"
+            if workspace is not None:
+                bound_id = str(workspace["workspace_id"])
+                target = Path(str(workspace["root_path"]))
+                workspace_source = "explicit"
+            else:
+                fed_workspace = self._federated_workspace_index().by_id.get(workspace_id)
+                if fed_workspace is None:
+                    raise ValueError(f"Unknown workspace_id: {workspace_id}")
+                target = Path(str(fed_workspace["root_path"]))
+                existing_root_ws = self.store.get_workspace_by_root(target)
+                bound_id = (
+                    str(existing_root_ws["workspace_id"])
+                    if existing_root_ws is not None
+                    else None
+                )
+                workspace_source = "explicit"
         if workspace_root:
             candidate = _expand_user_path(workspace_root).resolve()
             if target is not None and target.resolve() != candidate:
@@ -770,6 +926,7 @@ class AriadneApp:
         ball_holder: str | None = None,
         include_archived: bool = False,
     ) -> dict[str, Any]:
+        extra_stores, fallback_workspaces = self._federated_store_inputs()
         return build_board_payload(
             self.store,
             limit=limit,
@@ -778,6 +935,8 @@ class AriadneApp:
             task_type=task_type,
             ball_holder=ball_holder,
             include_archived=include_archived,
+            extra_stores=extra_stores,
+            fallback_workspaces=fallback_workspaces,
         )
 
     def validated_board_payload(self, *, workspace_id: str | None = None) -> dict[str, Any]:
@@ -786,11 +945,36 @@ class AriadneApp:
         return RunListResponse.model_validate(payload).model_dump(mode="json")
 
     def board_change_token(self, *, workspace_id: str | None = None) -> tuple[Any, ...]:
-        """Combine SQLite board state with active worktree Git HEAD states for SSE polling."""
+        """Combine root + federated SQLite board state with active worktree Git HEAD states."""
+        projects = self._discover_federated_projects()
+        worktree_paths: list[str] = list(self.store.active_worktree_paths())
+        seen_wt = set(worktree_paths)
+        project_fingerprints: list[tuple[Any, ...]] = []
+        for src in sorted(projects, key=lambda item: str(item.db_path)):
+            fp, proj_wts = _probe_readonly_board_state(src.db_path)
+            fallback = src.fallback_workspace
+            meta_sig = (
+                (
+                    str(fallback.get("workspace_id") or ""),
+                    str(fallback.get("name") or ""),
+                    str(fallback.get("root_path") or ""),
+                )
+                if fallback is not None
+                else None
+            )
+            project_fingerprints.append((str(src.db_path), meta_sig, fp))
+            for wt in proj_wts:
+                if wt not in seen_wt:
+                    seen_wt.add(wt)
+                    worktree_paths.append(wt)
         head_states = tuple(
-            (wt, _read_git_head_state(wt)) for wt in self.store.active_worktree_paths()
+            (wt, _read_git_head_state(wt)) for wt in sorted(worktree_paths)
         )
-        return (self.store.board_fingerprint(workspace_id=workspace_id), head_states)
+        return (
+            self.store.board_fingerprint(workspace_id=workspace_id),
+            tuple(project_fingerprints),
+            head_states,
+        )
 
     def _workspace_for(self, run_id: str) -> Path:
         return self.supervisor.resolve_workspace(run_id)
@@ -804,8 +988,100 @@ class AriadneApp:
                 self._project_stores[resolved] = cached
             return cached
 
+    def _discover_federated_projects(self) -> tuple[_FederatedProjectSource, ...]:
+        """Discover existing project-scoped ``olympus.db`` files without creating any files."""
+        root_db = self.store.db_path.resolve()
+        seen_dbs: set[Path] = {root_db}
+        sources: list[_FederatedProjectSource] = []
+
+        global_db = self.olympus_home / "global.db"
+        if global_db.is_file():
+            try:
+                with contextlib.closing(open_sqlite_readonly(global_db)) as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT project_id, name, root_path, state_dir, is_git_repo,
+                               default_branch, created_at, updated_at
+                        FROM projects
+                        ORDER BY updated_at DESC
+                        """
+                    ).fetchall()
+            except sqlite3.Error:
+                rows = []
+            for row in rows:
+                state_dir_raw = str(row["state_dir"] or "").strip()
+                if not state_dir_raw:
+                    continue
+                state_dir = Path(state_dir_raw).expanduser().resolve()
+                proj_db = (state_dir / "olympus.db").resolve()
+                if proj_db in seen_dbs or not proj_db.is_file():
+                    continue
+                seen_dbs.add(proj_db)
+                raw_root = str(row["root_path"] or "").strip()
+                fallback_ws: dict[str, Any] | None = None
+                if raw_root:
+                    fallback_ws = {
+                        "workspace_id": str(row["project_id"] or "").strip(),
+                        "name": str(row["name"] or Path(raw_root).name or "workspace"),
+                        "root_path": raw_root,
+                        "is_git_repo": bool(row["is_git_repo"]),
+                        "default_branch": row["default_branch"],
+                        "created_at": str(row["created_at"] or ""),
+                        "updated_at": str(row["updated_at"] or ""),
+                    }
+                sources.append(
+                    _FederatedProjectSource(
+                        db_path=proj_db,
+                        state_dir=state_dir,
+                        project_root=raw_root or None,
+                        fallback_workspace=fallback_ws,
+                    )
+                )
+
+        projects_dir = self.olympus_home / "projects"
+        if projects_dir.is_dir():
+            try:
+                children = sorted(projects_dir.iterdir(), key=lambda child: child.name)
+            except OSError:
+                children = []
+            for child in children:
+                if not child.is_dir():
+                    continue
+                proj_db = (child / "olympus.db").resolve()
+                if proj_db in seen_dbs or not proj_db.is_file():
+                    continue
+                seen_dbs.add(proj_db)
+                sources.append(
+                    _FederatedProjectSource(
+                        db_path=proj_db,
+                        state_dir=child.resolve(),
+                    )
+                )
+
+        return tuple(sources)
+
+    def _federated_store_inputs(self) -> tuple[tuple[RunStore, ...], tuple[dict[str, Any], ...]]:
+        """Open discovered project stores lazily and collect fallback workspace metadata."""
+        extra_stores: list[RunStore] = []
+        fallback_workspaces: list[dict[str, Any]] = []
+        for src in self._discover_federated_projects():
+            try:
+                extra_stores.append(self._project_store_for(src.db_path))
+            except sqlite3.Error:
+                continue
+            if src.fallback_workspace is not None:
+                fallback_workspaces.append(src.fallback_workspace)
+        return tuple(extra_stores), tuple(fallback_workspaces)
+
+    def _federated_workspace_index(self) -> FederatedWorkspaceIndex:
+        extra_stores, fallback_workspaces = self._federated_store_inputs()
+        return build_federated_workspace_index(
+            (self.store, *extra_stores),
+            fallback_workspaces=fallback_workspaces,
+        )
+
     def _resolve_run_context(self, run_id: str) -> _ResolvedRunContext:
-        """Locate ``run_id`` in the root store first, then across registered project DBs."""
+        """Locate ``run_id`` in the root store first, then across federated project DBs."""
         try:
             self.store.get_run(run_id)
             return _ResolvedRunContext(
@@ -817,31 +1093,10 @@ class AriadneApp:
         except NotFoundError:
             pass
 
-        global_db = self.olympus_home / "global.db"
-        if not global_db.is_file():
-            raise NotFoundError(f"Run '{run_id}' not found")
-
-        try:
-            with contextlib.closing(open_sqlite_readonly(global_db)) as conn:
-                rows = conn.execute(
-                    "SELECT state_dir, root_path FROM projects ORDER BY updated_at DESC"
-                ).fetchall()
-        except sqlite3.Error as exc:
-            raise NotFoundError(f"Run '{run_id}' not found") from exc
-
-        root_db = self.store.db_path.resolve()
-        for row in rows:
-            state_dir_raw = str(row[0] or "").strip()
-            root_path_raw = str(row[1] or "").strip()
-            if not state_dir_raw:
-                continue
-            state_dir = Path(state_dir_raw).expanduser().resolve()
-            proj_db = state_dir / "olympus.db"
-            if proj_db == root_db or not proj_db.is_file():
-                continue
+        for src in self._discover_federated_projects():
             found = False
             try:
-                with contextlib.closing(open_sqlite_readonly(proj_db)) as pconn:
+                with contextlib.closing(open_sqlite_readonly(src.db_path)) as pconn:
                     hit = pconn.execute(
                         "SELECT 1 FROM runs WHERE run_id = ? LIMIT 1", (run_id,)
                     ).fetchone()
@@ -850,16 +1105,16 @@ class AriadneApp:
                 continue
             if not found:
                 continue
-            proj_store = self._project_store_for(proj_db)
+            proj_store = self._project_store_for(src.db_path)
             snap = proj_store.get_run(run_id)
-            raw_ws = str(snap.get("workspace_root") or root_path_raw or "").strip()
+            raw_ws = str(snap.get("workspace_root") or src.project_root or "").strip()
             ws_root = (
                 Path(raw_ws).expanduser().resolve() if raw_ws else self.workspace_root
             )
             return _ResolvedRunContext(
                 store=proj_store,
                 workspace_root=ws_root,
-                artifacts_root=state_dir / "runs",
+                artifacts_root=src.state_dir / "runs",
                 is_root=False,
             )
 
@@ -1533,6 +1788,24 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     async def _handle_not_found(request: Request, exc: NotFoundError) -> _NoStoreJSONResponse:
         return _error_response(404, str(exc))
 
+    @api.exception_handler(AttachmentNotFoundError)
+    async def _handle_attachment_not_found(
+        request: Request, exc: AttachmentNotFoundError
+    ) -> _NoStoreJSONResponse:
+        return _error_response(404, str(exc))
+
+    @api.exception_handler(AttachmentTooLargeError)
+    async def _handle_attachment_too_large(
+        request: Request, exc: AttachmentTooLargeError
+    ) -> _NoStoreJSONResponse:
+        return _error_response(413, str(exc))
+
+    @api.exception_handler(AttachmentValidationError)
+    async def _handle_attachment_validation(
+        request: Request, exc: AttachmentValidationError
+    ) -> _NoStoreJSONResponse:
+        return _error_response(400, str(exc))
+
     @api.exception_handler(FileNotFoundError)
     async def _handle_file_not_found(
         request: Request, exc: FileNotFoundError
@@ -1781,8 +2054,8 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
         )
 
     @api.get("/api/workspaces", response_model=WorkspaceListResponse, responses=error_responses)
-    def list_workspaces() -> dict[str, Any]:
-        return service.list_workspaces_payload()
+    def list_workspaces(include_archived: bool = True) -> dict[str, Any]:
+        return service.list_workspaces_payload(include_archived=include_archived)
 
     @api.post("/api/workspaces", response_model=WorkspaceResponse, responses=error_responses)
     def create_workspace(payload: CreateWorkspaceRequest) -> dict[str, Any]:
@@ -2072,6 +2345,106 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     def distill_zeus_thread(thread_id: str) -> ZeusDigestResponse:
         return service.zeus_bridge.distill_thread(thread_id)
 
+    def _enforce_same_origin_upload(request: Request) -> None:
+        """Reject cross-site browser requests (including CORS simple requests) with 403."""
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site in ("cross-site", "same-site"):
+            raise StarletteHTTPException(
+                status_code=403,
+                detail="Cross-site attachment uploads are forbidden.",
+            )
+        origin = (request.headers.get("origin") or "").strip()
+        if origin:
+            if origin.lower() == "null":
+                raise StarletteHTTPException(
+                    status_code=403,
+                    detail="Cross-origin attachment uploads are forbidden.",
+                )
+            parsed = urlsplit(origin)
+            origin_host = (parsed.hostname or "").lower()
+            origin_port = parsed.port
+            if origin_port is None:
+                origin_port = 443 if parsed.scheme.lower() == "https" else 80
+            raw_host = (request.headers.get("host") or "").strip()
+            host_parsed = urlsplit(f"http://{raw_host}") if raw_host else None
+            req_host = (host_parsed.hostname or "").lower() if host_parsed else ""
+            req_port = host_parsed.port if host_parsed else None
+            if req_port is None:
+                req_port = 443 if request.url.scheme.lower() == "https" else 80
+            if (
+                not origin_host
+                or not req_host
+                or origin_host != req_host
+                or origin_port != req_port
+            ):
+                raise StarletteHTTPException(
+                    status_code=403,
+                    detail="Cross-origin attachment uploads are forbidden.",
+                )
+
+    @api.post(
+        "/api/zeus/attachments",
+        response_model=ZeusAttachmentUploadResponse,
+        responses=write_responses,
+    )
+    async def upload_zeus_attachment(request: Request) -> ZeusAttachmentUploadResponse:
+        _enforce_same_origin_upload(request)
+        content_type = request.headers.get("content-type", "")
+        is_multipart = "multipart/form-data" in content_type.lower()
+        max_wire_bytes = (
+            MAX_ATTACHMENT_BYTES + MULTIPART_OVERHEAD_BYTES
+            if is_multipart
+            else MAX_ATTACHMENT_BYTES
+        )
+        content_length_raw = request.headers.get("content-length")
+        if content_length_raw is not None:
+            with contextlib.suppress(ValueError):
+                if int(content_length_raw) > max_wire_bytes:
+                    raise AttachmentTooLargeError(
+                        f"Image exceeds maximum allowed size of "
+                        f"{MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB."
+                    )
+        buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > max_wire_bytes:
+                raise AttachmentTooLargeError(
+                    f"Image exceeds maximum allowed size of "
+                    f"{MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB."
+                )
+        raw_body = bytes(buf)
+        if is_multipart:
+            file_bytes, mp_filename = parse_multipart_first_file(raw_body, content_type)
+        else:
+            file_bytes = raw_body
+            mp_filename = None
+        header_name = request.headers.get("x-attachment-name")
+        query_name = request.query_params.get("name")
+        filename = mp_filename or (unquote(header_name) if header_name else None) or query_name
+        return service.zeus_bridge.upload_attachment(file_bytes, filename=filename)
+
+    @api.get(
+        "/api/zeus/attachments/{attachment_id}",
+        responses=read_responses,
+    )
+    def get_zeus_attachment(attachment_id: str) -> Response:
+        data, mime_type, is_claimed = service.zeus_bridge.read_attachment(attachment_id)
+        cache_control = (
+            "private, max-age=31536000, immutable" if is_claimed else "private, max-age=300"
+        )
+        return Response(
+            content=data,
+            media_type=mime_type,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": cache_control,
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "Cross-Origin-Resource-Policy": "same-origin",
+            },
+        )
+
     @api.post(
         "/api/zeus/threads/{thread_id}/messages",
         response_model=ZeusTurnAcceptedResponse,
@@ -2083,6 +2456,17 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     ) -> ZeusTurnAcceptedResponse:
         return service.zeus_bridge.send_message(thread_id, payload)
 
+    @api.post(
+        "/api/zeus/threads/{thread_id}/steer",
+        response_model=ZeusSteerResponse,
+        responses=write_responses,
+    )
+    def steer_zeus_thread(
+        thread_id: str,
+        payload: SteerZeusThreadRequest,
+    ) -> ZeusSteerResponse:
+        return service.zeus_bridge.steer_thread(thread_id, payload)
+
     @api.get(
         "/api/zeus/turns/{turn_id}",
         response_model=ZeusTurnStatusResponse,
@@ -2091,13 +2475,24 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     def get_zeus_turn(turn_id: str) -> ZeusTurnStatusResponse:
         return service.zeus_bridge.get_turn_status(turn_id)
 
+    @api.post(
+        "/api/zeus/turns/{turn_id}/cancel",
+        response_model=ZeusTurnStatusResponse,
+        responses=write_responses,
+    )
+    def cancel_zeus_turn(
+        turn_id: str,
+        payload: CancelZeusTurnRequest | None = None,
+    ) -> ZeusTurnStatusResponse:
+        return service.zeus_bridge.cancel_turn(turn_id, payload)
+
     @api.get(
         "/api/zeus/projects",
         response_model=ZeusProjectListResponse,
         responses=error_responses,
     )
-    def list_zeus_projects() -> ZeusProjectListResponse:
-        return service.zeus_bridge.list_projects()
+    def list_zeus_projects(include_archived: bool = True) -> ZeusProjectListResponse:
+        return service.zeus_bridge.list_projects(include_archived=include_archived)
 
     @api.get(
         "/api/zeus/projects/{slug}/messages",
@@ -2106,6 +2501,40 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     )
     def get_zeus_project_messages(slug: str, limit: int = 40) -> ZeusProjectMessagesResponse:
         return service.zeus_bridge.get_project_messages(slug, limit=limit)
+
+    @api.patch(
+        "/api/zeus/projects/{slug}",
+        response_model=ZeusProjectResponse,
+        responses=write_responses,
+    )
+    def rename_zeus_project(
+        slug: str,
+        payload: RenameProjectRequest,
+    ) -> ZeusProjectResponse:
+        return service.zeus_bridge.rename_project(
+            slug,
+            payload,
+            extra_run_stores=(service.store,),
+        )
+
+    @api.post(
+        "/api/zeus/projects/{slug}/archive",
+        response_model=ZeusProjectResponse,
+        responses=write_responses,
+    )
+    def archive_zeus_project(
+        slug: str,
+        payload: ArchiveProjectRequest | None = None,
+    ) -> ZeusProjectResponse:
+        return service.zeus_bridge.archive_project(slug, payload)
+
+    @api.post(
+        "/api/zeus/projects/{slug}/unarchive",
+        response_model=ZeusProjectResponse,
+        responses=write_responses,
+    )
+    def unarchive_zeus_project(slug: str) -> ZeusProjectResponse:
+        return service.zeus_bridge.unarchive_project(slug)
 
     @api.patch(
         "/api/zeus/projects/{slug}/aliases",
@@ -2469,6 +2898,9 @@ def serve_ariadne(
     olympus_home: Path | str | None = None,
 ) -> None:
     """Run the Ariadne console uvicorn server in the foreground."""
+    from olympus.harness.cli_env import fix_path
+
+    fix_path()
     ws = Path(workspace_root).resolve()
     if seed_demo:
         seed_demo_runs(store, ws)

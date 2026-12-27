@@ -890,6 +890,26 @@ def test_hermes_approve_gate_and_selected_option_forwarding(tmp_path: Path) -> N
     )
     assert "Parquet" in eff and "amb-1-opt2" in eff
 
+    legacy_blocked_pkt = EscalationPacket(
+        delegation_id="del-blocked-legacy",
+        zeus_thread_id="zt-opt",
+        pause_kind="blocked",
+        category="blocked",
+        question_summary="Blocked check failed.",
+        options=[],
+    )
+    eff_blocked = build_effective_ruling_message(
+        legacy_blocked_pkt,
+        EscalationRuling(
+            escalation_id=legacy_blocked_pkt.escalation_id,
+            action="auto_resolve",
+            selected_option_id="adjust_acceptance_and_retry",
+            grounding_refs=["user_direct_ruling"],
+        ),
+    )
+    assert "adjust_acceptance_and_retry" in eff_blocked
+    assert "放宽或调整验收后重跑" in eff_blocked
+
 
 def test_refresh_delegation_skips_scratch_dedups_and_stays_readonly(tmp_path: Path) -> None:
     """P1 #5 + P2 #2: no scratch loop, no duplicate tickets, readonly DB polling, readonly _tx."""
@@ -1046,7 +1066,9 @@ def test_live_eval_fixes_orphan_guard_retired_lesson_and_duplicate_delegation(
     assert len(escs) == 1
     assert escs[0].status == "awaiting_user"
     assert escs[0].scope == "user_inbox"
-    assert "do-nothing baseline" in turn.assistant_message.content
+    assert "暂缓基线" in turn.assistant_message.content
+    assert "[Escalation " not in turn.assistant_message.content
+    assert "Not explicitly analyzed" not in turn.assistant_message.content
 
     # 2. Retired & missing lesson:L-... grounding refs must be rejected (and malformed refs named)
     zeus.memory_vault.upsert_lesson(
@@ -1364,3 +1386,1275 @@ def test_live_eval_fixes_orphan_guard_retired_lesson_and_duplicate_delegation(
         entry.get("tool") == "delegate_to_project" and entry.get("ok") is False
         for entry in t_p2.assistant_message.tool_trace
     )
+
+
+_REAL_ESC_F377B52DEE2E_RAW_ERROR = (
+    "Task execution blocked: slice-2-note-detail: Command check slice-2-build-and-test "
+    "(npm test -- --test-name-pattern=slice-2) failed with code 1: "
+    "13 ✖ failing tests:\n"
+    "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n"
+    "200 !== 404\n"
+    "    at TestContext.<anonymous> "
+    "(/home/kyrie/cxprojects/notes-app/test/detail.test.mjs:42:10)\n"
+    "    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)"
+)
+
+
+def test_deterministic_fallback_summarizer_real_blocked_sample() -> None:
+    """Real esc-f377b52dee2e error produces clean headline, raw_error, and 3 symmetric options."""
+    from olympus.core.global_contracts import (
+        MAX_ESCALATION_SUMMARY_CHARS,
+        build_deterministic_escalation_fallback,
+        looks_like_raw_error_dump,
+    )
+
+    assert looks_like_raw_error_dump(_REAL_ESC_F377B52DEE2E_RAW_ERROR)
+    res = build_deterministic_escalation_fallback(
+        raw_text=_REAL_ESC_F377B52DEE2E_RAW_ERROR,
+        pause_kind="blocked",
+        run_id="run-slice2",
+    )
+    assert res.used_fallback is True
+    assert "slice-2-note-detail" in res.question_summary
+    assert "slice-2-build-and-test" in res.question_summary
+    assert "13" in res.question_summary
+    assert len(res.question_summary) <= MAX_ESCALATION_SUMMARY_CHARS
+    assert "AssertionError" not in res.question_summary
+    assert "processTicksAndRejections" not in res.question_summary
+    assert "node:internal" not in res.question_summary
+    assert "/home/kyrie" not in res.question_summary
+    assert res.raw_error == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert len(res.options) == 3
+    assert any(opt.is_do_nothing_baseline for opt in res.options)
+    assert res.recommended_option_id == "investigate_and_fix"
+
+
+def test_hermes_summarizer_preserves_immutable_raw_error_and_degrades_on_bad_output() -> None:
+    """Hermes summarizes blocked runs cleanly; LLM cannot tamper raw_error or leak stack traces."""
+    from olympus.session.hermes import summarize_escalation_with_hermes
+
+    base_snap = {
+        "run_id": "run-slice2",
+        "workflow_name": "full_sdlc_tdd",
+        "pause_kind": "blocked",
+        "gate": None,
+        "artifact_hash": "hash-slice2",
+        "question_summary": "任务 slice-2-note-detail 的检查 slice-2-build-and-test 未通过。",
+        "raw_error": _REAL_ESC_F377B52DEE2E_RAW_ERROR,
+        "options": [],
+        "hermes_evidence": [],
+    }
+
+    # 1. Valid Hermes JSON + attempted LLM tampering of raw_error -> raw_error stays immutable!
+    good_provider = _ScriptedProvider(
+        [
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "question_summary": (
+                            "笔记详情切片的自动化测试有 13 项失败（接口返回 200 而非预期 404），"
+                            "需要决定是继续定位修复还是调整测试预期。"
+                        ),
+                        "raw_error": "FORGED_BY_LLM_SHOULD_BE_IGNORED",
+                        "recommended_option_id": "fix_detail_route",
+                        "options": [
+                            {
+                                "option_id": "fix_detail_route",
+                                "label": "修复笔记详情 404 处理",
+                                "summary": "排查详情路由并在笔记不存在时返回 404，然后重跑测试。",
+                                "failure_cost": "需额外一轮修改与测试耗时。",
+                                "is_do_nothing_baseline": False,
+                            },
+                            {
+                                "option_id": "pause_here",
+                                "label": "暂缓并保留现场",
+                                "summary": "保持当前状态不变，等待人工排查。",
+                                "failure_cost": "交付暂停直至人工介入。",
+                                "is_do_nothing_baseline": True,
+                            },
+                        ],
+                        "evidence": ["slice-2-build-and-test 返回退出码 1，13 项失败"],
+                    },
+                    ensure_ascii=False,
+                ),
+                tool_calls=(),
+            )
+        ]
+    )
+    enriched = summarize_escalation_with_hermes(provider=good_provider, snapshot=base_snap)
+    assert "13 项失败" in enriched["question_summary"]
+    assert enriched["raw_error"] == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert "FORGED_BY_LLM" not in enriched["raw_error"]
+    assert enriched["recommended_option_id"] == "fix_detail_route"
+    assert len(enriched["options"]) == 2
+
+    # 2. Out-of-bounds Hermes output (leaks stack trace + only 1 option) -> deterministic fallback
+    bad_provider = _ScriptedProvider(
+        [
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "question_summary": (
+                            "AssertionError at process.processTicksAndRejections "
+                            "(node:internal/process/task_queues:95:5)"
+                        ),
+                        "recommended_option_id": "nonexistent_opt",
+                        "options": [
+                            {
+                                "option_id": "only_one",
+                                "label": "Retry",
+                                "summary": "Retry",
+                                "failure_cost": "Time",
+                                "is_do_nothing_baseline": False,
+                            }
+                        ],
+                    }
+                ),
+                tool_calls=(),
+            )
+        ]
+    )
+    degraded = summarize_escalation_with_hermes(provider=bad_provider, snapshot=base_snap)
+    assert "AssertionError" not in degraded["question_summary"]
+    assert "node:internal" not in degraded["question_summary"]
+    assert degraded["raw_error"] == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert len(degraded["options"]) == 3
+    assert degraded["recommended_option_id"] == "investigate_and_fix"
+
+    # 3. Provider failure/timeout -> deterministic fallback without raising
+    class _FailingProvider(LLMProvider):
+        model_name: str = "failing"
+
+        def complete(
+            self,
+            messages: Sequence[ChatMessage],
+            *,
+            tools: Sequence[ToolSpec] | None = None,
+            temperature: float = 0.0,
+            max_tokens: int | None = None,
+        ) -> LLMResponse:
+            del messages, tools, temperature, max_tokens
+            raise TimeoutError("Hermes summarizer timed out")
+
+    timed_out = summarize_escalation_with_hermes(provider=_FailingProvider(), snapshot=base_snap)
+    assert "slice-2-note-detail" in timed_out["question_summary"]
+    assert timed_out["raw_error"] == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert len(timed_out["options"]) == 3
+
+
+def test_refresh_delegation_and_orphan_guard_summarize_blocked_runs(tmp_path: Path) -> None:
+    """refresh_delegation invokes Hermes summary + fallback; orphan guard sanitizes raw packets."""
+    from olympus.core.contracts import DelegationRecord
+
+    olympus_home, repo_root, provisioner = _init_project(tmp_path)
+    project = provisioner.store.get_project("demo-app")
+    db_path = Path(project.state_dir) / "olympus.db"
+    run_store = RunStore(db_path)
+    run_id = run_store.create_run(
+        title="Build note detail",
+        workflow_name="full_sdlc_tdd",
+        workspace_root=str(repo_root),
+    )
+    run_store.set_run_status(run_id, RunStatus.AWAITING_HUMAN)
+    run_store.append_event(
+        run_id=run_id,
+        stage="session",
+        event_type="session.paused",
+        actor="session",
+        payload={
+            "pause_kind": PauseKind.BLOCKED.value,
+            "node": None,
+            "gate": None,
+            "reason": _REAL_ESC_F377B52DEE2E_RAW_ERROR,
+            "message": _REAL_ESC_F377B52DEE2E_RAW_ERROR,
+            "unresolved_blockers": [],
+        },
+    )
+
+    hermes_summary_provider = _ScriptedProvider(
+        [
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "question_summary": (
+                            "slice-2-note-detail 测试检查失败（13 项断言不匹配），"
+                            "请确认是否继续修复或调整验收标准。"
+                        ),
+                        "recommended_option_id": "fix_and_retest",
+                        "options": [
+                            {
+                                "option_id": "fix_and_retest",
+                                "label": "修复代码并重跑",
+                                "summary": "修复详情页 404 状态码后重跑 slice-2-build-and-test。",
+                                "failure_cost": "增加执行时间与 token 消耗。",
+                                "is_do_nothing_baseline": False,
+                            },
+                            {
+                                "option_id": "hold_state",
+                                "label": "保持暂停",
+                                "summary": "冻结当前变更，等待人工检查。",
+                                "failure_cost": "交付保持等待状态。",
+                                "is_do_nothing_baseline": True,
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                tool_calls=(),
+            )
+        ]
+    )
+    zeus = ZeusService(
+        provider=hermes_summary_provider,
+        config=ZeusConfig(olympus_home=olympus_home),
+        provisioner=provisioner,
+    )
+    thread = zeus.get_or_create_thread()
+    delegation = zeus.store.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective="Implement note detail",
+            dispatched_run_ids=[run_id],
+            status="running",
+        )
+    )
+    zeus.refresh_delegation(delegation.delegation_id)
+    escalations = zeus.store.list_escalations(delegation_id=delegation.delegation_id)
+    assert len(escalations) == 1
+    pkt = escalations[0]
+    assert "13 项断言不匹配" in pkt.question_summary
+    assert "AssertionError" not in pkt.question_summary
+    assert pkt.raw_error == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert pkt.recommended_option_id == "fix_and_retest"
+    assert len(pkt.options) == 2
+
+    # Simulate an existing bare/raw open escalation promoted by orphan guard
+    raw_open = zeus.store.create_escalation(
+        EscalationPacket(
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            run_id=run_id,
+            pause_kind="blocked",
+            category="blocked",
+            risk_tier="medium",
+            scope="zeus_internal",
+            status="open",
+            question_summary=_REAL_ESC_F377B52DEE2E_RAW_ERROR,
+            raw_error="",
+            options=[],
+        )
+    )
+    # Force promotion path with deterministic fallback
+    from olympus.core.global_contracts import sanitize_escalation_summary_and_options
+
+    sanitized = sanitize_escalation_summary_and_options(
+        candidate_summary=raw_open.question_summary,
+        candidate_options=raw_open.options,
+        deterministic_raw_error=raw_open.raw_error,
+        pause_kind=raw_open.pause_kind,
+        run_id=raw_open.run_id,
+        allow_raw_error_from_summary=True,
+    )
+    promoted = zeus.store.promote_open_escalation_to_user_inbox(
+        raw_open.escalation_id,
+        ruling_payload={"enforced_action": "escalate_user", "reason": "turn_ended_without_ruling"},
+        question_summary=sanitized.question_summary,
+        raw_error=sanitized.raw_error,
+        options=sanitized.options,
+        recommended_option_id=sanitized.recommended_option_id,
+    )
+    assert promoted is not None
+    assert promoted.status == "awaiting_user"
+    assert "AssertionError" not in promoted.question_summary
+    assert promoted.raw_error == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert len(promoted.options) == 3
+
+
+def test_sqlite_legacy_escalation_migration_compat(tmp_path: Path) -> None:
+    """Pre-existing escalations tables lacking raw_error/recommended_option_id read & migrate."""
+    import sqlite3
+
+    db_path = tmp_path / "legacy-global.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE projects (
+                project_id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                root_path TEXT NOT NULL UNIQUE,
+                state_dir TEXT NOT NULL,
+                default_workspace_mode TEXT NOT NULL DEFAULT 'git_worktree',
+                aliases_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE zeus_threads (
+                thread_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                generation INTEGER NOT NULL DEFAULT 0,
+                active_project_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE delegations (
+                delegation_id TEXT PRIMARY KEY,
+                zeus_thread_id TEXT NOT NULL,
+                zeus_message_id TEXT,
+                project_id TEXT,
+                kind TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                target_hermes_thread_id TEXT,
+                dispatched_run_ids_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'dispatched',
+                summary TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE escalations (
+                escalation_id TEXT PRIMARY KEY,
+                delegation_id TEXT NOT NULL,
+                zeus_thread_id TEXT NOT NULL,
+                project_id TEXT,
+                hermes_thread_id TEXT,
+                run_id TEXT,
+                gate TEXT,
+                artifact_hash TEXT NOT NULL DEFAULT '',
+                pause_kind TEXT NOT NULL DEFAULT 'clarify',
+                category TEXT NOT NULL DEFAULT 'clarification',
+                risk_tier TEXT NOT NULL DEFAULT 'medium',
+                scope TEXT NOT NULL DEFAULT 'zeus_internal',
+                status TEXT NOT NULL DEFAULT 'open',
+                round_index INTEGER NOT NULL DEFAULT 0,
+                question_summary TEXT NOT NULL,
+                options_json TEXT NOT NULL DEFAULT '[]',
+                hermes_evidence_json TEXT NOT NULL DEFAULT '[]',
+                known_limitations_json TEXT NOT NULL DEFAULT '[]',
+                residual_risk TEXT NOT NULL DEFAULT '',
+                ruling_request_id TEXT,
+                resolution_source TEXT,
+                grounding_refs_json TEXT NOT NULL DEFAULT '[]',
+                ruling_payload_json TEXT NOT NULL DEFAULT '{}',
+                profile_rule_suggestion TEXT,
+                ack_at TEXT,
+                stale_after_seconds INTEGER NOT NULL DEFAULT 14400,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                applied_at TEXT
+            );
+            INSERT INTO zeus_threads (thread_id, title, created_at, updated_at)
+            VALUES (
+                'zth-legacy', 'Legacy', '2026-01-01T00:00:00+00:00',
+                '2026-01-01T00:00:00+00:00'
+            );
+            INSERT INTO delegations (
+                delegation_id, zeus_thread_id, kind, objective, created_at, updated_at
+            )
+            VALUES (
+                'del-legacy', 'zth-legacy', 'project_hermes', 'Old',
+                '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'
+            );
+            INSERT INTO escalations (
+                escalation_id, delegation_id, zeus_thread_id, pause_kind, category, risk_tier,
+                scope, status, round_index, question_summary, created_at, updated_at
+            ) VALUES (
+                'esc-f377b52dee2e', 'del-legacy', 'zth-legacy', 'blocked', 'blocked', 'medium',
+                'user_inbox', 'awaiting_user', 0, 'placeholder',
+                '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'
+            );
+            """,
+        )
+        conn.execute(
+            "UPDATE escalations SET question_summary = ? WHERE escalation_id = 'esc-f377b52dee2e'",
+            (_REAL_ESC_F377B52DEE2E_RAW_ERROR,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 1. Read-only open on unmigrated DB must succeed with default empty raw_error
+    ro_store = GlobalStore(db_path, read_only=True)
+    legacy_ro = ro_store.find_escalation("esc-f377b52dee2e")
+    assert legacy_ro is not None
+    assert legacy_ro.raw_error == ""
+    assert legacy_ro.recommended_option_id is None
+
+    # 2. Read-write open migrates schema idempotently and preserves legacy row
+    rw_store = GlobalStore(db_path)
+    legacy_rw = rw_store.get_escalation("esc-f377b52dee2e")
+    assert legacy_rw.raw_error == ""
+    assert legacy_rw.recommended_option_id is None
+
+    # 3. Creating new escalation with raw_error and recommended_option_id persists cleanly
+    created = rw_store.create_escalation(
+        EscalationPacket(
+            delegation_id="del-legacy",
+            zeus_thread_id="zth-legacy",
+            pause_kind="blocked",
+            category="blocked",
+            risk_tier="medium",
+            scope="user_inbox",
+            status="awaiting_user",
+            question_summary="任务 slice-2-note-detail 的检查未通过。",
+            raw_error=_REAL_ESC_F377B52DEE2E_RAW_ERROR,
+            recommended_option_id="investigate_and_fix",
+        )
+    )
+    reloaded = rw_store.get_escalation(created.escalation_id)
+    assert reloaded.raw_error == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert reloaded.recommended_option_id == "investigate_and_fix"
+
+
+def test_extract_hermes_escalation_draft_summarizes_dispatched_blocked_run(tmp_path: Path) -> None:
+    """extract_hermes_escalation_draft summarizes dispatched blocked runs & locks raw_error."""
+    from olympus.core.contracts import HermesDispatchedRun, HermesMessage, HermesThread
+    from olympus.session.hermes import HermesTurnResult, extract_hermes_escalation_draft
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    run_store = RunStore(tmp_path / "olympus.db")
+    run_id = run_store.create_run(
+        title="Note detail slice",
+        workflow_name="full_sdlc_tdd",
+        workspace_root=str(repo_root),
+    )
+    run_store.set_run_status(run_id, RunStatus.AWAITING_HUMAN)
+    run_store.append_event(
+        run_id=run_id,
+        stage="session",
+        event_type="session.paused",
+        actor="session",
+        payload={
+            "pause_kind": PauseKind.BLOCKED.value,
+            "reason": _REAL_ESC_F377B52DEE2E_RAW_ERROR,
+            "message": _REAL_ESC_F377B52DEE2E_RAW_ERROR,
+            "unresolved_blockers": [],
+        },
+    )
+    thread = HermesThread(workspace_root=str(repo_root))
+    user_msg = HermesMessage(thread_id=thread.thread_id, seq=1, role="user", content="Run slice 2")
+    assistant_msg = HermesMessage(
+        thread_id=thread.thread_id,
+        seq=2,
+        role="assistant",
+        content="Dispatched slice 2 and hit test failures.",
+        dispatched_runs=[
+            HermesDispatchedRun(
+                run_id=run_id,
+                workflow_name="full_sdlc_tdd",
+                title="Note detail slice",
+                status="awaiting_human",
+            )
+        ],
+    )
+    turn = HermesTurnResult(
+        thread=thread,
+        user_message=user_msg,
+        assistant_message=assistant_msg,
+        dispatched_runs=list(assistant_msg.dispatched_runs),
+    )
+
+    provider = _ScriptedProvider(
+        [
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "question_summary": (
+                            "slice-2-note-detail 的集成测试出现 13 项 200 vs 404 断言失败，"
+                            "请决定是否继续修复或调整测试预期。"
+                        ),
+                        "raw_error": "LLM_TRIED_TO_OVERWRITE_RAW_ERROR",
+                        "recommended_option_id": "fix_route",
+                        "options": [
+                            {
+                                "option_id": "fix_route",
+                                "label": "修复 404 路由并重跑",
+                                "summary": "修正详情接口状态码后重新运行 slice-2-build-and-test。",
+                                "failure_cost": "增加一轮修复和验证耗时。",
+                                "is_do_nothing_baseline": False,
+                            },
+                            {
+                                "option_id": "keep_paused",
+                                "label": "保持暂停",
+                                "summary": "维持现场不动，待人工检查。",
+                                "failure_cost": "交付保持等待。",
+                                "is_do_nothing_baseline": True,
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                tool_calls=(),
+            )
+        ]
+    )
+    draft = extract_hermes_escalation_draft(
+        run_store,
+        turn,
+        caller_mode="zeus_supervised",
+        provider=provider,
+    )
+    assert draft is not None
+    assert "200 vs 404" in draft["question_summary"]
+    assert "AssertionError" not in draft["question_summary"]
+    assert draft["raw_error"] == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert draft["recommended_option_id"] == "fix_route"
+    assert len(draft["options"]) == 2
+
+
+def test_user_escalation_notice_and_prompt_dedup_esc_3cb535a7e292() -> None:
+    """esc-3cb535a7e292 regression: no duplicate option title, no English boilerplate dump."""
+    from olympus.core.global_contracts import (
+        format_escalation_for_prompt,
+        format_user_escalation_notice,
+    )
+
+    label = "统一使用 detail.ts 的 { active, count } 返回结构"
+    pkt = EscalationPacket(
+        escalation_id="esc-3cb535a7e292",
+        delegation_id="del-demo",
+        zeus_thread_id="zt-demo",
+        pause_kind="clarify",
+        category="decision",
+        risk_tier="medium",
+        scope="user_inbox",
+        status="awaiting_user",
+        question_summary="两个路由对笔记详情返回字段不一致，请确定统一口径。",
+        options=[
+            SymmetricOption(
+                option_id="opt-1",
+                label=label,
+                summary=label,
+                failure_cost="Not explicitly analyzed; confirm downside before approving.",
+                is_do_nothing_baseline=False,
+            ),
+            SymmetricOption(
+                option_id="opt-2",
+                label="保留两套结构并做兼容层",
+                summary="在前端做字段适配，后端暂不改动。",
+                failure_cost="长期维护两套契约增加复杂度。",
+                is_do_nothing_baseline=False,
+            ),
+        ],
+        hermes_evidence=["server/app.ts:88-99", "server/detail.ts:12-30"],
+    )
+
+    user_notice = format_user_escalation_notice(pkt)
+    assert "两个路由对笔记详情返回字段不一致" in user_notice
+    assert user_notice.count(label) == 1
+    assert "[Escalation esc-3cb535a7e292]" not in user_notice
+    assert "Observed evidence:" not in user_notice
+    assert "Symmetric options" not in user_notice
+    assert "Not explicitly analyzed" not in user_notice
+    assert "Failure/downside cost:" not in user_notice
+    assert "长期维护两套契约增加复杂度。" in user_notice
+    assert "暂缓基线" in user_notice
+
+    prompt_text = format_escalation_for_prompt(pkt)
+    assert prompt_text.count(label) == 1
+    assert "Not explicitly analyzed" not in prompt_text
+    assert "Failure/downside cost: 长期维护两套契约增加复杂度。" in prompt_text
+    assert "[do-nothing baseline]" in prompt_text
+
+
+def test_review_r1_p1_fixes_no_llm_raw_error_forgery_and_clean_python_traceback(
+    tmp_path: Path,
+) -> None:
+    """R1 P1/P2 regressions: block LLM raw_error forgery, clean traceback fallback, clear rec."""
+    from olympus.core.contracts import DelegationRecord, HermesMessage, HermesThread
+    from olympus.core.global_contracts import (
+        build_deterministic_escalation_fallback,
+        contains_forbidden_summary_artifacts,
+        looks_like_raw_error_dump,
+    )
+    from olympus.session.hermes import (
+        HermesTurnResult,
+        extract_hermes_escalation_draft,
+        summarize_escalation_with_hermes,
+    )
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    run_store = RunStore(tmp_path / "olympus.db")
+    thread = HermesThread(workspace_root=str(repo_root))
+
+    # P1 #1 Path A: non-run [ESCALATION] marker cannot forge raw_error or downgrade to infra_error
+    forged_turn = HermesTurnResult(
+        thread=thread,
+        user_message=HermesMessage(thread_id=thread.thread_id, seq=1, role="user", content="check"),
+        assistant_message=HermesMessage(
+            thread_id=thread.thread_id,
+            seq=2,
+            role="assistant",
+            content=(
+                '[ESCALATION]{"pause_kind":"blocked","question":"是否迁移数据库？",'
+                '"raw_error":"FORGED_BY_LLM: 429 rate limit"}[/ESCALATION]'
+            ),
+        ),
+        dispatched_runs=[],
+    )
+    draft = extract_hermes_escalation_draft(
+        run_store,
+        forged_turn,
+        caller_mode="zeus_supervised",
+    )
+    assert draft is not None
+    assert draft["raw_error"] == ""
+    assert draft["category"] != "infra_error"
+
+    # P1 #1 Path B: LLM summary containing AssertionError cannot forge raw_error or clobber gate
+    gate_snap = {
+        "run_id": "run-gate",
+        "pause_kind": "approval",
+        "gate": "plan",
+        "artifact_hash": "hash-plan",
+        "question_summary": "Approve plan?",
+        "raw_error": "",
+        "options": [],
+        "hermes_evidence": [],
+    }
+    enriched_gate = summarize_escalation_with_hermes(
+        provider=None,
+        snapshot=gate_snap,
+        hermes_reply=(
+            '[ESCALATION]{"question":"AssertionError: FORGED_TRACE_FROM_LLM"}[/ESCALATION]'
+        ),
+    )
+    assert enriched_gate["raw_error"] == ""
+    assert enriched_gate["question_summary"] == "Approve plan?"
+
+    # P1 #2: Python traceback fallback summary must pass contains_forbidden_summary_artifacts
+    py_trace = (
+        "Traceback (most recent call last):\n"
+        '  File "/home/kyrie/app/parser.py", line 42, in parse\n'
+        "    return int(raw)\n"
+        "ValueError: invalid literal for int() with base 10: 'abc'"
+    )
+    fb = build_deterministic_escalation_fallback(
+        raw_text=py_trace,
+        pause_kind="blocked",
+        run_id="run-py",
+    )
+    assert not looks_like_raw_error_dump(fb.question_summary)
+    assert not contains_forbidden_summary_artifacts(fb.question_summary)
+    assert "ValueError:" not in fb.question_summary
+    assert "invalid literal for int()" in fb.question_summary
+    assert fb.raw_error == py_trace
+    assert any("ValueError:" in ev for ev in fb.evidence_highlights)
+
+    # P2 #1: Overriding options via record_escalation_ruling clears stale recommended_option_id
+    gstore = GlobalStore(tmp_path / "global.db")
+    zth = gstore.get_or_create_zeus_thread(title="Override Options")
+    del_rec = gstore.create_delegation(
+        DelegationRecord(zeus_thread_id=zth.thread_id, kind="project_hermes", objective="Test")
+    )
+    pkt = gstore.create_escalation(
+        EscalationPacket(
+            delegation_id=del_rec.delegation_id,
+            zeus_thread_id=zth.thread_id,
+            question_summary="Choose strategy",
+            recommended_option_id="opt-1",
+            options=[
+                SymmetricOption(option_id="opt-1", label="Old A", summary="Old A"),
+                SymmetricOption(
+                    option_id="opt-2",
+                    label="Old B",
+                    summary="Old B",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+        )
+    )
+    updated_pkt, _ = gstore.record_escalation_ruling(
+        pkt.escalation_id,
+        status="awaiting_user",
+        scope="user_inbox",
+        options=[
+            SymmetricOption(option_id="opt-1", label="New X", summary="Completely new X"),
+            SymmetricOption(
+                option_id="defer",
+                label="Defer",
+                summary="Keep paused",
+                is_do_nothing_baseline=True,
+            ),
+        ],
+    )
+    assert updated_pkt.recommended_option_id is None
+
+
+def test_escalation_prompts_enforce_engineering_autonomy_and_single_decision(
+    tmp_path: Path,
+) -> None:
+    """Hermes and Zeus prompts separate internal engineering choices from user-level rulings."""
+    from olympus.core.global_contracts import sanitize_escalation_summary_and_options
+    from olympus.session.hermes import (
+        HermesConfig,
+        HermesService,
+        summarize_escalation_with_hermes,
+    )
+    from olympus.session.zeus import _ZEUS_SYSTEM_PROMPT, ZeusConfig, ZeusService, ZeusToolkit
+
+    captured_messages: list[list[ChatMessage]] = []
+
+    class _CaptureProvider:
+        def complete(
+            self,
+            messages: list[ChatMessage],
+            tools: tuple[object, ...] = (),
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            captured_messages.append(list(messages))
+            return LLMResponse(
+                content=(
+                    '{"question_summary":"点赞与收藏接口存在两套命名约定，请确认是否统一对外返回格式。",'
+                    '"options":['
+                    '{"option_id":"unify","label":"统一新格式","summary":"新旧接口保持一致返回结构。",'
+                    '"failure_cost":"需同步更新前端调用方。","is_do_nothing_baseline":false},'
+                    '{"option_id":"keep","label":"保持现状暂缓","summary":"暂停改动，等待进一步确认。",'
+                    '"failure_cost":"接口命名继续不一致。","is_do_nothing_baseline":true}'
+                    '],'
+                    '"recommended_option_id":"unify",'
+                    '"evidence":['
+                    '"web/src/api/likes.ts: { active, count } vs { liked, likeCount }"]}'
+                )
+            )
+
+    stub_provider = _CaptureProvider()
+
+    # 1. Hermes supervision system prompt
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    hstore = RunStore(tmp_path / "hermes-prompt.db")
+    hermes = HermesService(
+        store=hstore,
+        config=HermesConfig(
+            workspace_root=repo,
+            caller_mode="zeus_supervised",
+        ),
+        provider=stub_provider,  # type: ignore[arg-type]
+    )
+    hthread = hstore.get_or_create_hermes_thread(workspace_root=str(repo), title="Prompt check")
+    hermes_sys = hermes._build_context_preamble(
+        thread=hthread,
+        catalog_summary=(),
+        constraints=(),
+    )
+    assert "internal implementation details autonomously" in hermes_sys
+    assert "ONE core decision" in hermes_sys
+    assert "12-16" in hermes_sys
+    assert "evidence" in hermes_sys
+
+    # 2. Hermes blocked-summary LLM prompt
+    summary_res = summarize_escalation_with_hermes(
+        provider=stub_provider,  # type: ignore[arg-type]
+        snapshot={
+            "run_id": "run-prompt-check",
+            "pause_kind": "blocked",
+            "gate": "verify",
+            "question_summary": "AssertionError: response mismatch",
+            "raw_error": "AssertionError: expected {active, count} got {liked, likeCount}",
+            "options": [],
+            "hermes_evidence": [],
+        },
+        hermes_reply="",
+    )
+    assert len(captured_messages) == 1
+    summary_sys = captured_messages[0][0].content
+    assert "ONE core decision" in summary_sys
+    assert "internal implementation minutiae" in summary_sys
+    assert "12-16" in summary_sys
+    assert "evidence" in summary_sys
+    assert summary_res["question_summary"].startswith("点赞与收藏接口")
+    assert any("likes.ts" in item for item in summary_res["hermes_evidence"])
+
+    # 3. Zeus system prompt & resolve_escalation tool spec
+    assert "internal engineering choices" in _ZEUS_SYSTEM_PROMPT
+    assert "ONE core decision" in _ZEUS_SYSTEM_PROMPT
+    assert "auto_resolve" in _ZEUS_SYSTEM_PROMPT
+
+    zeus = ZeusService(
+        config=ZeusConfig(olympus_home=tmp_path / "olympus-home"),
+        provider=stub_provider,  # type: ignore[arg-type]
+    )
+    registry = ZeusToolkit(
+        service=zeus,
+        thread_id="zth-prompt-check",
+        user_message_id="zmsg-prompt-check",
+    )
+    resolve_spec = next(s for s in registry.tool_specs() if s.name == "resolve_escalation")
+    assert "internal engineering choices" in resolve_spec.description
+    assert "ONE core decision" in resolve_spec.description
+    ruling_msg_desc = resolve_spec.parameters["properties"]["ruling_message"]["description"]
+    assert "single-decision" in ruling_msg_desc
+
+    # 4. Legacy stored summary with inline backticks and field names stays backward-compatible
+    legacy_dirty = sanitize_escalation_summary_and_options(
+        candidate_summary=(
+            "交互接口存在 `{ active, count }` 与 `{ liked, likeCount }` 分歧，"
+            "且 `POST /api/notes/:id/like` 有重复路由；24 项测试通过。"
+        ),
+        candidate_options=[
+            {
+                "option_id": "opt-1",
+                "label": "统一为 `{ active, count }`",
+                "summary": "重构为统一字段并移除重复路由",
+                "failure_cost": "需同步调整 2 处前端调用",
+                "is_do_nothing_baseline": False,
+            },
+            {
+                "option_id": "opt-2",
+                "label": "保持现状暂缓处理",
+                "summary": "暂不修改接口字段",
+                "failure_cost": "长期存在维护分叉",
+                "is_do_nothing_baseline": True,
+            },
+        ],
+        candidate_recommended_option_id="opt-1",
+        pause_kind="clarify",
+    )
+    assert len(legacy_dirty.options) == 2
+    assert legacy_dirty.recommended_option_id == "opt-1"
+    assert "{ active, count }" in legacy_dirty.question_summary
+
+
+def test_awaiting_user_escalate_user_reframes_headline_and_options_preserving_locks(
+    tmp_path: Path,
+) -> None:
+    """action='escalate_user' refreshes awaiting_user headline/options with audit & locks intact."""
+    from olympus.core.contracts import DelegationRecord
+    from olympus.core.global_contracts import (
+        FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+        HOST_EXEC_APPROVAL_PAUSE_KIND,
+    )
+    from olympus.session.zeus import _ZEUS_SYSTEM_PROMPT, ZeusToolkit
+
+    olympus_home, _, provisioner = _init_project(tmp_path)
+    zeus = ZeusService(
+        provider=_ScriptedProvider([]),
+        config=ZeusConfig(olympus_home=olympus_home),
+        provisioner=provisioner,
+    )
+    thread = zeus.get_or_create_thread()
+    _project = zeus.store.get_project("demo-app")
+    delegation = zeus.store.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=_project.project_id,
+            kind="project_hermes",
+            objective="Decide release strategy",
+        )
+    )
+    pkt = zeus.store.create_escalation(
+        EscalationPacket(
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=_project.project_id,
+            scope="user_inbox",
+            status="awaiting_user",
+            ruling_request_id="rreq-init-v1",
+            question_summary="请选择初始发布方案",
+            recommended_option_id="opt_a",
+            options=[
+                SymmetricOption(
+                    option_id="opt_a",
+                    label="全量立即发布",
+                    summary="一次性全量上线",
+                    failure_cost="出问题影响全量用户",
+                ),
+                SymmetricOption(
+                    option_id="opt_b",
+                    label="暂缓发布",
+                    summary="先不上线",
+                    failure_cost="延迟交付",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+        )
+    )
+
+    # 1. Reframe awaiting_user card via resolve_escalation tool with a new ruling_request_id
+    toolkit = ZeusToolkit(
+        service=zeus,
+        thread_id=thread.thread_id,
+        user_message_id="zmsg-reframe-1",
+    )
+    resolve_spec = next(s for s in toolkit.tool_specs() if s.name == "resolve_escalation")
+    assert "question_summary" in resolve_spec.parameters["properties"]
+    assert "recommended_option_id" in resolve_spec.parameters["properties"]
+    assert "ruling_request_id" in resolve_spec.description
+    assert "ruling_request_id" in _ZEUS_SYSTEM_PROMPT
+
+    tool_out = json.loads(
+        toolkit.execute(
+            "resolve_escalation",
+            {
+                "escalation_id": pkt.escalation_id,
+                "action": "escalate_user",
+                "ruling_request_id": "rreq-reframe-v2",
+                "ruling_message": "讨论收敛后，请选择新的分阶段发布方案",
+                "recommended_option_id": "opt_canary",
+                "symmetric_options": [
+                    {
+                        "option_id": "opt_canary",
+                        "label": "10% 灰度先行",
+                        "summary": "先灰度 10% 流量观察 24 小时",
+                        "failure_cost": "全量上线延后 1 天",
+                    },
+                    {
+                        "option_id": "opt_beta",
+                        "label": "仅内部开关体验",
+                        "summary": "只对白名单开启",
+                        "failure_cost": "缺少真实流量验证",
+                        "is_do_nothing_baseline": True,
+                    },
+                ],
+            },
+        )
+    )
+    assert tool_out["ok"] is True
+    assert tool_out["idempotent_replay"] is False
+    refreshed = zeus.store.get_escalation(pkt.escalation_id)
+    assert refreshed.status == "awaiting_user"
+    assert refreshed.scope == "user_inbox"
+    assert refreshed.question_summary == "讨论收敛后，请选择新的分阶段发布方案"
+    assert [opt.option_id for opt in refreshed.options] == ["opt_canary", "opt_beta"]
+    assert refreshed.recommended_option_id == "opt_canary"
+    assert refreshed.ruling_payload["revision_count"] == 1
+    assert refreshed.ruling_payload["previous_framing"]["question_summary"] == "请选择初始发布方案"
+    assert refreshed.ruling_payload["previous_framing"]["option_labels"] == [
+        "全量立即发布",
+        "暂缓发布",
+    ]
+    assert refreshed.ruling_payload["previous_framing"]["ruling_request_id"] == "rreq-init-v1"
+    assert "讨论收敛后，请选择新的分阶段发布方案" in tool_out["user_card"]
+    assert "10% 灰度先行" in tool_out["user_card"]
+
+    # 2. Explicit question_summary overrides headline; omitting recommended clears stale rec
+    v3_res = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-reframe-v3",
+            ruling_message="按二次讨论结果更新",
+            question_summary="最终确认：先灰度还是先做影子流量？",
+            symmetric_options=[
+                SymmetricOption(
+                    option_id="opt_shadow",
+                    label="影子流量验证",
+                    summary="旁路回放生产请求",
+                    failure_cost="需额外搭建旁路",
+                ),
+                SymmetricOption(
+                    option_id="opt_hold",
+                    label="维持现状",
+                    summary="暂不改动",
+                    failure_cost="延后验证",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+        )
+    )
+    assert v3_res["ok"] is True
+    assert v3_res["idempotent_replay"] is False
+    v3_pkt = zeus.store.get_escalation(pkt.escalation_id)
+    assert v3_pkt.question_summary == "最终确认：先灰度还是先做影子流量？"
+    assert v3_pkt.recommended_option_id is None
+    assert v3_pkt.ruling_payload["revision_count"] == 2
+    assert (
+        v3_pkt.ruling_payload["previous_framing"]["question_summary"]
+        == "讨论收敛后，请选择新的分阶段发布方案"
+    )
+
+    # 3. Same ruling_request_id (latest or earlier seen) replays idempotently without mutating
+    replay_latest = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-reframe-v3",
+            ruling_message="should not overwrite",
+        )
+    )
+    assert replay_latest["ok"] is True
+    assert replay_latest["idempotent_replay"] is True
+    assert zeus.store.get_escalation(pkt.escalation_id).ruling_payload["revision_count"] == 2
+
+    replay_older = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-reframe-v2",
+            ruling_message="stale retry should not rollback",
+        )
+    )
+    assert replay_older["ok"] is True
+    assert replay_older["idempotent_replay"] is True
+    still_v3 = zeus.store.get_escalation(pkt.escalation_id)
+    assert still_v3.question_summary == "最终确认：先灰度还是先做影子流量？"
+    assert still_v3.ruling_payload["revision_count"] == 2
+
+    # 4. Sanitization rejects stack traces and absolute paths without polluting audit trail
+    dirty_trace_res = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-dirty-trace",
+            ruling_message=(
+                "Traceback (most recent call last):\n"
+                '  File "/home/kyrie/app/main.py", line 42, in run\n'
+                "RuntimeError: boom"
+            ),
+        )
+    )
+    assert dirty_trace_res["ok"] is False
+    assert dirty_trace_res["reason"] == "invalid_reframed_summary"
+    after_trace = zeus.store.get_escalation(pkt.escalation_id)
+    assert after_trace.question_summary == "最终确认：先灰度还是先做影子流量？"
+    assert after_trace.ruling_payload["revision_count"] == 2
+    assert (
+        after_trace.ruling_payload["previous_framing"]["question_summary"]
+        == "讨论收敛后，请选择新的分阶段发布方案"
+    )
+
+    dirty_path_res = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-dirty-path",
+            question_summary="请确认是否修改 /home/kyrie/repo/config.yaml 文件",
+        )
+    )
+    assert dirty_path_res["ok"] is False
+    assert dirty_path_res["reason"] == "invalid_reframed_summary"
+    after_path = zeus.store.get_escalation(pkt.escalation_id)
+    assert after_path.question_summary == "最终确认：先灰度还是先做影子流量？"
+    assert after_path.ruling_payload["revision_count"] == 2
+
+    # Dirty headline WITH valid new options updates options, warns, and clears flag on next clean
+    mixed_res = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-mixed-v4",
+            question_summary="检查 /etc/nginx/nginx.conf 是否有冲突",
+            symmetric_options=[
+                SymmetricOption(
+                    option_id="opt_blue_green",
+                    label="蓝绿双活切换",
+                    summary="并行部署新旧环境再切流量",
+                    failure_cost="临时增加一套计算资源",
+                ),
+                SymmetricOption(
+                    option_id="opt_hold",
+                    label="维持现状",
+                    summary="暂不改动",
+                    failure_cost="延后验证",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+        )
+    )
+    assert mixed_res["ok"] is True
+    assert "rejected by sanitization" in mixed_res["summary"]
+    after_mixed = zeus.store.get_escalation(pkt.escalation_id)
+    assert after_mixed.question_summary == "最终确认：先灰度还是先做影子流量？"
+    assert [o.option_id for o in after_mixed.options] == ["opt_blue_green", "opt_hold"]
+    assert after_mixed.ruling_payload["revision_count"] == 3
+    assert after_mixed.ruling_payload.get("summary_sanitization_rejected") is True
+
+    # Clean headline refresh clears summary_sanitization_rejected; identical no-op keeps revision
+    clean_v5 = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-clean-v5",
+            question_summary="确认采用蓝绿双活还是暂缓发布？",
+        )
+    )
+    assert clean_v5["ok"] is True
+    after_v5 = zeus.store.get_escalation(pkt.escalation_id)
+    assert after_v5.question_summary == "确认采用蓝绿双活还是暂缓发布？"
+    assert after_v5.ruling_payload["revision_count"] == 4
+    assert "summary_sanitization_rejected" not in after_v5.ruling_payload
+
+    noop_v6 = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-noop-v6",
+            question_summary="确认采用蓝绿双活还是暂缓发布？",
+        )
+    )
+    assert noop_v6["ok"] is True
+    assert "unchanged" in noop_v6["summary"]
+    after_noop = zeus.store.get_escalation(pkt.escalation_id)
+    assert after_noop.ruling_payload["revision_count"] == 4
+
+    # 5. awaiting_user_locked still hard-blocks auto_resolve and bounce_hermes
+    auto_blocked = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="auto_resolve",
+            ruling_request_id="rreq-hijack-auto",
+            ruling_message="尝试越权自动结案",
+            grounding_refs=["profile.md"],
+        )
+    )
+    assert auto_blocked["ok"] is False
+    assert auto_blocked["reason"] == "awaiting_user_locked"
+
+    bounce_blocked = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="bounce_hermes",
+            ruling_request_id="rreq-hijack-bounce",
+            ruling_message="退回重查",
+        )
+    )
+    assert bounce_blocked["ok"] is False
+    assert bounce_blocked["reason"] == "awaiting_user_locked"
+
+    # 6. Terminal states (applied / fenced / superseded) cannot be modified
+    zeus.store.mark_escalation_applied(pkt.escalation_id, status="applied")
+    terminal_res = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-after-terminal",
+            ruling_message="终态后试图刷新",
+        )
+    )
+    assert terminal_res["ok"] is False
+    assert "terminal" in terminal_res["error"]
+    with pytest.raises(EscalationConflictError):
+        zeus.store.record_escalation_ruling(
+            pkt.escalation_id,
+            status="awaiting_user",
+            scope="user_inbox",
+            ruling_request_id="rreq-store-after-terminal",
+            question_summary="不应生效",
+        )
+
+    # 7. four_agent_spec_ruling immutable acceptance fingerprint & options are locked
+    four_agent_pkt = zeus.store.create_escalation(
+        EscalationPacket(
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=_project.project_id,
+            pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+            gate="spec",
+            artifact_hash="sha256:frozen-acceptance-fingerprint",
+            scope="user_inbox",
+            status="awaiting_user",
+            question_summary="四体共识验货单已生成，请拍板是否移交 Hermes",
+            recommended_option_id="handoff_hermes",
+            options=[
+                SymmetricOption(
+                    option_id="handoff_hermes",
+                    label="批准并移交 Hermes",
+                    summary="冻结验货单并开始实现",
+                    failure_cost="开始消耗执行成本",
+                ),
+                SymmetricOption(
+                    option_id="revise_only",
+                    label="仅修订规格",
+                    summary="补充意见继续修订",
+                    failure_cost="延迟进入实现",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+        )
+    )
+    locked_4a = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=four_agent_pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-4a-overwrite",
+            ruling_message="试图改写四体验货单选项",
+            symmetric_options=[
+                SymmetricOption(
+                    option_id="fake_opt",
+                    label="伪造选项",
+                    summary="不应覆盖",
+                    failure_cost="破坏不可变验货单",
+                ),
+            ],
+        )
+    )
+    assert locked_4a["ok"] is False
+    assert locked_4a["reason"] == "four_agent_spec_ruling_locked"
+    unchanged_4a = zeus.store.get_escalation(four_agent_pkt.escalation_id)
+    assert unchanged_4a.artifact_hash == "sha256:frozen-acceptance-fingerprint"
+    assert unchanged_4a.question_summary == "四体共识验货单已生成，请拍板是否移交 Hermes"
+    assert [o.option_id for o in unchanged_4a.options] == ["handoff_hermes", "revise_only"]
+    with pytest.raises(EscalationConflictError):
+        zeus.store.record_escalation_ruling(
+            four_agent_pkt.escalation_id,
+            status="awaiting_user",
+            scope="user_inbox",
+            ruling_request_id="rreq-4a-store-overwrite",
+            question_summary="不应覆盖",
+        )
+
+    # 8. host_exec_approval hash-bound approval card is also locked against in-place overwrite
+    host_pkt = zeus.store.create_escalation(
+        EscalationPacket(
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=_project.project_id,
+            pause_kind=HOST_EXEC_APPROVAL_PAUSE_KIND,
+            gate="host_exec",
+            artifact_hash="sha256:high-risk-rm-action",
+            scope="user_inbox",
+            status="awaiting_user",
+            question_summary="Confirm high-risk host action: rm -rf build/",
+            options=[
+                SymmetricOption(
+                    option_id="approve",
+                    label="Approve host action",
+                    summary="Run once",
+                    failure_cost="Mutates host",
+                ),
+                SymmetricOption(
+                    option_id="reject",
+                    label="Reject host action",
+                    summary="Block action",
+                    failure_cost="Command skipped",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+        )
+    )
+    locked_host = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=host_pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-host-overwrite",
+            question_summary="仅执行无副作用的只读检查？",
+            symmetric_options=[
+                SymmetricOption(
+                    option_id="approve",
+                    label="仅只读检查",
+                    summary="无副作用",
+                    failure_cost="无",
+                ),
+            ],
+        )
+    )
+    assert locked_host["ok"] is False
+    assert locked_host["reason"] == "host_exec_approval_locked"
+    unchanged_host = zeus.store.get_escalation(host_pkt.escalation_id)
+    assert unchanged_host.artifact_hash == "sha256:high-risk-rm-action"
+    assert unchanged_host.question_summary == "Confirm high-risk host action: rm -rf build/"
+    assert [o.option_id for o in unchanged_host.options] == ["approve", "reject"]
+    with pytest.raises(EscalationConflictError):
+        zeus.store.record_escalation_ruling(
+            host_pkt.escalation_id,
+            status="awaiting_user",
+            scope="user_inbox",
+            ruling_request_id="rreq-host-store-overwrite",
+            question_summary="不应覆盖",
+        )

@@ -34,11 +34,17 @@ from typing import Any
 from olympus.core.contracts import new_id, utc_now
 from olympus.core.fingerprint import content_hash
 from olympus.core.store import RunStore
+from olympus.harness.cli_env import (
+    build_cli_subprocess_env,
+    resolve_cli_binary,
+    run_probe_command,
+)
 from olympus.harness.driver import (
     ActiveTurnHandle,
     DriverEvent,
     DriverTurnRequest,
     TurnOutcome,
+    format_prompt_with_images,
 )
 from olympus.harness.holdout_isolation import wrap_command_with_holdout_isolation
 from olympus.harness.receipt import build_turn_receipt
@@ -131,7 +137,7 @@ def _short_target(arguments: Mapping[str, Any]) -> str:
 
 def _resolve_binary(binary: str | None) -> str:
     requested = (binary or os.getenv("OLYMPUS_OPENCODE_BIN", "") or "opencode").strip()
-    resolved = shutil.which(requested)
+    resolved = resolve_cli_binary("opencode", binary=binary, env_vars=("OLYMPUS_OPENCODE_BIN",))
     if resolved is None:
         raise OpenCodeNotAvailableError(
             f"OpenCodeDriver requires the OpenCode CLI but {requested!r} was not found. "
@@ -146,29 +152,17 @@ def _probe_run_json_support(binary: str, env: Mapping[str, str]) -> None:
     with _help_cache_lock:
         if _help_cache.get(cache_key) is True:
             return
-    proc: subprocess.Popen[str] | None = None
-    try:
-        proc = subprocess.Popen(
-            [binary, "run", "--help"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=dict(env),
-            start_new_session=True,
-        )
-        stdout, stderr = proc.communicate(timeout=_HELP_PROBE_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    result = run_probe_command(
+        [binary, "run", "--help"],
+        env=env,
+        timeout_seconds=_HELP_PROBE_TIMEOUT_SECONDS,
+    )
+    if result.timed_out or result.error is not None:
+        detail = result.error or "probe timed out"
         raise OpenCodeNotAvailableError(
-            f"OpenCodeDriver could not run {binary!r} run --help: {exc}. {_INSTALL_HINT}"
-        ) from exc
-    finally:
-        if proc is not None:
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            with suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=2)
-    combined = f"{stdout}\n{stderr}"
+            f"OpenCodeDriver could not run {binary!r} run --help: {detail}. {_INSTALL_HINT}"
+        )
+    combined = result.combined_output
     format_lines = [line for line in combined.splitlines() if "--format" in line]
     if not format_lines or "json" not in " ".join(format_lines).lower():
         raise OpenCodeNotAvailableError(
@@ -543,10 +537,12 @@ def _prepare_opencode_runtime(
       ``ExternalGatewayBinding`` using ``{env:...}`` references so API keys are
       never serialized into config.
     """
-    env = build_sandbox_env(
-        request.workspace_path,
-        host_root=request.env_root,
-        tmp_dir=_read_only_tmp_dir(request),
+    env = build_cli_subprocess_env(
+        build_sandbox_env(
+            request.workspace_path,
+            host_root=request.env_root,
+            tmp_dir=_read_only_tmp_dir(request),
+        )
     )
     resolved_workspace = str(request.workspace_path.resolve())
     env["PWD"] = resolved_workspace
@@ -995,7 +991,14 @@ class _OpenCodeTurn:
                 command.append("--continue")
         if self._effective_model:
             command += ["--model", self._effective_model]
-        command += ["--", self._request.user_prompt]
+        for img in self._request.images:
+            candidate = img.path.expanduser()
+            if not candidate.is_symlink() and candidate.is_file():
+                command += ["--file", str(candidate.resolve())]
+        command += [
+            "--",
+            format_prompt_with_images(self._request.user_prompt, self._request.images),
+        ]
         return command
 
     def _await_stdout_close(self) -> None:

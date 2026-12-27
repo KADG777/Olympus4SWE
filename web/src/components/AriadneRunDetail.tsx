@@ -21,7 +21,7 @@ import { InspectorDock } from "./InspectorDock";
 import { ClarifyPanel, IntentCard } from "./IntentClarify";
 import { StageHeader } from "./StageHeader";
 import { ReplayDialog } from "./TaskReplay";
-import { TopologyView } from "./TopologyView";
+import { DeliveryOutputBanner, TopologyView } from "./TopologyView";
 import { DesignView, MatrixView, WaterfallView } from "./Views";
 import type { NyxOpenRequest } from "./ZeusShell";
 import { UiBadge } from "./ui/badge";
@@ -244,9 +244,10 @@ export function AriadneRunDetail({
           <StageHeader workbench={workbench} state={state} onReplay={() => openReplay()} />
           <div className="stage-inline">
             <HitlBanner workbench={workbench} state={state} />
+            <DeliveryOutputBanner workbench={workbench} state={state} />
             <IntentCard state={state} />
             <ClarifyPanel workbench={workbench} state={state} />
-            <DeliberationPanel workbench={workbench} state={state} />
+            <DeliberationPanel key={runId} workbench={workbench} state={state} />
           </div>
           <TopologyView workbench={workbench} state={state} />
           <DesignView state={state} workbench={workbench} />

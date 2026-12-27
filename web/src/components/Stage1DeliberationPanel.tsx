@@ -7,6 +7,7 @@ import type {
 import { useT } from "../i18n";
 import type { Workbench } from "../state/workbench";
 import { CompactItemActions } from "./DeliberationActions";
+import { FourAgentDeliberationPanel } from "./FourAgentDeliberationPanel";
 import { Badge } from "./ui";
 
 const PERSPECTIVE_META: Record<string, { label: string; cls: string }> = {
@@ -125,10 +126,25 @@ function Stage1ChoiceCard({ choice, ambiguity, targetLabel, disabled, onConfirm 
   );
 }
 
-export function Stage1DeliberationPanel({ stage1, spec, hasStage2, busy, runAction, workbench }: {
-  stage1: DeliberationStage1View; spec: GoalSpec | null | undefined; hasStage2: boolean;
-  busy: boolean; runAction: (fn: () => Promise<void>) => Promise<void>; workbench: Workbench;
+export function Stage1DeliberationPanel({ runId, stage1, spec, specApproved = false, hasStage2, busy, runAction, workbench }: {
+  runId: string;
+  stage1: DeliberationStage1View; spec: GoalSpec | null | undefined; specApproved?: boolean; hasStage2: boolean;
+  busy: boolean; runAction: (fn: () => Promise<unknown>) => Promise<void>; workbench: Workbench;
 }) {
+  if (stage1.four_agent) {
+    return (
+      <FourAgentDeliberationPanel
+        runId={runId}
+        fourAgent={stage1.four_agent}
+        spec={spec}
+        specApproved={specApproved}
+        hasStage2={hasStage2}
+        busy={busy}
+        runAction={runAction}
+        workbench={workbench}
+      />
+    );
+  }
   const t = useT();
   const openAmbs = spec?.open_ambiguities || [];
   const notes: CritiqueNote[] = stage1.merged_notes || [];

@@ -45,8 +45,10 @@ export const retryNextStep = (): string => tr("等待本次调用返回");
 export const WORKFLOW_LABELS = localized<Record<string, string>>({
   deliberative_blueprint: "多方论证蓝图",
   direct_agent: "直接执行",
+  hermes_orchestrator: "Hermes 自由编排",
   product_blueprint: "产品蓝图",
   full_sdlc_tdd: "全流程 TDD",
+  full_sdlc_tdd_review: "全流程 TDD · 完整需求评审",
   investigate: "只读调查",
   pstack_arena: "多方案竞赛",
   pstack_bugfix: "故障修复",
@@ -59,6 +61,7 @@ export const WORKFLOW_SELECT_LABELS = localized<Record<string, string>>({
   deliberative_blueprint: "deliberative_blueprint · 多方论证蓝图（双阶段盲议 + 人工选型）",
   product_blueprint: "product_blueprint · 产品蓝图（仅规划，不写代码）",
   full_sdlc_tdd: "full_sdlc_tdd · 全流程研发（含沙盒写代码 + 验收）",
+  full_sdlc_tdd_review: "full_sdlc_tdd_review · 完整需求评审与全流程研发",
   repo_fast_patch: "repo_fast_patch · 快速补丁（跳过架构直改代码）",
 });
 
@@ -69,6 +72,8 @@ export const WORKFLOW_SUMMARY = localized<Record<string, string>>({
     "需求对齐 → 白盒架构 → Wave 0/1/2 任务拆解后结束；含 3 道人工关口，不写仓库代码。",
   full_sdlc_tdd:
     "需求对齐 → 白盒架构 → 任务拆解 → 隔离沙盒并发写代码与冷启动验收；含 3 道人工关口。",
+  full_sdlc_tdd_review:
+    "四个智能体拆解需求、独立分析、交叉评审并汇总。需求、架构和计划分别由人工确认，再进入执行与验收。",
   repo_fast_patch: "跳过白盒架构，基于 GoalSpec 拆解后直接改代码并验收；人工关口全自动放行。",
 });
 
@@ -236,6 +241,10 @@ export function statusMeta(status: string | null | undefined, riskReason?: strin
     case "failed":
     case "error":
       return { label: tr("失败"), variant: "bad", glyph: "✕" };
+    case "timed_out":
+      return { label: tr("超时"), variant: "bad", glyph: "◷" };
+    case "queued":
+      return { label: tr("排队中"), variant: "warn", glyph: "◷" };
     case "paused":
       return { label: tr("已暂停"), variant: "warn", glyph: "◷" };
     case "ready":
@@ -300,6 +309,13 @@ const PROGRESS_LABELS = localized<Record<string, string>>({
   "post_dag.repair_turn_completed": "交付修复轮次完成",
   "post_dag.repair_applied": "交付修复已应用",
   "post_dag.repair_rejected": "交付修复被拒绝",
+  "hermes.worker_spawned": "Hermes 已派发 Worker",
+  "hermes.worker_completed": "Hermes Worker 已完成",
+  "hermes.worker_failed": "Hermes Worker 执行失败",
+  "hermes.worker_timed_out": "Hermes Worker 执行超时",
+  "hermes.worker_cancelled": "Hermes Worker 已取消",
+  "hermes.worker_promoted": "Hermes Worker 变更已合入",
+  "hermes.worker_promotion_rejected": "Hermes Worker 合入被拦截",
 });
 
 export function progressText(event: RunProgressItem | null | undefined): string {
@@ -325,6 +341,32 @@ export function currentStage(projection: RunProjection): CurrentStage {
     return { key: projection.status, label: statusMeta(projection.status).label };
   }
   const node = workflow.current_node || workflow.paused?.node || workflow.failed_node;
+  if (!node && projection.workflow_name === "hermes_orchestrator") {
+    const workers = projection.hermes_workers ?? [];
+    if (workers.some((worker) => worker.status === "running" || worker.status === "queued")) {
+      return { key: "hermes_orchestrator", label: tr("Hermes 编排执行中") };
+    }
+    const latest = workers[0];
+    if (latest?.status === "cancelled") {
+      return {
+        key: "hermes_orchestrator",
+        label: latest.stop_reason
+          ? tr("Hermes 编排已中断（已取消 · {reason}）", { reason: latest.stop_reason })
+          : tr("Hermes 编排已中断（已取消）"),
+      };
+    }
+    if (latest?.status === "failed" || latest?.status === "timed_out") {
+      return {
+        key: "hermes_orchestrator",
+        label: latest.stop_reason
+          ? tr("Hermes 编排已中断（失败 · {reason}）", { reason: latest.stop_reason })
+          : tr("Hermes 编排已中断（执行失败）"),
+      };
+    }
+    if (workers.length > 0 || projection.status === "running") {
+      return { key: "hermes_orchestrator", label: tr("Hermes 自由编排") };
+    }
+  }
   const stages = projection.stage_pipeline || [];
   const stage =
     stages.find(({ status }) => status === "blocked") ||

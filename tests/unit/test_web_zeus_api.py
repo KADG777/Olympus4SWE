@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
@@ -11,14 +12,19 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
-from olympus.core.contracts import DelegationRecord, ProjectRecord
-from olympus.core.global_contracts import EscalationPacket, SymmetricOption
+from olympus.core.contracts import DelegationRecord, ProjectRecord, RunStatus
+from olympus.core.global_contracts import (
+    EscalationPacket,
+    SymmetricOption,
+    build_effective_ruling_message,
+)
 from olympus.core.global_store import GlobalStore
 from olympus.core.store import RunStore
 from olympus.memory.contracts import DreamReport, MemoryVerificationReport
 from olympus.memory.dream import persist_dream_report
 from olympus.memory.vault import NyxVault
 from olympus.providers.types import LLMResponse, MockLLMProvider, UsageStats
+from olympus.session.provisioning import ProjectProvisioner
 from olympus.session.zeus import ZeusConfig, ZeusEscalationResumeResult, ZeusService
 from olympus.web.server import AriadneApp, create_fastapi_app
 
@@ -73,7 +79,14 @@ def test_olympus_home_isolation_and_empty_home_read_safety(tmp_path: Path) -> No
     engine_body = engine.json()
     assert engine_body["ok"] is True
     assert engine_body["olympus_home"] == str(expected_home)
-    assert {d["name"] for d in engine_body["drivers"]} >= {"pi", "opencode", "codebuddy", "codex"}
+    assert {d["name"] for d in engine_body["drivers"]} >= {
+        "pi",
+        "opencode",
+        "codebuddy",
+        "codex",
+        "zcode",
+        "antigravity",
+    }
     assert engine_body["budget"] == {
         "total_runs": 0,
         "active_runs": 0,
@@ -1124,3 +1137,864 @@ def test_zeus_project_qa_aliases_runtime_config_and_distill_api(tmp_path: Path) 
     assert swept_idle[0].generation == 1
     assert swept_idle[0].trigger == "idle_auto"
     assert len(client.get(f"/api/zeus/digests?thread_id={tid}").json()["digests"]) == 2
+
+
+def _wait_turn_any_terminal(
+    client: TestClient,
+    turn_id: str,
+    *,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        resp = client.get(f"/api/zeus/turns/{turn_id}")
+        assert resp.status_code == 200
+        turn = resp.json()["turn"]
+        if turn["status"] in ("completed", "failed", "cancelled"):
+            return turn
+        time.sleep(0.02)
+    raise AssertionError(f"Turn {turn_id} did not finish within {timeout}s")
+
+
+def _wait_thread_idle(
+    client: TestClient,
+    thread_id: str,
+    *,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        detail = client.get(f"/api/zeus/threads/{thread_id}").json()
+        if detail["active_turn"] is None and not detail["queued_messages"]:
+            return detail
+        time.sleep(0.02)
+    raise AssertionError(f"Thread {thread_id} did not settle to idle within {timeout}s")
+
+
+def test_zeus_native_steer_persists_user_message_and_increments_steer_count(
+    tmp_path: Path,
+) -> None:
+    from olympus.harness.driver import DriverTurnRequest, TurnOutcome
+
+    home = tmp_path / "olympus-home"
+    handle_ready = threading.Event()
+    release_turn = threading.Event()
+    steered_payloads: list[tuple[str, str]] = []
+
+    class _SteerableHandle:
+        @property
+        def supports_steer(self) -> bool:
+            return True
+
+        def steer(self, guidance: str, *, source: str) -> bool:
+            steered_payloads.append((guidance, source))
+            return True
+
+        def cancel(self, *, reason: str) -> None:
+            del reason
+            release_turn.set()
+
+    class _SteerableDriver:
+        name = "pi"
+
+        def run_turn(
+            self,
+            request: DriverTurnRequest,
+            *,
+            on_event: Any = None,
+            on_handle: Any = None,
+        ) -> TurnOutcome:
+            del on_event
+            if on_handle is not None:
+                on_handle(_SteerableHandle())
+            handle_ready.set()
+            release_turn.wait(timeout=5.0)
+            combined = ", ".join(g for g, _ in steered_payloads)
+            return TurnOutcome(
+                completed=True,
+                stop_reason="completed",
+                final_content=f"Handled '{request.user_prompt}' with steer [{combined}]",
+                steps_taken=2,
+                native_session_persisted=True,
+            )
+
+    def _factory(**kwargs: Any) -> ZeusService:
+        svc = ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=kwargs["olympus_home"]),
+        )
+        svc._resolve_host_driver = lambda: (_SteerableDriver(), {})  # type: ignore[method-assign]
+        return svc
+
+    app, client = _make_client(tmp_path, olympus_home=home, zeus_service_factory=_factory)
+    tid = client.post("/api/zeus/threads", json={"title": "Native Steer"}).json()["thread"][
+        "thread_id"
+    ]
+
+    first = client.post(f"/api/zeus/threads/{tid}/messages", json={"message": "Initial task"})
+    assert first.status_code == 200
+    turn_id = first.json()["turn"]["turn_id"]
+    assert handle_ready.wait(timeout=3.0)
+
+    # Active turn exposes supports_steer=True on detail + SSE snapshot.
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        detail = client.get(f"/api/zeus/threads/{tid}").json()
+        if detail["active_turn"] and detail["active_turn"]["supports_steer"]:
+            break
+        time.sleep(0.02)
+    assert detail["active_turn"]["supports_steer"] is True
+    snap = app.zeus_bridge.build_stream_snapshot()
+    assert any(t.turn_id == turn_id and t.supports_steer for t in snap.active_turns)
+
+    # Native steer injects live, persists user message, and bumps steer_count.
+    steered = client.post(
+        f"/api/zeus/threads/{tid}/steer",
+        json={"message": "Focus on harness layer", "mode": "steer"},
+    )
+    assert steered.status_code == 200
+    steered_body = steered.json()
+    assert steered_body["action"] == "steered"
+    assert steered_body["message_id"] is not None
+    assert steered_body["turn"]["steer_count"] == 1
+    assert steered_payloads == [("Focus on harness layer", "user_web")]
+
+    release_turn.set()
+    done = _wait_turn_any_terminal(client, turn_id)
+    assert done["status"] == "completed"
+
+    final_detail = _wait_thread_idle(client, tid)
+    contents = [(m["role"], m["content"]) for m in final_detail["messages"]]
+    assert contents[0] == ("user", "Initial task")
+    assert contents[1] == ("user", "Focus on harness layer")
+    assert contents[2][0] == "assistant"
+    assert "Focus on harness layer" in contents[2][1]
+    marker = home / "zeus_sessions" / tid / "g0" / "pi" / ".session_ready"
+    assert marker.is_file()
+
+
+def test_zeus_soft_steer_fallback_cancels_clears_session_ready_and_continues(
+    tmp_path: Path,
+) -> None:
+    from olympus.harness.driver import DriverTurnRequest, TurnOutcome
+
+    home = tmp_path / "olympus-home"
+    turn1_ready = threading.Event()
+    turn1_cancel = threading.Event()
+    cancel_reasons: list[str] = []
+    seen_prompts: list[str] = []
+    call_count = 0
+
+    class _CancelOnlyHandle:
+        @property
+        def supports_steer(self) -> bool:
+            return False
+
+        def steer(self, guidance: str, *, source: str) -> bool:
+            del guidance, source
+            return False
+
+        def cancel(self, *, reason: str) -> None:
+            cancel_reasons.append(reason)
+            turn1_cancel.set()
+
+    class _CancelOnlyDriver:
+        name = "opencode"
+
+        def run_turn(
+            self,
+            request: DriverTurnRequest,
+            *,
+            on_event: Any = None,
+            on_handle: Any = None,
+        ) -> TurnOutcome:
+            nonlocal call_count
+            del on_event
+            call_count += 1
+            seen_prompts.append(request.user_prompt)
+            if call_count == 1:
+                if on_handle is not None:
+                    on_handle(_CancelOnlyHandle())
+                turn1_ready.set()
+                turn1_cancel.wait(timeout=5.0)
+                return TurnOutcome(
+                    completed=False,
+                    stop_reason="cancelled",
+                    final_content="",
+                    steps_taken=1,
+                    native_session_persisted=False,
+                )
+            return TurnOutcome(
+                completed=True,
+                stop_reason="completed",
+                final_content=f"Continued after soft steer ({call_count})",
+                steps_taken=1,
+                native_session_persisted=True,
+            )
+
+    def _factory(**kwargs: Any) -> ZeusService:
+        svc = ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=kwargs["olympus_home"]),
+        )
+        svc._resolve_host_driver = lambda: (_CancelOnlyDriver(), {})  # type: ignore[method-assign]
+        return svc
+
+    _, client = _make_client(tmp_path, olympus_home=home, zeus_service_factory=_factory)
+    tid = client.post("/api/zeus/threads", json={"title": "Soft Steer"}).json()["thread"][
+        "thread_id"
+    ]
+
+    # Seed an existing session_dir (.session_ready + native session_id.txt) to verify cancel
+    # wipes the stale native session directory before turn 2 reconstructs history.
+    session_dir = home / "zeus_sessions" / tid / "g0" / "opencode"
+    marker = session_dir / ".session_ready"
+    stale_native = session_dir / "session_id.txt"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    marker.write_text(f"{tid}-g0\n", encoding="utf-8")
+    stale_native.write_text("ses_stale_123\n", encoding="utf-8")
+
+    first = client.post(f"/api/zeus/threads/{tid}/messages", json={"message": "Analyze repo A"})
+    assert first.status_code == 200
+    turn1_id = first.json()["turn"]["turn_id"]
+    assert turn1_ready.wait(timeout=3.0)
+
+    # Steer on supports_steer=False driver degrades to soft_steered.
+    steered = client.post(
+        f"/api/zeus/threads/{tid}/steer",
+        json={"message": "Switch to repo B instead", "mode": "steer"},
+    )
+    assert steered.status_code == 200
+    body = steered.json()
+    assert body["action"] == "soft_steered"
+    assert body["queued_message"]["mode"] == "steer"
+    assert body["queued_message"]["message"] == "Switch to repo B instead"
+
+    turn1 = _wait_turn_any_terminal(client, turn1_id)
+    assert turn1["status"] == "cancelled"
+    assert turn1["assistant_message_id"] is None
+    assert cancel_reasons == ["soft_steer"]
+
+    # Turn 2 drains automatically, receives full reconstructed history, and finishes cleanly.
+    final_detail = _wait_thread_idle(client, tid)
+    assert call_count == 2
+    assert not stale_native.exists()
+    assert "[USER]\nAnalyze repo A" in seen_prompts[1]
+    assert "Switch to repo B instead" in seen_prompts[1]
+
+    roles_and_contents = [(m["role"], m["content"]) for m in final_detail["messages"]]
+    assert roles_and_contents == [
+        ("user", "Analyze repo A"),
+        ("user", "Switch to repo B instead"),
+        ("assistant", "Continued after soft steer (2)"),
+    ]
+    assert marker.is_file()
+
+
+def test_zeus_queue_drains_after_failure_and_idle_steer_starts_turn(
+    tmp_path: Path,
+) -> None:
+    started = threading.Event()
+    release_first = threading.Event()
+    calls: list[str] = []
+
+    class _ScriptedZeus:
+        def __init__(self, olympus_home: Path) -> None:
+            self._svc = ZeusService(
+                provider=MockLLMProvider(
+                    responses=[
+                        LLMResponse(content="Reply idle", usage=UsageStats()),
+                        LLMResponse(content="Reply queued B", usage=UsageStats()),
+                        LLMResponse(content="Reply queued C", usage=UsageStats()),
+                    ]
+                ),
+                config=ZeusConfig(olympus_home=olympus_home),
+            )
+
+        def send_message(
+            self,
+            message: str,
+            *,
+            thread_id: str | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            del kwargs
+            calls.append(message)
+            if message == "failing turn 1":
+                started.set()
+                release_first.wait(timeout=5.0)
+                raise RuntimeError("transient backend failure")
+            return self._svc.send_message(message, thread_id=thread_id)
+
+    home = tmp_path / "olympus-home"
+    shared = _ScriptedZeus(home)
+    app, client = _make_client(
+        tmp_path,
+        olympus_home=home,
+        zeus_service_factory=lambda **_: shared,
+    )
+    tid = client.post("/api/zeus/threads", json={"title": "Queue Drain"}).json()["thread"][
+        "thread_id"
+    ]
+
+    # 1. Calling /steer on an idle thread starts a turn immediately (zero race drop).
+    idle_resp = client.post(
+        f"/api/zeus/threads/{tid}/steer",
+        json={"message": "idle start", "mode": "queue"},
+    )
+    assert idle_resp.status_code == 200
+    assert idle_resp.json()["action"] == "started"
+    _wait_turn_any_terminal(client, idle_resp.json()["turn"]["turn_id"])
+    _wait_thread_idle(client, tid)
+
+    # 2. Start a turn that will fail, enqueue two follow-ups while running, verify both drain.
+    failing = client.post(f"/api/zeus/threads/{tid}/messages", json={"message": "failing turn 1"})
+    assert failing.status_code == 200
+    failing_tid = failing.json()["turn"]["turn_id"]
+    assert started.wait(timeout=3.0)
+
+    q1 = client.post(
+        f"/api/zeus/threads/{tid}/steer",
+        json={"message": "queued follow-up 1", "mode": "queue"},
+    )
+    q2 = client.post(
+        f"/api/zeus/threads/{tid}/steer",
+        json={"message": "queued follow-up 2", "mode": "queue"},
+    )
+    assert q1.status_code == 200 and q1.json()["action"] == "queued"
+    assert q2.status_code == 200 and q2.json()["action"] == "queued"
+
+    detail_busy = client.get(f"/api/zeus/threads/{tid}").json()
+    assert [m["message"] for m in detail_busy["queued_messages"]] == [
+        "queued follow-up 1",
+        "queued follow-up 2",
+    ]
+    snap_busy = app.zeus_bridge.build_stream_snapshot()
+    assert [m.message for m in snap_busy.queued_messages] == [
+        "queued follow-up 1",
+        "queued follow-up 2",
+    ]
+
+    release_first.set()
+    failed_turn = _wait_turn_any_terminal(client, failing_tid)
+    assert failed_turn["status"] == "failed"
+
+    final_detail = _wait_thread_idle(client, tid)
+    assert calls == ["idle start", "failing turn 1", "queued follow-up 1", "queued follow-up 2"]
+    assistant_replies = [
+        m["content"] for m in final_detail["messages"] if m["role"] == "assistant"
+    ]
+    assert assistant_replies == ["Reply idle", "Reply queued B", "Reply queued C"]
+
+
+def test_zeus_cancel_turn_before_handle_idempotent_and_clear_queue(tmp_path: Path) -> None:
+    entered = threading.Event()
+    allow_publish = threading.Event()
+    cancelled_via_handle = threading.Event()
+
+    class _LateHandle:
+        @property
+        def supports_steer(self) -> bool:
+            return False
+
+        def steer(self, guidance: str, *, source: str) -> bool:
+            del guidance, source
+            return False
+
+        def cancel(self, *, reason: str) -> None:
+            del reason
+            cancelled_via_handle.set()
+
+    class _LateHandleZeus:
+        def send_message(
+            self,
+            message: str,
+            *,
+            thread_id: str | None = None,
+            on_handle: Any = None,
+            cancel_event: threading.Event | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            del message, thread_id, kwargs
+            entered.set()
+            allow_publish.wait(timeout=5.0)
+            if on_handle is not None:
+                on_handle(_LateHandle())
+            assert cancel_event is not None and cancel_event.is_set()
+            assert cancelled_via_handle.wait(timeout=2.0)
+            from olympus.session.zeus import ZeusTurnCancelledError
+
+            raise ZeusTurnCancelledError(stop_reason="cancelled")
+
+    _, client = _make_client(
+        tmp_path,
+        zeus_service_factory=lambda **_: _LateHandleZeus(),
+    )
+    assert client.post("/api/zeus/turns/zturn-missing/cancel").status_code == 404
+
+    tid = client.post("/api/zeus/threads", json={"title": "Cancel Race"}).json()["thread"][
+        "thread_id"
+    ]
+    started = client.post(f"/api/zeus/threads/{tid}/messages", json={"message": "slow work"})
+    turn_id = started.json()["turn"]["turn_id"]
+    assert entered.wait(timeout=3.0)
+
+    # Enqueue one follow-up, then cancel with clear_queue=True before handle is published.
+    queued = client.post(
+        f"/api/zeus/threads/{tid}/steer",
+        json={"message": "should be cleared", "mode": "queue"},
+    )
+    assert queued.status_code == 200
+
+    cancel_resp = client.post(
+        f"/api/zeus/turns/{turn_id}/cancel",
+        json={"reason": "user_stop", "clear_queue": True},
+    )
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.json()["turn"]["cancel_requested"] is True
+
+    allow_publish.set()
+    done = _wait_turn_any_terminal(client, turn_id)
+    assert done["status"] == "cancelled"
+
+    # Idempotent second cancel returns 200 with terminal cancelled status.
+    replay = client.post(f"/api/zeus/turns/{turn_id}/cancel")
+    assert replay.status_code == 200
+    assert replay.json()["turn"]["status"] == "cancelled"
+
+    settled = _wait_thread_idle(client, tid)
+    assert settled["queued_messages"] == []
+
+
+def test_patch_zeus_project_rename_syncs_workspaces_and_handles_errors(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+
+    from olympus.session.provisioning import ProjectProvisioner
+
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    created = provisioner.create_project(name="RedNode", slug="rednode", init_git=False)
+
+    app, client = _make_client(tmp_path, olympus_home=home)
+    # Also register the same workspace root in the web server's primary RunStore
+    app.store.register_workspace(
+        name="RedNode",
+        root_path=created.project.root_path,
+        is_git_repo=False,
+    )
+
+    resp = client.patch(
+        "/api/zeus/projects/rednode",
+        json={"name": "  RedNode Platform  ", "keep_old_alias": True},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["project"]["slug"] == "rednode"
+    assert body["project"]["name"] == "RedNode Platform"
+    assert body["project"]["root_path"] == created.project.root_path
+    assert body["project"]["aliases"] == ["RedNode"]
+
+    # /api/workspaces reflects the renamed display name (both sub-DB and main store synced)
+    ws_resp = client.get("/api/workspaces")
+    assert ws_resp.status_code == 200
+    matched = [
+        ws
+        for ws in ws_resp.json()["workspaces"]
+        if ws["root_path"] == created.project.root_path
+    ]
+    assert len(matched) == 1
+    assert matched[0]["name"] == "RedNode Platform"
+
+    # keep_old_alias=False preserves existing aliases without adding the previous name
+    resp2 = client.patch(
+        "/api/zeus/projects/rednode",
+        json={"name": "RedNode Studio", "keep_old_alias": False},
+    )
+    assert resp2.status_code == 200
+    assert resp2.json()["project"]["name"] == "RedNode Studio"
+    assert resp2.json()["project"]["aliases"] == ["RedNode"]
+
+    # 400 on invalid names (whitespace-only, control characters, >120 chars)
+    for bad_name in ("   ", "Bad\nName", "x" * 121):
+        bad_resp = client.patch("/api/zeus/projects/rednode", json={"name": bad_name})
+        assert bad_resp.status_code == 400, bad_resp.text
+
+    # 404 on unknown slug
+    missing_resp = client.patch("/api/zeus/projects/no-such-project", json={"name": "Valid Name"})
+    assert missing_resp.status_code == 404
+
+
+def test_zeus_chat_and_bridge_project_rename_sync_primary_run_store(tmp_path: Path) -> None:
+    from olympus.providers.types import LLMResponse, ToolCall
+    from olympus.session.provisioning import ProjectProvisioner
+    from olympus.session.zeus import ZeusConfig, ZeusService
+    from olympus.web.zeus_schemas import RenameProjectRequest
+
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    created = provisioner.create_project(name="RedNode", slug="rednode", init_git=False)
+
+    class _RenameScriptProvider:
+        provider_name = "fake"
+        model_name = "fake-zeus"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, *args: Any, **kwargs: Any) -> LLMResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="call_rename_1",
+                            name="manage_project",
+                            arguments={
+                                "action": "rename",
+                                "project_ref": "rednode",
+                                "name": "Blacknote",
+                            },
+                        )
+                    ],
+                )
+            return LLMResponse(content="Renamed RedNode to Blacknote.")
+
+    def _factory(olympus_home: Path, **_: Any) -> ZeusService:
+        return ZeusService(
+            provider=_RenameScriptProvider(),  # type: ignore[arg-type]
+            config=ZeusConfig(olympus_home=olympus_home, use_external_host_driver=False),
+        )
+
+    app, client = _make_client(tmp_path, olympus_home=home, zeus_service_factory=_factory)
+    app.store.register_workspace(
+        name="RedNode",
+        root_path=created.project.root_path,
+        is_git_repo=False,
+    )
+
+    tid = client.post("/api/zeus/threads", json={"title": "Rename"}).json()["thread"]["thread_id"]
+    send = client.post(
+        f"/api/zeus/threads/{tid}/messages",
+        json={"message": "Rename RedNode to Blacknote"},
+    )
+    assert send.status_code == 200, send.text
+    done = _wait_turn_terminal(client, send.json()["turn"]["turn_id"])
+    assert done["status"] == "completed", done
+
+    ws_after_chat = [
+        ws
+        for ws in client.get("/api/workspaces").json()["workspaces"]
+        if ws["root_path"] == created.project.root_path
+    ]
+    assert len(ws_after_chat) == 1
+    assert ws_after_chat[0]["name"] == "Blacknote"
+
+    bridge_resp = app.zeus_bridge.rename_project(
+        "rednode",
+        RenameProjectRequest(name="Blacknote Studio", keep_old_alias=False),
+    )
+    assert bridge_resp.project.name == "Blacknote Studio"
+    ws_after_bridge = [
+        ws
+        for ws in client.get("/api/workspaces").json()["workspaces"]
+        if ws["root_path"] == created.project.root_path
+    ]
+    assert len(ws_after_bridge) == 1
+    assert ws_after_bridge[0]["name"] == "Blacknote Studio"
+
+
+def test_zeus_project_archive_unarchive_and_include_archived_filters(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    proj_a = provisioner.create_project(
+        name="Blacknote", slug="blacknote-a", init_git=False
+    ).project
+    proj_b = provisioner.create_project(
+        name="Blacknote", slug="blacknote-b", init_git=False
+    ).project
+    keep_file = Path(proj_b.root_path) / "README.md"
+    original_readme = keep_file.read_text(encoding="utf-8")
+
+    app, client = _make_client(tmp_path, olympus_home=home)
+    app.store.register_workspace(name=proj_a.name, root_path=proj_a.root_path, is_git_repo=False)
+    app.store.register_workspace(name=proj_b.name, root_path=proj_b.root_path, is_git_repo=False)
+
+    # Archive proj_b without touching files on disk.
+    arch = client.post("/api/zeus/projects/blacknote-b/archive", json={})
+    assert arch.status_code == 200, arch.text
+    assert arch.json()["project"]["is_archived"] is True
+    assert keep_file.read_text(encoding="utf-8") == original_readme
+
+    # Idempotent repeat archive succeeds.
+    arch_again = client.post("/api/zeus/projects/blacknote-b/archive")
+    assert arch_again.status_code == 200
+    assert arch_again.json()["project"]["is_archived"] is True
+
+    # GET /api/zeus/projects supports include_archived filtering (default True).
+    all_projects = client.get("/api/zeus/projects").json()["projects"]
+    assert {p["slug"]: p["is_archived"] for p in all_projects} == {
+        "blacknote-a": False,
+        "blacknote-b": True,
+    }
+    active_only = client.get("/api/zeus/projects?include_archived=false").json()["projects"]
+    assert [p["slug"] for p in active_only] == ["blacknote-a"]
+
+    # GET /api/workspaces exposes is_archived and supports include_archived=false.
+    all_ws = client.get("/api/workspaces").json()["workspaces"]
+    by_root = {ws["root_path"]: ws for ws in all_ws}
+    assert by_root[proj_a.root_path]["is_archived"] is False
+    assert by_root[proj_b.root_path]["is_archived"] is True
+    active_ws = client.get("/api/workspaces?include_archived=false").json()["workspaces"]
+    active_roots = {ws["root_path"] for ws in active_ws}
+    assert proj_a.root_path in active_roots
+    assert proj_b.root_path not in active_roots
+
+    # Unarchive restores active status idempotently.
+    unarch = client.post("/api/zeus/projects/blacknote-b/unarchive")
+    assert unarch.status_code == 200, unarch.text
+    assert unarch.json()["project"]["is_archived"] is False
+    unarch_again = client.post("/api/zeus/projects/blacknote-b/unarchive")
+    assert unarch_again.status_code == 200
+    assert unarch_again.json()["project"]["is_archived"] is False
+
+    # Unknown slug -> 404.
+    assert client.post("/api/zeus/projects/no-such-slug/archive").status_code == 404
+    assert client.post("/api/zeus/projects/no-such-slug/unarchive").status_code == 404
+
+
+def test_zeus_project_archive_guards_active_runs_and_delegations(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    proj = provisioner.create_project(
+        name="Active Service", slug="active-svc", init_git=False
+    ).project
+
+    app, client = _make_client(tmp_path, olympus_home=home)
+    app.store.create_run(
+        run_id="run-active-archive-guard",
+        title="Live execution",
+        workspace_root=proj.root_path,
+    )
+    app.store.set_run_status("run-active-archive-guard", RunStatus.RUNNING)
+
+    listed = client.get("/api/zeus/projects").json()["projects"]
+    assert len(listed) == 1
+    assert listed[0]["active_run_count"] == 1
+
+    # Archiving without force=true is blocked with 409 Conflict.
+    blocked = client.post("/api/zeus/projects/active-svc/archive", json={"force": False})
+    assert blocked.status_code == 409, blocked.text
+    assert "force=true" in blocked.json()["error"]
+    assert client.get("/api/zeus/projects").json()["projects"][0]["is_archived"] is False
+
+    # Explicit force=true archives without deleting files on disk.
+    forced = client.post("/api/zeus/projects/active-svc/archive", json={"force": True})
+    assert forced.status_code == 200, forced.text
+    assert forced.json()["project"]["is_archived"] is True
+    assert Path(proj.root_path).is_dir()
+
+
+def test_legacy_empty_blocked_escalation_read_fallback_and_resolve(tmp_path: Path) -> None:
+    """GET /api/escalations projects default options for legacy empty blocked tickets read-only."""
+    home = tmp_path / "olympus-home"
+    proj_root = tmp_path / "legacy-repo"
+    proj_root.mkdir()
+    proj_state = proj_root / ".olympus"
+    proj_state.mkdir()
+
+    db_path = home / "global.db"
+    gstore = GlobalStore(db_path)
+    vault = NyxVault(home)
+    vault.write_project("legacy-repo", "# Legacy Repo\n")
+
+    project = gstore.create_project(
+        ProjectRecord(
+            slug="legacy-repo",
+            name="Legacy Repo",
+            root_path=str(proj_root),
+            state_dir=str(proj_state),
+            context_path=str(vault.project_path("legacy-repo")),
+        )
+    )
+    thread = gstore.get_or_create_zeus_thread(title="Legacy Blocked Thread")
+    delegation = gstore.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective="Recover blocked slice",
+            status="awaiting_human",
+            dispatched_run_ids=["run-legacy-01"],
+            summary="Waiting on user ruling",
+        )
+    )
+
+    legacy_blocked = gstore.create_escalation(
+        EscalationPacket(
+            escalation_id="esc-f377b52dee2e",
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            run_id="run-legacy-01",
+            pause_kind="blocked",
+            category="blocked",
+            risk_tier="medium",
+            scope="user_inbox",
+            status="awaiting_user",
+            question_summary="Task execution blocked: failing unit test check.",
+            options=[],
+        )
+    )
+    legacy_pause_blocked = gstore.create_escalation(
+        EscalationPacket(
+            escalation_id="esc-legacy-pause-blocked",
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            run_id="run-legacy-01",
+            pause_kind="blocked",
+            category="clarification",
+            risk_tier="medium",
+            scope="user_inbox",
+            status="awaiting_user",
+            question_summary="Execution paused on blocked verifier check.",
+            options=[],
+        )
+    )
+    non_blocked_approval = gstore.create_escalation(
+        EscalationPacket(
+            escalation_id="esc-approval-empty",
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            pause_kind="approval",
+            category="approval",
+            risk_tier="high",
+            scope="user_inbox",
+            status="awaiting_user",
+            question_summary="Approve production schema change?",
+            options=[],
+        )
+    )
+    resolved_blocked = gstore.create_escalation(
+        EscalationPacket(
+            escalation_id="esc-blocked-applied",
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            pause_kind="blocked",
+            category="blocked",
+            risk_tier="medium",
+            scope="user_inbox",
+            status="applied",
+            question_summary="Already applied blocked ticket.",
+            options=[],
+        )
+    )
+
+    captured_directives: list[tuple[str, str | None, str]] = []
+
+    def _factory(*, olympus_home: Path, **_kw: Any) -> ZeusService:
+        def _bridge(_proj: Any, pkt: EscalationPacket, ruling: Any) -> ZeusEscalationResumeResult:
+            captured_directives.append(
+                (
+                    pkt.escalation_id,
+                    ruling.selected_option_id,
+                    build_effective_ruling_message(pkt, ruling),
+                )
+            )
+            return ZeusEscalationResumeResult(
+                outcome="applied",
+                status="running",
+                summary="Downstream resumed after legacy blocked ruling.",
+                dispatched_run_ids=["run-legacy-01"],
+            )
+
+        return ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=olympus_home),
+            escalation_resume_bridge=_bridge,
+        )
+
+    _app, client = _make_client(tmp_path, olympus_home=home, zeus_service_factory=_factory)
+
+    # Read-time projection fills 3 default options for awaiting_user blocked tickets only.
+    listed = client.get("/api/escalations")
+    assert listed.status_code == 200, listed.text
+    by_id = {e["escalation_id"]: e for e in listed.json()["escalations"]}
+
+    expected_ids = [
+        "investigate_and_fix",
+        "adjust_acceptance_and_retry",
+        "pause_and_keep_state",
+    ]
+    for esc_id in (legacy_blocked.escalation_id, legacy_pause_blocked.escalation_id):
+        opts = by_id[esc_id]["options"]
+        assert [o["option_id"] for o in opts] == expected_ids
+        assert all(o["label"] and o["summary"] and o["failure_cost"] for o in opts)
+        assert opts[-1]["is_do_nothing_baseline"] is True
+
+    # Non-blocked awaiting_user and already-applied blocked tickets remain untouched.
+    assert by_id[non_blocked_approval.escalation_id]["options"] == []
+    assert by_id[resolved_blocked.escalation_id]["options"] == []
+
+    # Thread detail endpoint uses the same read-only projection.
+    thread_resp = client.get(f"/api/zeus/threads/{thread.thread_id}")
+    assert thread_resp.status_code == 200, thread_resp.text
+    thread_escs = {e["escalation_id"]: e for e in thread_resp.json()["escalations"]}
+    assert [o["option_id"] for o in thread_escs[legacy_blocked.escalation_id]["options"]] == (
+        expected_ids
+    )
+
+    # Strict read-only guarantee: DB options_json must remain untouched "[]".
+    assert gstore.get_escalation(legacy_blocked.escalation_id).options == []
+    with sqlite3.connect(db_path) as conn:
+        raw_json = conn.execute(
+            "SELECT options_json FROM escalations WHERE escalation_id = ?",
+            (legacy_blocked.escalation_id,),
+        ).fetchone()[0]
+    assert raw_json == "[]"
+
+    # Submitting one of the default options succeeds without invalid-option errors.
+    resolved = client.post(
+        f"/api/escalations/{legacy_blocked.escalation_id}/resolve",
+        json={
+            "ruling_request_id": "req-legacy-blocked-01",
+            "selected_option_id": "investigate_and_fix",
+            "ruling_message": "",
+        },
+    )
+    assert resolved.status_code == 200, resolved.text
+    body = resolved.json()
+    assert body["downstream_applied"] is True
+    assert body["escalation"]["status"] == "applied"
+    assert body["escalation"]["ruling_payload"]["selected_option_id"] == "investigate_and_fix"
+
+    # Submitting the pause_and_keep_state default option also succeeds cleanly.
+    resolved_pause = client.post(
+        f"/api/escalations/{legacy_pause_blocked.escalation_id}/resolve",
+        json={
+            "ruling_request_id": "req-legacy-blocked-02",
+            "selected_option_id": "pause_and_keep_state",
+            "ruling_message": "",
+        },
+    )
+    assert resolved_pause.status_code == 200, resolved_pause.text
+    assert resolved_pause.json()["downstream_applied"] is True
+
+    # Downstream effective ruling directive expands default option label/summary.
+    assert len(captured_directives) == 2
+    assert captured_directives[0][1] == "investigate_and_fix"
+    assert "继续排查并修复" in captured_directives[0][2]
+    assert captured_directives[1][1] == "pause_and_keep_state"
+    assert "暂缓并保留现场" in captured_directives[1][2]

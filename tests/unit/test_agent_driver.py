@@ -162,11 +162,41 @@ def test_auto_fails_closed_without_external_drivers(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
     monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.claude_code.claude_code_available", lambda: False)
 
     with pytest.raises(ExternalDriverUnavailableError, match="No external coding agent"):
         resolve_driver_spec("auto", provider=_StubExternalProvider())
     with pytest.raises(ExternalDriverUnavailableError, match="No external coding agent"):
         resolve_driver_spec("auto", provider=MockLLMProvider())
+
+
+@pytest.mark.real_driver_resolution
+def test_auto_falls_back_to_antigravity_when_other_drivers_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import olympus.harness.opencode as opencode_mod
+    import olympus.harness.pi as pi_mod
+
+    monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
+    monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: True)
+
+    # Without explicit auto@<model>, antigravity must NOT inherit upstream API model_name.
+    assert resolve_driver_spec("auto", provider=_StubExternalProvider()) == "antigravity"
+    assert (
+        resolve_driver_spec("auto@gemini-4-neon-high", provider=_StubExternalProvider())
+        == "antigravity@gemini-4-neon-high"
+    )
+    # Read-only control-plane / stage / reviewer resolution must skip antigravity.
+    with pytest.raises(ExternalDriverUnavailableError, match="No external coding agent"):
+        resolve_driver_spec(
+            "auto", provider=_StubExternalProvider(), require_read_only=True
+        )
 
 
 @pytest.mark.real_driver_resolution
@@ -193,6 +223,10 @@ def test_register_external_driver_supports_future_agents(
 
     monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
     monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.claude_code.claude_code_available", lambda: False)
 
     register_external_driver(
         "custom_cli",
@@ -219,3 +253,51 @@ def test_register_external_driver_supports_future_agents(
         assert outcome.completed and outcome.driver_name == "custom_cli"
     finally:
         unregister_external_driver("custom_cli")
+
+
+@pytest.mark.real_driver_resolution
+def test_craft_and_arena_structured_resolution_skips_antigravity_while_runners_allow_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from olympus.core.store import RunStore
+    from olympus.stages.arena import ArenaStage
+    from olympus.stages.craft import CraftStage
+
+    monkeypatch.setattr("olympus.harness.pi.pi_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.opencode.opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: True)
+
+    store = RunStore(tmp_path / "state.db")
+    provider = _StubExternalProvider()
+    cfg = ExecutionDriversConfig.resolve()
+
+    arena = ArenaStage(
+        store=store,
+        provider=provider,
+        workspace_root=tmp_path,
+        artifacts_root=tmp_path / "artifacts",
+        execution_drivers=cfg,
+    )
+    # Writable runner resolution allows antigravity.
+    _, runner_spec = arena._resolve_role_driver_spec("arena_runner_1")
+    assert runner_spec == "antigravity"
+    # Read-only structured resolution skips antigravity.
+    with pytest.raises(ExternalDriverUnavailableError):
+        arena._resolve_role_driver_spec("judge", require_read_only=True)
+
+    craft = CraftStage(
+        store=store,
+        provider=provider,
+        workspace_root=tmp_path,
+        artifacts_root=tmp_path / "artifacts",
+        execution_drivers=cfg,
+    )
+    with pytest.raises(ExternalDriverUnavailableError):
+        craft._resolve_role_driver(
+            run_id="run-1",
+            node_name="brief",
+            role="architect",
+            require_read_only=True,
+        )

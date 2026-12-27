@@ -21,6 +21,7 @@ from olympus.core.contracts import (
     CritiqueSeverity,
     DeliberationChoice,
     DeliberationSummary,
+    FourAgentRole,
     GoalSpec,
     RunEvent,
     RunStatus,
@@ -52,6 +53,12 @@ from olympus.harness.driver import (
 from olympus.harness.structured import run_structured_turn
 from olympus.providers.base import LLMProvider
 from olympus.stages.common import format_workspace_inventory, resolve_stage_driver
+from olympus.stages.four_agent_align import (
+    apply_four_agent_human_ruling,
+    is_four_agent_fast_ruling_payload,
+    run_four_agent_round,
+    validate_four_agent_ruling_request,
+)
 from olympus.tools.aci import WorkspaceToolkit
 
 
@@ -1136,7 +1143,10 @@ class AlignStage:
         schema_json = json.dumps(GoalSpec.model_json_schema(), ensure_ascii=False)
         strict_block = (
             "\nCanonical contract (required):\n"
-            "- deliverable_kind: one of web_app/rest_api/cli/library/desktop/multi_surface\n"
+            "- deliverable_kind: one of web_app/rest_api/cli/library/desktop/multi_surface "
+            "(choose desktop only when a real launchable GUI window/HTML-shell client is "
+            "required; if the user only needs browser access or the environment lacks a native "
+            "desktop packager, clarify or prefer web_app)\n"
             "- observable_surfaces: the externally visible surfaces that can be exercised\n"
             "- actors: every human/system actor that triggers behavior\n"
             "- test_seams: 1-2 highest-level public seams (HTTP routes, CLI commands, public\n"
@@ -1204,6 +1214,11 @@ class AlignStage:
 
         spec = draft.model_copy(update={"status": SpecStatus.AWAITING_HUMAN})
         delib_summary: DeliberationSummary | None = None
+        if not enable_critique:
+            # The proposer runs before any critique/deliberation stage; strip any
+            # self-authored minority_notes so phantom critique blockers cannot
+            # block pre-deliberation clarification or bypass critic routing.
+            spec = spec.model_copy(update={"minority_notes": []})
         if enable_critique:
             mid = self.store.get_run(run_id)
             mid_events = self.store.list_events(run_id)
@@ -1418,7 +1433,9 @@ class AlignStage:
             base.reviewer_driver if base.reviewer_driver != "auto" else base.stage_driver,
         )
         settings = base.model_copy(update={"stage_driver": chosen})
-        spec = resolve_driver_spec(settings.stage_driver, provider=self.provider)
+        spec = resolve_driver_spec(
+            settings.stage_driver, provider=self.provider, require_read_only=True
+        )
         factories = default_driver_factories(
             store=self.store, run_id=run_id, provider=self.provider,
             execution_drivers=settings, model_provider=self.model_provider,
@@ -1481,6 +1498,286 @@ class AlignStage:
         target.write_text(
             json.dumps(summary.model_dump(mode="json"), ensure_ascii=False, indent=2),
             encoding="utf-8",
+        )
+
+    def load_deliberation_summary(
+        self, run_id: str, *, allow_corrupt: bool = False
+    ) -> DeliberationSummary | None:
+        """Load persisted Stage 1 deliberation summary if present."""
+        if self.trace_dir is None:
+            return None
+        target = self.trace_dir / run_id / "deliberation-align.json"
+        if not target.is_file():
+            return None
+        try:
+            return DeliberationSummary.model_validate_json(target.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001 - guard write paths from resetting round 0
+            if allow_corrupt:
+                return None
+            raise ValueError(
+                f"Corrupted deliberation-align.json for run {run_id}: {exc}"
+            ) from exc
+
+    def _resolve_four_agent_driver(
+        self, *, run_id: str, role: FourAgentRole
+    ) -> tuple[AgentDriver, str | None]:
+        base = self.execution_drivers
+        chosen = next(
+            (
+                base.resolve_driver_for_role(r)
+                for r in (
+                    f"deliberation:{role}",
+                    f"align:{role}",
+                    role,
+                    "deliberation",
+                )
+                if r in base.role_drivers
+            ),
+            base.stage_driver,
+        )
+        settings = base.model_copy(update={"stage_driver": chosen})
+        spec = resolve_driver_spec(
+            settings.stage_driver, provider=self.provider, require_read_only=True
+        )
+        factories = default_driver_factories(
+            store=self.store,
+            run_id=run_id,
+            provider=self.provider,
+            execution_drivers=settings,
+            model_provider=self.model_provider,
+        )
+        return (self.driver_registry or DriverRegistry()).with_factories(factories).resolve(spec)
+
+    def _recover_aligning_to_awaiting_human(
+        self,
+        run_id: str,
+        *,
+        error: str,
+        recovered_from: str,
+    ) -> None:
+        """CAS-recover ALIGNING -> AWAITING_HUMAN across transient revision bumps.
+
+        When ``_run_parallel_with_deadline`` aborts via ``shutdown(wait=False)``,
+        in-flight specialist threads may still append events and bump
+        ``state_revision`` while status remains ``ALIGNING``. Retrying boundedly
+        while status is still ``ALIGNING`` preserves CAS safety for external
+        transitions (e.g. CANCELLED/PAUSED) without stranding the run.
+        """
+        for _ in range(5):
+            cur = self.store.get_run(run_id)
+            if cur["status"] != RunStatus.ALIGNING:
+                return
+            try:
+                self.store.set_run_status(
+                    run_id,
+                    RunStatus.AWAITING_HUMAN,
+                    expected_revision=int(cur["state_revision"]),
+                    actor="align:captain",
+                    stage="align",
+                    detail={
+                        "error": error[:240],
+                        "recovered_from": recovered_from,
+                    },
+                )
+                return
+            except ConcurrencyConflictError:
+                continue
+
+    def run_four_agent_deliberation(
+        self,
+        *,
+        run_id: str,
+        raw_goal: str = "",
+        constraints: Sequence[str] | None = None,
+        workspace_mode: str | None = None,
+        follow_up: str = "",
+        strict_canonical: bool = True,
+        max_steps: int = 6,
+    ) -> GoalSpec:
+        """Run one pure Grok 4.20-style 4-step / 4-agent Stage 1 deliberation round."""
+        snap = self.store.get_run(run_id)
+        events = self.store.list_events(run_id)
+        if snap["status"] in (
+            RunStatus.PAUSED,
+            RunStatus.CANCELLED,
+            RunStatus.ALIGNING,
+        ) or has_unfulfilled_revision(events):
+            raise ConcurrencyConflictError(
+                f"Run {run_id} is paused, cancelled, aligning, or awaiting revision before "
+                "4-agent round"
+            )
+        spec: GoalSpec | None = snap.get("spec")
+        if spec is None:
+            raise ValueError(f"Run {run_id} has no GoalSpec for 4-agent deliberation")
+        existing_summary = self.load_deliberation_summary(run_id)
+        effective_goal = raw_goal.strip() or spec.goal or str(snap.get("title") or "")
+        self.store.set_run_status(
+            run_id,
+            RunStatus.ALIGNING,
+            expected_revision=int(snap["state_revision"]),
+            actor="align:captain",
+            stage="align",
+        )
+        try:
+            final_spec, _summary = run_four_agent_round(
+                store=self.store,
+                run_id=run_id,
+                workspace_root=self.workspace_root,
+                trace_dir=self.trace_dir,
+                resolve_role_driver=lambda role: self._resolve_four_agent_driver(
+                    run_id=run_id, role=role
+                ),
+                raw_goal=effective_goal,
+                constraints=list(constraints or spec.constraints),
+                spec=spec,
+                workspace_mode=workspace_mode,
+                follow_up=follow_up,
+                existing_summary=existing_summary,
+                strict_canonical=strict_canonical,
+                max_steps=max_steps,
+            )
+            return final_spec
+        except Exception as exc:
+            if not isinstance(exc, ConcurrencyConflictError):
+                self._recover_aligning_to_awaiting_human(
+                    run_id,
+                    error=str(exc),
+                    recovered_from="four_agent_round_failed",
+                )
+            raise
+
+    def apply_four_agent_ruling(
+        self,
+        *,
+        run_id: str,
+        raw_goal: str = "",
+        target_id: str | None = None,
+        message: str = "",
+        strict_canonical: bool = True,
+    ) -> GoalSpec:
+        """Apply explicit human decisions or conflict overrides in one fast Captain turn."""
+        snap = self.store.get_run(run_id)
+        events = self.store.list_events(run_id)
+        if snap["status"] in (
+            RunStatus.PAUSED,
+            RunStatus.CANCELLED,
+            RunStatus.ALIGNING,
+        ) or has_unfulfilled_revision(events):
+            raise ConcurrencyConflictError(
+                f"Run {run_id} is paused, cancelled, aligning, or awaiting revision before "
+                "human ruling"
+            )
+        spec: GoalSpec | None = snap.get("spec")
+        if spec is None:
+            raise ValueError(f"Run {run_id} has no GoalSpec to apply rulings to")
+        existing_summary = self.load_deliberation_summary(run_id)
+        if existing_summary is None or existing_summary.four_agent is None:
+            raise ValueError(f"Run {run_id} has no 4-agent deliberation summary")
+        # Validate target IDs & bindings strictly BEFORE transitioning run status to ALIGNING.
+        prepared = validate_four_agent_ruling_request(
+            session=existing_summary.four_agent,
+            spec=spec,
+            target_id=target_id,
+            message=message,
+        )
+        effective_goal = raw_goal.strip() or spec.goal or str(snap.get("title") or "")
+        self.store.set_run_status(
+            run_id,
+            RunStatus.ALIGNING,
+            expected_revision=int(snap["state_revision"]),
+            actor="align:captain",
+            stage="align",
+        )
+        try:
+            final_spec, _summary = apply_four_agent_human_ruling(
+                store=self.store,
+                run_id=run_id,
+                workspace_root=self.workspace_root,
+                trace_dir=self.trace_dir,
+                resolve_role_driver=lambda role: self._resolve_four_agent_driver(
+                    run_id=run_id, role=role
+                ),
+                raw_goal=effective_goal,
+                spec=spec,
+                existing_summary=existing_summary,
+                target_id=target_id,
+                message=message,
+                strict_canonical=strict_canonical,
+                prepared=prepared,
+            )
+            return final_spec
+        except Exception as exc:
+            if not isinstance(exc, ConcurrencyConflictError):
+                self._recover_aligning_to_awaiting_human(
+                    run_id,
+                    error=str(exc),
+                    recovered_from="four_agent_ruling_failed",
+                )
+            raise
+
+    def handle_four_agent_ask_and_repair(
+        self,
+        *,
+        run_id: str,
+        raw_goal: str = "",
+        constraints: Sequence[str] | None = None,
+        workspace_mode: str | None = None,
+        target_id: str | None = None,
+        message: str = "",
+        strict_canonical: bool = True,
+    ) -> GoalSpec:
+        """Headless entry point routing Stage 1 four-agent rulings vs follow-up rounds."""
+        snap = self.store.get_run(run_id)
+        spec: GoalSpec | None = snap.get("spec")
+        if spec is None:
+            raise ValueError(f"Run {run_id} has no GoalSpec to repair.")
+        existing_s1 = self.load_deliberation_summary(run_id)
+        latest_round = (
+            existing_s1.four_agent.rounds[-1]
+            if existing_s1 is not None
+            and existing_s1.four_agent is not None
+            and existing_s1.four_agent.rounds
+            else None
+        )
+        latest_decision_ids = (
+            {
+                fork.decision_id
+                for fork in latest_round.pending_decisions
+                if fork.decision_id.upper().startswith("HD-")
+            }
+            if latest_round is not None
+            else set()
+        )
+        non_four_agent_blockers = [
+            bid
+            for bid in spec.unresolved_blockers()
+            if bid not in latest_decision_ids
+            and bid.removeprefix("ambiguity:") not in latest_decision_ids
+        ]
+        if non_four_agent_blockers:
+            raise ValueError(
+                f"Cannot resynthesize GoalSpec {spec.spec_id} with unresolved align "
+                f"blockers: {non_four_agent_blockers}"
+            )
+        cleaned = message.strip()
+        tid_clean = (target_id or "").strip()
+        if is_four_agent_fast_ruling_payload(
+            latest_round=latest_round, target_id=tid_clean, message=cleaned
+        ):
+            return self.apply_four_agent_ruling(
+                run_id=run_id,
+                raw_goal=raw_goal,
+                target_id=tid_clean,
+                message=cleaned,
+                strict_canonical=strict_canonical,
+            )
+        return self.run_four_agent_deliberation(
+            run_id=run_id,
+            raw_goal=raw_goal,
+            constraints=constraints,
+            workspace_mode=workspace_mode,
+            follow_up=cleaned,
+            strict_canonical=strict_canonical,
         )
 
     def resynthesize_after_clarification(

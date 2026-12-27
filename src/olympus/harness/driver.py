@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol
@@ -57,7 +59,10 @@ def _reject_native_spec(spec: str) -> str:
 
 
 _RESERVED_DRIVER_NAMES: frozenset[str] = frozenset(
-    {"native", "auto", "pi", "opencode", "codebuddy", "codex", "zcode"}
+    {
+        "native", "auto", "pi", "opencode", "codebuddy", "codex", "zcode",
+        "antigravity", "agy", "claude_code",
+    }
 )
 _EXTRA_DRIVERS_LOCK = threading.Lock()
 _EXTRA_EXTERNAL_DRIVERS: dict[
@@ -114,6 +119,73 @@ class McpServerSpec(StrictModel):
     timeout_seconds: int = Field(default=930, ge=5)
 
 
+_IMAGE_NAME_UNSAFE_RE = re.compile(r"[\x00-\x1f\x7f\"\\\r\n]+")
+_DEFAULT_MAX_RPC_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+class DriverImage(StrictModel):
+    """Validated local image attachment forwarded to an external AgentDriver."""
+
+    path: Path
+    mime_type: str = Field(..., min_length=1)
+    name: str = ""
+
+
+def format_prompt_with_images(prompt: str, images: Sequence[DriverImage]) -> str:
+    """Append universal path-text fallback lines for attached images to a driver prompt.
+
+    Ensures CLI drivers without native multimodal protocols (e.g. codebuddy, zcode)
+    always receive the exact absolute path to each attached image.
+    """
+    if not images:
+        return prompt
+    lines: list[str] = []
+    for image in images:
+        abs_path = str(image.path.expanduser().resolve())
+        raw_name = image.name.strip() or image.path.name or "image"
+        safe_name = _IMAGE_NAME_UNSAFE_RE.sub("", raw_name).strip() or "image"
+        note = f'[Attached image "{safe_name}" is saved at: {abs_path}]'
+        if note not in prompt and note not in lines:
+            lines.append(note)
+    if not lines:
+        return prompt
+    block = "\n".join(lines)
+    if not prompt.strip():
+        return block
+    return f"{prompt.rstrip()}\n\n{block}"
+
+
+def encode_driver_images_for_rpc(
+    images: Sequence[DriverImage],
+    *,
+    max_bytes: int = _DEFAULT_MAX_RPC_IMAGE_BYTES,
+) -> list[dict[str, str]]:
+    """Encode existing local DriverImage files into Pi RPC ``images`` payload blocks."""
+    encoded: list[dict[str, str]] = []
+    for image in images:
+        candidate = image.path.expanduser()
+        if candidate.is_symlink():
+            continue
+        try:
+            resolved = candidate.resolve(strict=True)
+            if not resolved.is_file():
+                continue
+            size = resolved.stat().st_size
+            if size <= 0 or size > max_bytes:
+                continue
+            raw = resolved.read_bytes()
+        except OSError:
+            continue
+        encoded.append(
+            {
+                "type": "image",
+                "data": base64.b64encode(raw).decode("ascii"),
+                "mimeType": image.mime_type,
+            }
+        )
+    return encoded
+
+
 class DriverTurnRequest(StrictModel):
     workspace_path: Path
     env_root: Path
@@ -142,6 +214,7 @@ class DriverTurnRequest(StrictModel):
     extra_extensions: list[Path] = Field(default_factory=list)
     extra_env: dict[str, str] = Field(default_factory=dict)
     host_exec_mode: bool = False
+    images: list[DriverImage] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -157,6 +230,7 @@ class TurnOutcome:
     total_reasoning_tokens: int = 0
     receipt: dict[str, Any] = field(default_factory=dict)
     driver_name: str = ""
+    session_id: str | None = None
     native_session_persisted: bool = False
 
 
@@ -649,6 +723,7 @@ def resolve_driver_spec(
     spec: str,
     *,
     provider: LLMProvider | None,
+    require_read_only: bool = False,
 ) -> str:
     """Resolve ``auto``/``auto@<model>`` strictly to an available external agent driver.
 
@@ -658,13 +733,16 @@ def resolve_driver_spec(
     3. ``opencode`` (when ``opencode_available()`` on an external-driver-eligible provider).
     4. ``codebuddy`` (when ``codebuddy_available()`` on an external-driver-eligible provider).
     5. ``zcode`` (when ``zcode_available()`` on an external-driver-eligible provider).
+    6. ``antigravity`` (when ``not require_read_only`` and ``antigravity_available()``;
+       uses explicit ``auto@<model>`` only, never inherits an upstream API model name).
     Raises :class:`ExternalDriverUnavailableError` if none is available.
     """
     cleaned = _reject_native_spec(spec)
     name, _, raw_model = cleaned.partition("@")
     if name != "auto":
         return cleaned
-    model = raw_model.strip() or str(getattr(provider, "model_name", "") or "").strip()
+    explicit_model = raw_model.strip()
+    model = explicit_model or str(getattr(provider, "model_name", "") or "").strip()
 
     with _EXTRA_DRIVERS_LOCK:
         extra_entries = list(_EXTRA_EXTERNAL_DRIVERS.items())
@@ -673,6 +751,7 @@ def resolve_driver_spec(
             return f"{extra_name}@{model}" if model else extra_name
 
     if _is_external_driver_eligible(provider):
+        from olympus.harness.antigravity import antigravity_available
         from olympus.harness.codebuddy import codebuddy_available
         from olympus.harness.opencode import opencode_available
         from olympus.harness.pi import pi_available
@@ -686,11 +765,19 @@ def resolve_driver_spec(
             return f"codebuddy@{model}" if model else "codebuddy"
         if zcode_available():
             return f"zcode@{model}" if model else "zcode"
+        if not require_read_only and antigravity_available():
+            return f"antigravity@{explicit_model}" if explicit_model else "antigravity"
 
+    checked = (
+        "pi, opencode, codebuddy, zcode"
+        if require_read_only
+        else "pi, opencode, codebuddy, zcode, antigravity"
+    )
     raise ExternalDriverUnavailableError(
-        "No external coding agent driver is available (checked: pi, opencode, codebuddy, zcode). "
+        f"No external coding agent driver is available (checked: {checked}). "
         "Install Pi (https://github.com/badlogic/pi-mono), OpenCode (https://opencode.ai), "
-        "CodeBuddy (https://www.codebuddy.ai/docs/cli), or ZCode (https://zcode.z.ai/), "
+        "CodeBuddy (https://www.codebuddy.ai/docs/cli), ZCode (https://zcode.z.ai/), "
+        "or Antigravity (https://antigravity.google/docs/cli/headless/), "
         "or configure an explicit registered external driver. "
         "Custom native coding agent fallback has been removed."
     )
@@ -764,6 +851,8 @@ def default_driver_factories(
     model_provider: ModelProviderFactory | None = None,
 ) -> dict[str, DriverFactory]:
     """Lazily build the external drivers shipped with Olympus (never at import time)."""
+    from olympus.harness.antigravity import AntigravityDriver
+    from olympus.harness.claude_code import ClaudeCodeDriver
     from olympus.harness.codebuddy import CodeBuddyDriver
     from olympus.harness.codex import CodexDriver
     from olympus.harness.opencode import OpenCodeDriver
@@ -779,6 +868,9 @@ def default_driver_factories(
     codebuddy_model_thinking = settings.model_thinking_map_for_driver("codebuddy")
     context_window = settings.context_window
     factories: dict[str, DriverFactory] = {
+        "antigravity": lambda: AntigravityDriver(store=store, run_id=run_id),
+        "agy": lambda: AntigravityDriver(store=store, run_id=run_id),
+        "claude_code": lambda: ClaudeCodeDriver(store=store, run_id=run_id),
         "codex": lambda: CodexDriver(store=store, run_id=run_id),
         "pi": lambda: PiDriver(
             store=store,

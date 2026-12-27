@@ -367,6 +367,9 @@ def test_openapi_covers_zeus_escalations_and_nyx_context_routes() -> None:
         "/api/zeus/threads/{thread_id}/messages",
         "/api/zeus/turns/{turn_id}",
         "/api/zeus/projects",
+        "/api/zeus/projects/{slug}",
+        "/api/zeus/projects/{slug}/archive",
+        "/api/zeus/projects/{slug}/unarchive",
         "/api/zeus/engine",
         "/api/zeus/stream",
         "/api/escalations",
@@ -415,6 +418,11 @@ def test_openapi_covers_zeus_escalations_and_nyx_context_routes() -> None:
         "ZeusProjectListResponse",
         "ZeusStreamSnapshot",
         "SymmetricOptionView",
+        "FourAgentAcceptanceItemPreview",
+        "FourAgentForkOptionPreview",
+        "FourAgentForkPreview",
+        "FourAgentSpecPreview",
+        "FourAgentProgressSnapshot",
         "EscalationView",
         "EscalationListResponse",
         "EscalationResponse",
@@ -440,3 +448,9 @@ def test_openapi_covers_zeus_escalations_and_nyx_context_routes() -> None:
         assert components[model_name]["additionalProperties"] is False, (
             f"{model_name} must forbid extra fields"
         )
+
+    assert "spec_preview" in components["EscalationView"]["properties"]
+    assert {"fork_rulings", "post_approve_action"} <= set(
+        components["ResolveEscalationRequest"]["properties"]
+    )
+    assert "four_agent_progress" in components["ZeusDelegationView"]["properties"]

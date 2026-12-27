@@ -73,13 +73,19 @@ WorkflowGod = Literal["prometheus", "athena", "hephaestus", "momus", "argus"]
 WorkflowCostTier = Literal["low", "medium", "high", "very_high"]
 WorkflowContinuationMode = Literal["structured", "conversational"]
 
-# Grandfathered builtin workflow hashes kept resumable across deliberate topology slimming.
+# Grandfathered builtin workflow hashes kept resumable across deliberate topology updates.
 _LEGACY_COMPATIBLE_WORKFLOW_HASHES: dict[str, frozenset[str]] = {
     "pstack_bugfix": frozenset(
         {
             "sha256:de29f255ff0c64f35d9060e199d66a3d938d8e5cbcd4b6a33e7239ffb02c8dbe",
             "sha256:80113e28e2fabda672bc775ff318871f7b1dae82759865fa0afcdac95837b51d",
             "sha256:494f1d38eca1f8869d771c0beb3c269b840a369f62590ecd4b2955c0cf7c0f40",
+        }
+    ),
+    "deliberative_blueprint": frozenset(
+        {
+            "sha256:fe84a7ce0f5939c9b0d2e990aee553192fa8b9578121c7135116bbf858778850",
+            "sha256:bcb91e721858e50dfd9acc9f2913ec28bf3e1be8526214902085818fe897e626",
         }
     ),
 }
@@ -408,6 +414,24 @@ def _node_align(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, A
     )
     if bool(params.get("auto_approve", False)) and not spec.unresolved_blockers():
         spec = stage.confirm_spec(run_id=run_id, approver=runtime.approver)
+    has_blocking_ambiguities = any(
+        item.blocking and not (item.answer or "").strip()
+        for item in spec.open_ambiguities
+    )
+    if (
+        bool(params.get("pause_on_blockers", False))
+        and not _gate_auto(runtime)
+        and has_blocking_ambiguities
+    ):
+        raise GraphPaused(
+            str(params.get("_node_name") or "align"),
+            "GoalSpec has unresolved blocking ambiguities awaiting human clarification",
+            {
+                "spec": spec.model_dump(mode="json"),
+                "route": "blocked",
+                "pause_kind": "clarify",
+            },
+        )
     return {
         "spec": spec.model_dump(mode="json"),
         "route": "blocked" if spec.unresolved_blockers() else "ready",
@@ -417,6 +441,19 @@ def _node_align(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, A
 def _node_critique(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
     runtime = _runtime(state)
     run_id = _run_id(state)
+    if bool(params.get("four_agent", False)):
+        spec = _align_stage(runtime).run_four_agent_deliberation(
+            run_id=run_id,
+            raw_goal=str(state.get("raw_input", "")),
+            constraints=list(state.get("constraints") or []),
+            workspace_mode=state.get("workspace_mode"),
+            strict_canonical=bool(params.get("strict_canonical", True)),
+            max_steps=min(runtime.max_steps, 6),
+        )
+        return {
+            "spec": spec.model_dump(mode="json"),
+            "route": "blocked" if spec.unresolved_blockers() else "ready",
+        }
     deliberate = bool(params.get("deliberation", False))
     if not (runtime.enable_critique or bool(params.get("enabled", False)) or deliberate):
         return {"route": "ready"}

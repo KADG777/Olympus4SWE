@@ -250,6 +250,147 @@
         "title": "AddOptionCommand",
         "type": "object"
       },
+      "AgentMandate": {
+        "additionalProperties": false,
+        "properties": {
+          "focus_questions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Focus Questions",
+            "type": "array"
+          },
+          "mission": {
+            "minLength": 1,
+            "title": "Mission",
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "researcher",
+              "logician",
+              "contrarian"
+            ],
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "mission"
+        ],
+        "title": "AgentMandate",
+        "type": "object"
+      },
+      "AgentTurnMetric": {
+        "additionalProperties": false,
+        "properties": {
+          "cached_tokens": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Cached Tokens",
+            "type": "integer"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "duration_ms": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Duration Ms",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "output_tokens": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "phase": {
+            "enum": [
+              "decompose",
+              "investigate",
+              "debate",
+              "synthesize"
+            ],
+            "title": "Phase",
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "captain",
+              "researcher",
+              "logician",
+              "contrarian"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "status": {
+            "default": "completed",
+            "enum": [
+              "running",
+              "completed",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "turn_id": {
+            "minLength": 1,
+            "title": "Turn Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "turn_id",
+          "phase",
+          "role"
+        ],
+        "title": "AgentTurnMetric",
+        "type": "object"
+      },
       "AmbiguityItem": {
         "additionalProperties": false,
         "properties": {
@@ -609,6 +750,18 @@
         "title": "ApproveSpecCommand",
         "type": "object"
       },
+      "ArchiveProjectRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "force": {
+            "default": false,
+            "title": "Force",
+            "type": "boolean"
+          }
+        },
+        "title": "ArchiveProjectRequest",
+        "type": "object"
+      },
       "AskAndRepairCommand": {
         "additionalProperties": false,
         "properties": {
@@ -792,6 +945,58 @@
           "unknown_outcome_calls"
         ],
         "title": "BudgetSummary",
+        "type": "object"
+      },
+      "CancelZeusTurnRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "clear_queue": {
+            "default": false,
+            "title": "Clear Queue",
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "title": "CancelZeusTurnRequest",
+        "type": "object"
+      },
+      "CaptainPlan": {
+        "additionalProperties": false,
+        "properties": {
+          "key_tensions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Key Tensions",
+            "type": "array"
+          },
+          "mandates": {
+            "items": {
+              "$ref": "#/components/schemas/AgentMandate"
+            },
+            "title": "Mandates",
+            "type": "array"
+          },
+          "problem_framing": {
+            "minLength": 1,
+            "title": "Problem Framing",
+            "type": "string"
+          }
+        },
+        "required": [
+          "problem_framing"
+        ],
+        "title": "CaptainPlan",
         "type": "object"
       },
       "ChallengeResponse": {
@@ -2376,6 +2581,27 @@
             "title": "Code Conflicts",
             "type": "array"
           },
+          "corruption_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Corruption Error"
+          },
+          "four_agent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FourAgentDeliberation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "interjections": {
             "items": {
               "$ref": "#/components/schemas/DeliberationInterjectionView"
@@ -2548,6 +2774,16 @@
             },
             "title": "Criteria",
             "type": "array"
+          },
+          "output": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryOutputView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "product_verification": {
             "anyOf": [
@@ -2725,6 +2961,97 @@
           "log"
         ],
         "title": "DeliveryEvidence",
+        "type": "object"
+      },
+      "DeliveryOutputView": {
+        "additionalProperties": false,
+        "properties": {
+          "deliverable_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deliverable Kind"
+          },
+          "entrypoint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entrypoint"
+          },
+          "file_count": {
+            "default": 0,
+            "title": "File Count",
+            "type": "integer"
+          },
+          "launch_command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Launch Command"
+          },
+          "output_dir": {
+            "title": "Output Dir",
+            "type": "string"
+          },
+          "same_as_workspace": {
+            "default": false,
+            "title": "Same As Workspace",
+            "type": "boolean"
+          },
+          "top_level_entries": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Top Level Entries",
+            "type": "array"
+          },
+          "windows_launch_command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Windows Launch Command"
+          },
+          "windows_output_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Windows Output Dir"
+          },
+          "workspace_root": {
+            "title": "Workspace Root",
+            "type": "string"
+          }
+        },
+        "required": [
+          "output_dir",
+          "workspace_root"
+        ],
+        "title": "DeliveryOutputView",
         "type": "object"
       },
       "DemoPreset": {
@@ -3551,6 +3878,22 @@
             "title": "Question Summary",
             "type": "string"
           },
+          "raw_error": {
+            "default": "",
+            "title": "Raw Error",
+            "type": "string"
+          },
+          "recommended_option_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recommended Option Id"
+          },
           "residual_risk": {
             "default": "",
             "title": "Residual Risk",
@@ -3618,6 +3961,16 @@
             ],
             "title": "Scope",
             "type": "string"
+          },
+          "spec_preview": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FourAgentSpecPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "stale_after_seconds": {
             "title": "Stale After Seconds",
@@ -3805,6 +4158,420 @@
           "entries"
         ],
         "title": "FilesystemBrowseResponse",
+        "type": "object"
+      },
+      "FourAgentAcceptanceItemPreview": {
+        "additionalProperties": false,
+        "description": "Read-only preview of one requirement and its acceptance criteria.",
+        "properties": {
+          "actor": {
+            "default": "",
+            "title": "Actor",
+            "type": "string"
+          },
+          "criteria": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Criteria",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title"
+        ],
+        "title": "FourAgentAcceptanceItemPreview",
+        "type": "object"
+      },
+      "FourAgentDeliberation": {
+        "additionalProperties": false,
+        "properties": {
+          "active_phase": {
+            "anyOf": [
+              {
+                "enum": [
+                  "decompose",
+                  "investigate",
+                  "debate",
+                  "synthesize"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "ready",
+                "type": "string"
+              }
+            ],
+            "default": "ready",
+            "title": "Active Phase"
+          },
+          "agent_runs": {
+            "items": {
+              "$ref": "#/components/schemas/AgentTurnMetric"
+            },
+            "title": "Agent Runs",
+            "type": "array"
+          },
+          "rounds": {
+            "items": {
+              "$ref": "#/components/schemas/FourAgentRound"
+            },
+            "title": "Rounds",
+            "type": "array"
+          }
+        },
+        "title": "FourAgentDeliberation",
+        "type": "object"
+      },
+      "FourAgentForkOptionPreview": {
+        "additionalProperties": false,
+        "description": "Read-only preview of one human-decision option produced by four-agent deliberation.",
+        "properties": {
+          "is_recommended": {
+            "default": false,
+            "title": "Is Recommended",
+            "type": "boolean"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "option_id": {
+            "title": "Option Id",
+            "type": "string"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "tradeoff": {
+            "default": "",
+            "title": "Tradeoff",
+            "type": "string"
+          }
+        },
+        "required": [
+          "option_id",
+          "label"
+        ],
+        "title": "FourAgentForkOptionPreview",
+        "type": "object"
+      },
+      "FourAgentForkPreview": {
+        "additionalProperties": false,
+        "description": "Read-only preview of a blocking/non-blocking human decision fork.",
+        "properties": {
+          "blocking": {
+            "default": true,
+            "title": "Blocking",
+            "type": "boolean"
+          },
+          "chosen_answer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chosen Answer"
+          },
+          "chosen_option_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chosen Option Id"
+          },
+          "decision_id": {
+            "title": "Decision Id",
+            "type": "string"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/FourAgentForkOptionPreview"
+            },
+            "title": "Options",
+            "type": "array"
+          },
+          "topic": {
+            "title": "Topic",
+            "type": "string"
+          },
+          "why_human_must_decide": {
+            "default": "",
+            "title": "Why Human Must Decide",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision_id",
+          "topic"
+        ],
+        "title": "FourAgentForkPreview",
+        "type": "object"
+      },
+      "FourAgentProgressSnapshot": {
+        "additionalProperties": false,
+        "description": "Compact read-only progress snapshot projected from Stage 1 four-agent events/state.",
+        "properties": {
+          "active_phase": {
+            "default": "decompose",
+            "enum": [
+              "decompose",
+              "investigate",
+              "debate",
+              "synthesize",
+              "ready"
+            ],
+            "title": "Active Phase",
+            "type": "string"
+          },
+          "ariadne_deep_link": {
+            "default": "",
+            "title": "Ariadne Deep Link",
+            "type": "string"
+          },
+          "pending_decision_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Pending Decision Count",
+            "type": "integer"
+          },
+          "resolved_conflict_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Resolved Conflict Count",
+            "type": "integer"
+          },
+          "roles_completed": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Roles Completed",
+            "type": "array"
+          },
+          "roles_running": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Roles Running",
+            "type": "array"
+          },
+          "round_index": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Round Index",
+            "type": "integer"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "title": "FourAgentProgressSnapshot",
+        "type": "object"
+      },
+      "FourAgentRound": {
+        "additionalProperties": false,
+        "properties": {
+          "adopted_insights": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Adopted Insights",
+            "type": "array"
+          },
+          "debate_messages": {
+            "items": {
+              "$ref": "#/components/schemas/PeerDebateMessage"
+            },
+            "title": "Debate Messages",
+            "type": "array"
+          },
+          "executive_summary": {
+            "minLength": 1,
+            "title": "Executive Summary",
+            "type": "string"
+          },
+          "pending_decisions": {
+            "items": {
+              "$ref": "#/components/schemas/HumanDecisionFork"
+            },
+            "title": "Pending Decisions",
+            "type": "array"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/CaptainPlan"
+          },
+          "reports": {
+            "items": {
+              "$ref": "#/components/schemas/SpecialistReport"
+            },
+            "title": "Reports",
+            "type": "array"
+          },
+          "resolved_conflicts": {
+            "items": {
+              "$ref": "#/components/schemas/ResolvedConflict"
+            },
+            "title": "Resolved Conflicts",
+            "type": "array"
+          },
+          "round_index": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Round Index",
+            "type": "integer"
+          },
+          "shared_prefix_chars": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Shared Prefix Chars",
+            "type": "integer"
+          },
+          "spec_version": {
+            "default": 1,
+            "minimum": 1.0,
+            "title": "Spec Version",
+            "type": "integer"
+          },
+          "trigger": {
+            "default": "initial",
+            "enum": [
+              "initial",
+              "human_followup"
+            ],
+            "title": "Trigger",
+            "type": "string"
+          },
+          "user_followup": {
+            "default": "",
+            "title": "User Followup",
+            "type": "string"
+          }
+        },
+        "required": [
+          "plan",
+          "executive_summary"
+        ],
+        "title": "FourAgentRound",
+        "type": "object"
+      },
+      "FourAgentSpecPreview": {
+        "additionalProperties": false,
+        "description": "Compact read-only summary of a Stage 1 four-agent GoalSpec for Zeus/User rulings.",
+        "properties": {
+          "acceptance_items": {
+            "items": {
+              "$ref": "#/components/schemas/FourAgentAcceptanceItemPreview"
+            },
+            "title": "Acceptance Items",
+            "type": "array"
+          },
+          "ariadne_deep_link": {
+            "default": "",
+            "title": "Ariadne Deep Link",
+            "type": "string"
+          },
+          "can_handoff_to_hermes": {
+            "default": true,
+            "title": "Can Handoff To Hermes",
+            "type": "boolean"
+          },
+          "decision_forks": {
+            "items": {
+              "$ref": "#/components/schemas/FourAgentForkPreview"
+            },
+            "title": "Decision Forks",
+            "type": "array"
+          },
+          "executive_summary": {
+            "default": "",
+            "title": "Executive Summary",
+            "type": "string"
+          },
+          "goal_spec_hash": {
+            "default": "",
+            "title": "Goal Spec Hash",
+            "type": "string"
+          },
+          "goal_summary": {
+            "title": "Goal Summary",
+            "type": "string"
+          },
+          "handoff_blocked_reason": {
+            "default": "",
+            "title": "Handoff Blocked Reason",
+            "type": "string"
+          },
+          "observable_surfaces": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Observable Surfaces",
+            "type": "array"
+          },
+          "out_of_scope": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Out Of Scope",
+            "type": "array"
+          },
+          "resolved_conflict_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Resolved Conflict Count",
+            "type": "integer"
+          },
+          "resolved_conflict_summaries": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Resolved Conflict Summaries",
+            "type": "array"
+          },
+          "round_index": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Round Index",
+            "type": "integer"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "spec_version": {
+            "default": 1,
+            "minimum": 1.0,
+            "title": "Spec Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "run_id",
+          "goal_summary"
+        ],
+        "title": "FourAgentSpecPreview",
         "type": "object"
       },
       "GlobalInvariant": {
@@ -3999,6 +4766,202 @@
         "title": "HealthResponse",
         "type": "object"
       },
+      "HermesWorkerView": {
+        "additionalProperties": false,
+        "properties": {
+          "changed_files": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Changed Files",
+            "type": "array"
+          },
+          "changed_files_count": {
+            "default": 0,
+            "title": "Changed Files Count",
+            "type": "integer"
+          },
+          "diff_stat": {
+            "default": "",
+            "title": "Diff Stat",
+            "type": "string"
+          },
+          "driver_name": {
+            "default": "",
+            "title": "Driver Name",
+            "type": "string"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "input_tokens": {
+            "default": 0,
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "last_action": {
+            "default": "",
+            "title": "Last Action",
+            "type": "string"
+          },
+          "last_activity_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Activity At"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "output_tokens": {
+            "default": 0,
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "promoted": {
+            "default": false,
+            "title": "Promoted",
+            "type": "boolean"
+          },
+          "read_only": {
+            "default": false,
+            "title": "Read Only",
+            "type": "boolean"
+          },
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "skill_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Skill Refs",
+            "type": "array"
+          },
+          "started_at": {
+            "title": "Started At",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "step_count": {
+            "default": 0,
+            "title": "Step Count",
+            "type": "integer"
+          },
+          "stop_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stop Reason"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "task_prompt": {
+            "default": "",
+            "title": "Task Prompt",
+            "type": "string"
+          },
+          "thread_id": {
+            "title": "Thread Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          },
+          "worker_id": {
+            "title": "Worker Id",
+            "type": "string"
+          },
+          "workflow_name": {
+            "default": "",
+            "title": "Workflow Name",
+            "type": "string"
+          },
+          "workspace_isolation": {
+            "default": "worktree",
+            "title": "Workspace Isolation",
+            "type": "string"
+          },
+          "worktree_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Worktree Label"
+          },
+          "worktree_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Worktree Path"
+          },
+          "write_scope": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Write Scope",
+            "type": "array"
+          }
+        },
+        "required": [
+          "worker_id",
+          "thread_id",
+          "title",
+          "role",
+          "status",
+          "started_at",
+          "updated_at"
+        ],
+        "title": "HermesWorkerView",
+        "type": "object"
+      },
       "HitlBanner": {
         "additionalProperties": false,
         "properties": {
@@ -4070,6 +5033,123 @@
           "actions"
         ],
         "title": "HitlBanner",
+        "type": "object"
+      },
+      "HumanDecisionFork": {
+        "additionalProperties": false,
+        "properties": {
+          "blocking": {
+            "default": true,
+            "title": "Blocking",
+            "type": "boolean"
+          },
+          "chosen_answer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chosen Answer"
+          },
+          "chosen_option_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chosen Option Id"
+          },
+          "decision_id": {
+            "minLength": 1,
+            "title": "Decision Id",
+            "type": "string"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/HumanDecisionOption"
+            },
+            "title": "Options",
+            "type": "array"
+          },
+          "parties": {
+            "items": {
+              "enum": [
+                "captain",
+                "researcher",
+                "logician",
+                "contrarian"
+              ],
+              "type": "string"
+            },
+            "title": "Parties",
+            "type": "array"
+          },
+          "topic": {
+            "minLength": 1,
+            "title": "Topic",
+            "type": "string"
+          },
+          "why_human_must_decide": {
+            "default": "",
+            "title": "Why Human Must Decide",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision_id",
+          "topic"
+        ],
+        "title": "HumanDecisionFork",
+        "type": "object"
+      },
+      "HumanDecisionOption": {
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "minLength": 1,
+            "title": "Label",
+            "type": "string"
+          },
+          "option_id": {
+            "minLength": 1,
+            "title": "Option Id",
+            "type": "string"
+          },
+          "recommended": {
+            "default": false,
+            "title": "Recommended",
+            "type": "boolean"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "supported_by": {
+            "items": {
+              "enum": [
+                "captain",
+                "researcher",
+                "logician",
+                "contrarian"
+              ],
+              "type": "string"
+            },
+            "title": "Supported By",
+            "type": "array"
+          }
+        },
+        "required": [
+          "option_id",
+          "label"
+        ],
+        "title": "HumanDecisionOption",
         "type": "object"
       },
       "InterfaceContract": {
@@ -5271,6 +6351,70 @@
         "title": "PauseInfo",
         "type": "object"
       },
+      "PeerDebateMessage": {
+        "additionalProperties": false,
+        "properties": {
+          "claim": {
+            "minLength": 1,
+            "title": "Claim",
+            "type": "string"
+          },
+          "from_role": {
+            "enum": [
+              "researcher",
+              "logician",
+              "contrarian"
+            ],
+            "title": "From Role",
+            "type": "string"
+          },
+          "message_id": {
+            "minLength": 1,
+            "title": "Message Id",
+            "type": "string"
+          },
+          "reasoning": {
+            "minLength": 1,
+            "title": "Reasoning",
+            "type": "string"
+          },
+          "stance": {
+            "enum": [
+              "challenge",
+              "verify",
+              "refine",
+              "agree"
+            ],
+            "title": "Stance",
+            "type": "string"
+          },
+          "suggested_resolution": {
+            "default": "",
+            "title": "Suggested Resolution",
+            "type": "string"
+          },
+          "to_role": {
+            "enum": [
+              "researcher",
+              "logician",
+              "contrarian",
+              "all"
+            ],
+            "title": "To Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id",
+          "from_role",
+          "to_role",
+          "stance",
+          "claim",
+          "reasoning"
+        ],
+        "title": "PeerDebateMessage",
+        "type": "object"
+      },
       "PostDagRoundItem": {
         "additionalProperties": false,
         "properties": {
@@ -5810,6 +6954,11 @@
             },
             "title": "Models",
             "type": "array"
+          },
+          "supports_control_plane": {
+            "default": true,
+            "title": "Supports Control Plane",
+            "type": "boolean"
           }
         },
         "required": [
@@ -6136,6 +7285,26 @@
         "title": "RecordedAttemptArtifacts",
         "type": "object"
       },
+      "RenameProjectRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "keep_old_alias": {
+            "default": true,
+            "title": "Keep Old Alias",
+            "type": "boolean"
+          },
+          "name": {
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "RenameProjectRequest",
+        "type": "object"
+      },
       "ReopenRunCommand": {
         "additionalProperties": false,
         "properties": {
@@ -6391,6 +7560,29 @@
             ],
             "title": "Approve Gate"
           },
+          "fork_rulings": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Fork Rulings",
+            "type": "object"
+          },
+          "post_approve_action": {
+            "anyOf": [
+              {
+                "enum": [
+                  "handoff_hermes",
+                  "promote_design",
+                  "revise_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Post Approve Action"
+          },
           "profile_rule_text": {
             "anyOf": [
               {
@@ -6433,6 +7625,56 @@
           "ruling_request_id"
         ],
         "title": "ResolveEscalationRequest",
+        "type": "object"
+      },
+      "ResolvedConflict": {
+        "additionalProperties": false,
+        "properties": {
+          "conflict_id": {
+            "minLength": 1,
+            "title": "Conflict Id",
+            "type": "string"
+          },
+          "overridden_by_human": {
+            "default": false,
+            "title": "Overridden By Human",
+            "type": "boolean"
+          },
+          "parties": {
+            "items": {
+              "enum": [
+                "captain",
+                "researcher",
+                "logician",
+                "contrarian"
+              ],
+              "type": "string"
+            },
+            "title": "Parties",
+            "type": "array"
+          },
+          "rationale": {
+            "default": "",
+            "title": "Rationale",
+            "type": "string"
+          },
+          "resolution": {
+            "minLength": 1,
+            "title": "Resolution",
+            "type": "string"
+          },
+          "topic": {
+            "minLength": 1,
+            "title": "Topic",
+            "type": "string"
+          }
+        },
+        "required": [
+          "conflict_id",
+          "topic",
+          "resolution"
+        ],
+        "title": "ResolvedConflict",
         "type": "object"
       },
       "ResumeCommand": {
@@ -7239,6 +8481,13 @@
             "title": "Events",
             "type": "array"
           },
+          "hermes_workers": {
+            "items": {
+              "$ref": "#/components/schemas/HermesWorkerView"
+            },
+            "title": "Hermes Workers",
+            "type": "array"
+          },
           "hitl_banner": {
             "anyOf": [
               {
@@ -7798,6 +9047,13 @@
       "SendZeusMessageRequest": {
         "additionalProperties": false,
         "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusAttachmentRef"
+            },
+            "title": "Attachments",
+            "type": "array"
+          },
           "base_url": {
             "anyOf": [
               {
@@ -7821,6 +9077,7 @@
             "title": "Idle Distill Minutes"
           },
           "message": {
+            "default": "",
             "title": "Message",
             "type": "string"
           },
@@ -7885,9 +9142,6 @@
             "title": "Target Project Slug"
           }
         },
-        "required": [
-          "message"
-        ],
         "title": "SendZeusMessageRequest",
         "type": "object"
       },
@@ -7900,6 +9154,86 @@
         ],
         "title": "SpecStatus",
         "type": "string"
+      },
+      "SpecialistFinding": {
+        "additionalProperties": false,
+        "properties": {
+          "detail": {
+            "minLength": 1,
+            "title": "Detail",
+            "type": "string"
+          },
+          "evidence_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidence Refs",
+            "type": "array"
+          },
+          "finding_id": {
+            "minLength": 1,
+            "title": "Finding Id",
+            "type": "string"
+          },
+          "title": {
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "finding_id",
+          "title",
+          "detail"
+        ],
+        "title": "SpecialistFinding",
+        "type": "object"
+      },
+      "SpecialistReport": {
+        "additionalProperties": false,
+        "properties": {
+          "blind_spots_flagged": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blind Spots Flagged",
+            "type": "array"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/SpecialistFinding"
+            },
+            "title": "Findings",
+            "type": "array"
+          },
+          "headline": {
+            "minLength": 1,
+            "title": "Headline",
+            "type": "string"
+          },
+          "proposed_requirements": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Proposed Requirements",
+            "type": "array"
+          },
+          "role": {
+            "enum": [
+              "researcher",
+              "logician",
+              "contrarian"
+            ],
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "headline"
+        ],
+        "title": "SpecialistReport",
+        "type": "object"
       },
       "StagePipelineItem": {
         "additionalProperties": false,
@@ -7923,6 +9257,116 @@
           "status"
         ],
         "title": "StagePipelineItem",
+        "type": "object"
+      },
+      "SteerZeusThreadRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusAttachmentRef"
+            },
+            "title": "Attachments",
+            "type": "array"
+          },
+          "base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Url"
+          },
+          "idle_distill_minutes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Distill Minutes"
+          },
+          "message": {
+            "default": "",
+            "title": "Message",
+            "type": "string"
+          },
+          "mode": {
+            "default": "steer",
+            "enum": [
+              "steer",
+              "queue"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider"
+          },
+          "record_only": {
+            "default": false,
+            "title": "Record Only",
+            "type": "boolean"
+          },
+          "router_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Router Model"
+          },
+          "router_provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Router Provider"
+          },
+          "target_project_slug": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Project Slug"
+          }
+        },
+        "title": "SteerZeusThreadRequest",
         "type": "object"
       },
       "SubagentStep": {
@@ -9578,6 +11022,11 @@
             ],
             "title": "Default Branch"
           },
+          "is_archived": {
+            "default": false,
+            "title": "Is Archived",
+            "type": "boolean"
+          },
           "is_git_repo": {
             "title": "Is Git Repo",
             "type": "boolean"
@@ -9613,6 +11062,124 @@
           "updated_at"
         ],
         "title": "WorkspaceSummary",
+        "type": "object"
+      },
+      "ZeusAttachmentRef": {
+        "additionalProperties": false,
+        "properties": {
+          "attachment_id": {
+            "minLength": 1,
+            "title": "Attachment Id",
+            "type": "string"
+          },
+          "mime_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mime Type"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "size_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Bytes"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          }
+        },
+        "required": [
+          "attachment_id"
+        ],
+        "title": "ZeusAttachmentRef",
+        "type": "object"
+      },
+      "ZeusAttachmentUploadResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "attachment": {
+            "$ref": "#/components/schemas/ZeusAttachmentView"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "attachment"
+        ],
+        "title": "ZeusAttachmentUploadResponse",
+        "type": "object"
+      },
+      "ZeusAttachmentView": {
+        "additionalProperties": false,
+        "properties": {
+          "attachment_id": {
+            "title": "Attachment Id",
+            "type": "string"
+          },
+          "mime_type": {
+            "enum": [
+              "image/png",
+              "image/jpeg",
+              "image/gif",
+              "image/webp"
+            ],
+            "title": "Mime Type",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "attachment_id",
+          "name",
+          "mime_type",
+          "size_bytes",
+          "url"
+        ],
+        "title": "ZeusAttachmentView",
         "type": "object"
       },
       "ZeusBudgetSummary": {
@@ -9666,6 +11233,16 @@
             },
             "title": "Dispatched Run Ids",
             "type": "array"
+          },
+          "four_agent_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FourAgentProgressSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "hermes_thread_id": {
             "anyOf": [
@@ -10007,6 +11584,13 @@
       "ZeusMessageView": {
         "additionalProperties": false,
         "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusAttachmentView"
+            },
+            "title": "Attachments",
+            "type": "array"
+          },
           "content": {
             "title": "Content",
             "type": "string"
@@ -10176,6 +11760,11 @@
             "title": "Active Delegation Count",
             "type": "integer"
           },
+          "active_run_count": {
+            "default": 0,
+            "title": "Active Run Count",
+            "type": "integer"
+          },
           "aliases": {
             "items": {
               "type": "string"
@@ -10255,6 +11844,51 @@
         "title": "ZeusProjectView",
         "type": "object"
       },
+      "ZeusQueuedMessageView": {
+        "additionalProperties": false,
+        "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusAttachmentView"
+            },
+            "title": "Attachments",
+            "type": "array"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "steer",
+              "queue"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "queue_id": {
+            "title": "Queue Id",
+            "type": "string"
+          },
+          "thread_id": {
+            "title": "Thread Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "queue_id",
+          "thread_id",
+          "message",
+          "mode",
+          "created_at"
+        ],
+        "title": "ZeusQueuedMessageView",
+        "type": "object"
+      },
       "ZeusRuntimeConfig": {
         "additionalProperties": false,
         "properties": {
@@ -10315,6 +11949,63 @@
         "title": "ZeusRuntimeConfigResponse",
         "type": "object"
       },
+      "ZeusSteerResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "steered",
+              "soft_steered",
+              "queued",
+              "started"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message Id"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "queued_message": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZeusQueuedMessageView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "turn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZeusTurnStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "ZeusSteerResponse",
+        "type": "object"
+      },
       "ZeusStreamSnapshot": {
         "additionalProperties": false,
         "properties": {
@@ -10347,6 +12038,13 @@
               "$ref": "#/components/schemas/ZeusProjectView"
             },
             "title": "Projects",
+            "type": "array"
+          },
+          "queued_messages": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusQueuedMessageView"
+            },
+            "title": "Queued Messages",
             "type": "array"
           },
           "recent_digests": {
@@ -10425,6 +12123,13 @@
             "default": true,
             "title": "Ok",
             "type": "boolean"
+          },
+          "queued_messages": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusQueuedMessageView"
+            },
+            "title": "Queued Messages",
+            "type": "array"
           },
           "thread": {
             "$ref": "#/components/schemas/ZeusThreadSummary"
@@ -10584,6 +12289,11 @@
             ],
             "title": "Assistant Message Id"
           },
+          "cancel_requested": {
+            "default": false,
+            "title": "Cancel Requested",
+            "type": "boolean"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -10661,10 +12371,21 @@
             "enum": [
               "running",
               "completed",
-              "failed"
+              "failed",
+              "cancelled"
             ],
             "title": "Status",
             "type": "string"
+          },
+          "steer_count": {
+            "default": 0,
+            "title": "Steer Count",
+            "type": "integer"
+          },
+          "supports_steer": {
+            "default": false,
+            "title": "Supports Steer",
+            "type": "boolean"
           },
           "thread_id": {
             "title": "Thread Id",
@@ -12466,6 +14187,18 @@
     "/api/workspaces": {
       "get": {
         "operationId": "list_workspaces_api_workspaces_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "include_archived",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Archived",
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -12614,6 +14347,101 @@
         "summary": "Delete Workspace"
       }
     },
+    "/api/zeus/attachments": {
+      "post": {
+        "operationId": "upload_zeus_attachment_api_zeus_attachments_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusAttachmentUploadResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Upload Zeus Attachment"
+      }
+    },
+    "/api/zeus/attachments/{attachment_id}": {
+      "get": {
+        "operationId": "get_zeus_attachment_api_zeus_attachments__attachment_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "attachment_id",
+            "required": true,
+            "schema": {
+              "title": "Attachment Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          }
+        },
+        "summary": "Get Zeus Attachment"
+      }
+    },
     "/api/zeus/digests": {
       "get": {
         "operationId": "list_zeus_digests_api_zeus_digests_get",
@@ -12713,6 +14541,18 @@
     "/api/zeus/projects": {
       "get": {
         "operationId": "list_zeus_projects_api_zeus_projects_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "include_archived",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Archived",
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -12736,6 +14576,75 @@
           }
         },
         "summary": "List Zeus Projects"
+      }
+    },
+    "/api/zeus/projects/{slug}": {
+      "patch": {
+        "operationId": "rename_zeus_project_api_zeus_projects__slug__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenameProjectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusProjectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Rename Zeus Project"
       }
     },
     "/api/zeus/projects/{slug}/aliases": {
@@ -12807,6 +14716,82 @@
         "summary": "Update Zeus Project Aliases"
       }
     },
+    "/api/zeus/projects/{slug}/archive": {
+      "post": {
+        "operationId": "archive_zeus_project_api_zeus_projects__slug__archive_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ArchiveProjectRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusProjectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Archive Zeus Project"
+      }
+    },
     "/api/zeus/projects/{slug}/messages": {
       "get": {
         "operationId": "get_zeus_project_messages_api_zeus_projects__slug__messages_get",
@@ -12864,6 +14849,65 @@
           }
         },
         "summary": "Get Zeus Project Messages"
+      }
+    },
+    "/api/zeus/projects/{slug}/unarchive": {
+      "post": {
+        "operationId": "unarchive_zeus_project_api_zeus_projects__slug__unarchive_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusProjectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Unarchive Zeus Project"
       }
     },
     "/api/zeus/runtime-config": {
@@ -13365,6 +15409,75 @@
         "summary": "Send Zeus Message"
       }
     },
+    "/api/zeus/threads/{thread_id}/steer": {
+      "post": {
+        "operationId": "steer_zeus_thread_api_zeus_threads__thread_id__steer_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SteerZeusThreadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusSteerResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Steer Zeus Thread"
+      }
+    },
     "/api/zeus/turns/{turn_id}": {
       "get": {
         "operationId": "get_zeus_turn_api_zeus_turns__turn_id__get",
@@ -13412,6 +15525,82 @@
           }
         },
         "summary": "Get Zeus Turn"
+      }
+    },
+    "/api/zeus/turns/{turn_id}/cancel": {
+      "post": {
+        "operationId": "cancel_zeus_turn_api_zeus_turns__turn_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "turn_id",
+            "required": true,
+            "schema": {
+              "title": "Turn Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CancelZeusTurnRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusTurnStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Cancel Zeus Turn"
       }
     },
     "/healthz": {

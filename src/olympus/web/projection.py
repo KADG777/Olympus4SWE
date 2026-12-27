@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import sqlite3
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -22,6 +25,7 @@ from olympus.core.contracts import (
     DeliberationSummary,
     DesignSpec,
     DirectionDecision,
+    FourAgentDeliberation,
     GoalSpec,
     OptionRevision,
     ProviderTimeoutRetry,
@@ -38,6 +42,7 @@ from olympus.core.contracts import (
     pending_blocking_challenge_ids,
 )
 from olympus.core.dag import compute_dispatchable_tasks
+from olympus.core.host_exec_policy import redact_secrets
 from olympus.core.store import NotFoundError, RunStore
 from olympus.graph import load_workflow
 from olympus.graph.progress import (
@@ -62,6 +67,8 @@ from olympus.web.approval_review import (
     plan_review_sections,
 )
 from olympus.web.schemas import TurnReceipt
+
+_LOGGER = logging.getLogger(__name__)
 
 # Log rules such as "===== test session starts =====" or "____ test_x ____" carry no signal.
 _NOISE_LINE = re.compile(r"[=\-_*·~]{4,}(?:.*[=\-_*·~]{4,})?")
@@ -1054,8 +1061,133 @@ def read_recorded_attempt(
     return {name: art[name] for name in ("diff_patch", "manifest_md", "check_logs", "verdicts")}
 
 
+_HERMES_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
+
+
+def _scrub_worker_text(text: str, *, max_chars: int = 240) -> str:
+    cleaned = _HERMES_BEARER_RE.sub("Bearer [REDACTED]", redact_secrets(text or ""))
+    cleaned = " ".join(cleaned.replace("\r", " ").replace("\n", " ").split()).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _build_hermes_workers(
+    store: RunStore, run_id: str, *, workflow_name: str = ""
+) -> list[dict[str, Any]]:
+    list_fn = getattr(store, "list_hermes_workers", None)
+    if not callable(list_fn):
+        return []
+    try:
+        records = list_fn(run_id=run_id, limit=200)
+    except sqlite3.OperationalError:
+        return []
+    views: list[dict[str, Any]] = []
+    for record in records:
+        worktree_path = (
+            record.worktree_path.strip()
+            if isinstance(record.worktree_path, str) and record.worktree_path.strip()
+            else None
+        )
+        worktree_label = Path(worktree_path).name if worktree_path else None
+        stop_reason = _scrub_worker_text(record.error_message, max_chars=240) or None
+        last_activity = record.last_activity_at or record.updated_at or record.created_at
+        views.append(
+            {
+                "worker_id": record.worker_id,
+                "thread_id": record.thread_id,
+                "title": _scrub_worker_text(record.title, max_chars=160) or record.worker_id,
+                "role": str(record.worker_role),
+                "status": str(record.status),
+                "workflow_name": workflow_name,
+                "driver_name": str(record.driver_name or ""),
+                "model": record.model,
+                "workspace_isolation": str(record.workspace_isolation),
+                "read_only": bool(record.read_only),
+                "step_count": max(0, int(record.steps_taken)),
+                "input_tokens": max(0, int(record.input_tokens)),
+                "output_tokens": max(0, int(record.output_tokens)),
+                "worktree_label": worktree_label,
+                "worktree_path": worktree_path,
+                "write_scope": [str(p) for p in record.write_scope[:32]],
+                "skill_refs": [str(s) for s in record.skill_refs[:16]],
+                "task_prompt": _scrub_worker_text(record.task_prompt, max_chars=1200),
+                "stop_reason": stop_reason,
+                "summary": _scrub_worker_text(record.final_summary, max_chars=400),
+                "last_action": _scrub_worker_text(record.last_action, max_chars=160),
+                "last_activity_at": last_activity.isoformat(),
+                "changed_files_count": len(record.changed_files),
+                "changed_files": [str(p) for p in record.changed_files[:40]],
+                "diff_stat": _scrub_worker_text(record.diff_stat, max_chars=160),
+                "promoted": bool(record.promoted),
+                "started_at": record.created_at.isoformat(),
+                "updated_at": record.updated_at.isoformat(),
+                "finished_at": record.finished_at.isoformat() if record.finished_at else None,
+            }
+        )
+    # Pin running/queued workers at the top, then newest first.
+    views.sort(
+        key=lambda item: (
+            0 if item["status"] in ("running", "queued") else 1,
+            -_iso_sort_timestamp(item["started_at"]),
+            item["worker_id"],
+        )
+    )
+    return views
+
+
+def _hermes_progress_summary(
+    kind: str,
+    payload: Mapping[str, Any],
+    *,
+    actor: str,
+    worker_roles: Mapping[str, str],
+) -> str | None:
+    worker_id = payload.get("worker_id")
+    role = str(payload.get("worker_role") or "").strip()
+    if not role and isinstance(worker_id, str):
+        role = worker_roles.get(worker_id, "")
+    if not role and actor.startswith("hermes_worker:"):
+        parts = actor.split(":")
+        if len(parts) >= 2 and parts[1].strip():
+            role = parts[1].strip()
+    label = role or "worker"
+    raw_steps = payload.get("steps_taken")
+    steps = int(raw_steps) if isinstance(raw_steps, int) and raw_steps > 0 else 0
+    step_suffix = f"（{steps} 步）" if steps > 0 else ""
+    raw_err = payload.get("error_message")
+    err_reason = _scrub_worker_text(str(raw_err), max_chars=80) if isinstance(raw_err, str) else ""
+    if kind == "hermes.worker_spawned":
+        return f"{label} 运行中"
+    if kind == "hermes.worker_completed":
+        return f"{label} 已完成{step_suffix}"
+    if kind == "hermes.worker_failed":
+        return f"{label} 失败{step_suffix}" + (f" · {err_reason}" if err_reason else "")
+    if kind == "hermes.worker_timed_out":
+        return f"{label} 超时{step_suffix}" + (f" · {err_reason}" if err_reason else "")
+    if kind == "hermes.worker_cancelled":
+        return f"{label} 已取消（{err_reason}）" if err_reason else f"{label} 已取消"
+    if kind == "hermes.worker_promoted":
+        return f"{label} 变更已合入"
+    if kind == "hermes.worker_promotion_rejected":
+        return f"{label} 合入被拦截"
+    if (
+        kind == "run.status_changed"
+        and payload.get("to") == "paused"
+        and isinstance(payload.get("reason"), str)
+        and payload["reason"].strip()
+    ):
+        pause_reason = _scrub_worker_text(payload["reason"], max_chars=80)
+        return f"编排已中断（{pause_reason}）"
+    return None
+
+
 def _build_run_progress(
-    snap: dict[str, Any], events: list[RunEvent], dag_nodes: list[dict[str, Any]], run_dir: Path
+    snap: dict[str, Any],
+    events: list[RunEvent],
+    dag_nodes: list[dict[str, Any]],
+    run_dir: Path,
+    hermes_workers: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     publications = {
         "spec.saved": ("spec", "GoalSpec", "spec_id"),
@@ -1076,6 +1208,15 @@ def _build_run_progress(
         "product.verified",
         "post_dag.repro_rechecked", "post_dag.repair_turn_completed",
         "post_dag.repair_applied", "post_dag.repair_rejected",
+        "hermes.worker_spawned", "hermes.worker_completed",
+        "hermes.worker_failed", "hermes.worker_timed_out",
+        "hermes.worker_cancelled", "hermes.worker_promoted",
+        "hermes.worker_promotion_rejected",
+    }
+    worker_roles = {
+        str(w["worker_id"]): str(w["role"])
+        for w in hermes_workers
+        if isinstance(w.get("worker_id"), str) and isinstance(w.get("role"), str)
     }
     tasks = {node["task_id"]: node for node in dag_nodes}
     attempts: dict[str, tuple[int, int]] = {}
@@ -1192,7 +1333,10 @@ def _build_run_progress(
         elif not output and kind in milestones:
             if kind == "run.status_changed" and payload.get("from") == payload.get("to"):
                 continue
-            recent = entry
+            hermes_summary = _hermes_progress_summary(
+                kind, payload, actor=event.actor, worker_roles=worker_roles
+            )
+            recent = entry | {"summary": hermes_summary} if hermes_summary else entry
     return recent, list(reversed(outputs.values()))
 
 
@@ -1457,6 +1601,210 @@ def _interjection_payload(ev: RunEvent) -> dict[str, Any]:
     }
 
 
+def _project_live_four_agent(
+    events: Sequence[RunEvent],
+    persisted: FourAgentDeliberation | None,
+) -> dict[str, Any] | None:
+    """Merge live agent_started/agent_completed SSE events with persisted four-agent rounds."""
+    s1_agent_events = [
+        ev
+        for ev in events
+        if _is_stage1_deliberation_event(ev)
+        and ev.event_type in ("deliberation.agent_started", "deliberation.agent_completed")
+    ]
+    is_four_agent_started = any(
+        _is_stage1_deliberation_event(ev)
+        and ev.event_type == "deliberation.round_started"
+        and ev.payload.get("mode") == "four_agent"
+        for ev in events
+    )
+    if persisted is None and not s1_agent_events and not is_four_agent_started:
+        return None
+
+    runs_by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    if persisted is not None:
+        for item in persisted.agent_runs:
+            runs_by_id[item.turn_id] = item.model_dump(mode="json")
+            order.append(item.turn_id)
+
+    for ev in s1_agent_events:
+        p = ev.payload
+        tid = str(p.get("turn_id") or "")
+        phase = str(p.get("phase") or "decompose")
+        role = str(p.get("role") or "captain")
+        if not tid or phase not in ("decompose", "investigate", "debate", "synthesize"):
+            continue
+        if role not in ("captain", "researcher", "logician", "contrarian"):
+            continue
+        if tid not in runs_by_id:
+            order.append(tid)
+            runs_by_id[tid] = {
+                "turn_id": tid,
+                "phase": phase,
+                "role": role,
+                "status": "running",
+                "model": str(p["model"]) if p.get("model") else None,
+                "summary": "",
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cached_tokens": 0,
+                "duration_ms": 0,
+                "started_at": str(p.get("started_at") or ev.created_at.isoformat()),
+                "completed_at": None,
+            }
+        if ev.event_type == "deliberation.agent_completed":
+            rec = runs_by_id[tid]
+            rec["status"] = str(p.get("status") or "completed")
+            if p.get("model"):
+                rec["model"] = str(p["model"])
+            rec["summary"] = str(p.get("summary") or rec.get("summary") or "")
+            rec["input_tokens"] = int(p.get("input_tokens") or 0)
+            rec["output_tokens"] = int(p.get("output_tokens") or 0)
+            rec["cached_tokens"] = int(p.get("cached_tokens") or 0)
+            rec["duration_ms"] = int(p.get("duration_ms") or 0)
+            rec["completed_at"] = str(p.get("completed_at") or ev.created_at.isoformat())
+
+    agent_runs = [runs_by_id[tid] for tid in order if tid in runs_by_id]
+    round_started_events = [
+        ev
+        for ev in events
+        if ev.event_type == "deliberation.round_started"
+        and _is_stage1_deliberation_event(ev)
+        and ev.payload.get("mode") == "four_agent"
+    ]
+    last_started_ev = (
+        max(round_started_events, key=lambda e: e.event_seq) if round_started_events else None
+    )
+    last_started_seq = last_started_ev.event_seq if last_started_ev is not None else 0
+    last_completed_seq = max(
+        (
+            ev.event_seq
+            for ev in events
+            if ev.event_type == "deliberation.round_completed"
+            and _is_stage1_deliberation_event(ev)
+            and ev.payload.get("mode") == "four_agent"
+        ),
+        default=0,
+    )
+    last_failed_seq = max(
+        (
+            ev.event_seq
+            for ev in events
+            if ev.event_type == "deliberation.round_failed"
+            and _is_stage1_deliberation_event(ev)
+            and ev.payload.get("mode") == "four_agent"
+        ),
+        default=0,
+    )
+    last_terminal_seq = max(last_completed_seq, last_failed_seq)
+    round_in_flight = last_started_seq > last_terminal_seq
+    if not round_in_flight and last_failed_seq >= last_started_seq and last_failed_seq > 0:
+        for turn in agent_runs:
+            if turn.get("status") == "running":
+                turn["status"] = "failed"
+    active_phase = "ready"
+    legacy_running = last_started_seq == 0 and last_terminal_seq == 0
+    running = (
+        [item for item in agent_runs if item.get("status") == "running"]
+        if (round_in_flight or legacy_running)
+        else []
+    )
+    if running:
+        active_phase = str(running[-1]["phase"])
+    elif round_in_flight:
+        if agent_runs:
+            last_phase = str(agent_runs[-1]["phase"])
+            next_map = {
+                "decompose": "investigate",
+                "investigate": "debate",
+                "debate": "synthesize",
+                "synthesize": "synthesize",
+            }
+            active_phase = next_map.get(last_phase, "decompose")
+        else:
+            active_phase = "decompose"
+
+    projected_rounds: list[dict[str, Any]] = [
+        r.model_dump(mode="json") for r in (persisted.rounds if persisted else ())
+    ]
+    if (
+        round_in_flight
+        and last_started_ev is not None
+        and str(last_started_ev.payload.get("trigger") or "") != "human_ruling"
+    ):
+        in_flight_idx = int(last_started_ev.payload.get("round_index", len(projected_rounds)))
+        if not any(int(r.get("round_index", -1)) == in_flight_idx for r in projected_rounds):
+            live_plan: dict[str, Any] | None = None
+            live_reports: dict[str, dict[str, Any]] = {}
+            live_debate: list[dict[str, Any]] = []
+            seen_msg_ids: set[str] = set()
+            for ev in s1_agent_events:
+                if ev.event_seq <= last_started_seq:
+                    continue
+                if ev.event_type != "deliberation.agent_completed":
+                    continue
+                p = ev.payload
+                if str(p.get("status") or "completed") != "completed":
+                    continue
+                if isinstance(p.get("plan"), dict):
+                    live_plan = dict(p["plan"])
+                if isinstance(p.get("report"), dict):
+                    rep = dict(p["report"])
+                    rep_role = str(rep.get("role") or p.get("role") or "")
+                    if rep_role in ("researcher", "logician", "contrarian"):
+                        rep["role"] = rep_role
+                        live_reports[rep_role] = rep
+                if isinstance(p.get("debate_messages"), list):
+                    for raw_msg in p["debate_messages"]:
+                        if not isinstance(raw_msg, dict):
+                            continue
+                        mid = str(raw_msg.get("message_id") or "")
+                        if mid and mid in seen_msg_ids:
+                            continue
+                        if mid:
+                            seen_msg_ids.add(mid)
+                        live_debate.append(dict(raw_msg))
+            if live_plan is not None or live_reports or live_debate:
+                ordered_reports = [
+                    live_reports[r]
+                    for r in ("researcher", "logician", "contrarian")
+                    if r in live_reports
+                ]
+                prev_ver = int(projected_rounds[-1]["spec_version"]) if projected_rounds else 1
+                projected_rounds.append(
+                    {
+                        "round_index": in_flight_idx,
+                        "trigger": str(last_started_ev.payload.get("trigger") or "initial"),
+                        "user_followup": str(last_started_ev.payload.get("user_followup") or ""),
+                        "shared_prefix_chars": int(
+                            last_started_ev.payload.get("shared_prefix_chars") or 0
+                        ),
+                        "plan": live_plan
+                        or {
+                            "problem_framing": "总控队长正在拆解问题与分工…",
+                            "key_tensions": [],
+                            "mandates": [],
+                        },
+                        "reports": ordered_reports,
+                        "debate_messages": live_debate,
+                        "executive_summary": (
+                            "多体讨论进行中，总控队长将在互审结束后汇总结论与拍板卡…"
+                        ),
+                        "resolved_conflicts": [],
+                        "pending_decisions": [],
+                        "adopted_insights": [],
+                        "spec_version": prev_ver,
+                    }
+                )
+
+    return {
+        "active_phase": active_phase,
+        "rounds": projected_rounds,
+        "agent_runs": agent_runs,
+    }
+
+
 def _build_stage1_deliberation(
     events: Sequence[RunEvent],
     spec: GoalSpec | None,
@@ -1477,7 +1825,52 @@ def _build_stage1_deliberation(
         if ev.event_type == "deliberation.human_interjected" and _is_stage1_deliberation_event(ev)
     ]
     if raw is not None:
-        summary = DeliberationSummary.model_validate_json(raw)
+        corruption_error: str | None = None
+        try:
+            summary = DeliberationSummary.model_validate_json(raw)
+        except ValidationError as primary_exc:
+            parse_error: Exception = primary_exc
+            try:
+                raw_obj = json.loads(raw)
+            except json.JSONDecodeError as json_exc:
+                raw_obj = None
+                parse_error = json_exc
+            if isinstance(raw_obj, dict):
+                known = {
+                    k: raw_obj[k]
+                    for k in (
+                        "stage",
+                        "choices",
+                        "code_conflicts",
+                        "blocking_notes",
+                        "merged_notes",
+                        "suppressed_duplicates",
+                        "four_agent",
+                    )
+                    if k in raw_obj
+                }
+                known.setdefault("stage", "align_deliberation")
+                try:
+                    summary = DeliberationSummary.model_validate(known)
+                except ValidationError as fallback_exc:
+                    parse_error = fallback_exc
+                    summary = DeliberationSummary(stage="align_deliberation")
+                    detail = " ".join(str(parse_error).split())[:200]
+                    corruption_error = f"deliberation-align.json 摘要已损坏，无法解析：{detail}"
+                    _LOGGER.warning(
+                        "Corrupted deliberation-align.json for run %s: %s",
+                        run_dir.name,
+                        detail,
+                    )
+            else:
+                summary = DeliberationSummary(stage="align_deliberation")
+                detail = " ".join(str(parse_error).split())[:200]
+                corruption_error = f"deliberation-align.json 摘要已损坏，无法解析：{detail}"
+                _LOGGER.warning(
+                    "Corrupted deliberation-align.json for run %s: %s",
+                    run_dir.name,
+                    detail,
+                )
         spec_notes = list(spec.minority_notes) if spec else []
         summary_has_id_collision = len({n.id for n in summary.merged_notes}) < len(
             summary.merged_notes
@@ -1548,6 +1941,8 @@ def _build_stage1_deliberation(
             "interjections": s1_interjections,
             "suppressed_duplicates": synced.suppressed_duplicates,
             "unresolved_blocking_ids": unresolved_blocking_ids,
+            "four_agent": _project_live_four_agent(events, synced.four_agent),
+            "corruption_error": corruption_error,
         }
     notes = list(spec.minority_notes) if spec is not None else []
     blocking = [n for n in notes if n.severity == CritiqueSeverity.BLOCKING]
@@ -1559,6 +1954,8 @@ def _build_stage1_deliberation(
         "interjections": s1_interjections,
         "suppressed_duplicates": 0,
         "unresolved_blocking_ids": [n.id for n in blocking if not n.resolved],
+        "four_agent": _project_live_four_agent(events, None),
+        "corruption_error": None,
     }
 
 
@@ -1910,12 +2307,15 @@ def build_run_projection(
         if task.status in (TaskStatus.BLOCKED, TaskStatus.FAILED)
     }
 
+    fallback_run_dir = default_artifacts_root(store, Path(workspace_root).resolve()) / run_id
     delivery_acceptance = delivery_review.build_delivery_acceptance(
         spec if spec_approved else None,
         plan if plan_approved else None,
         [event for event in events if event.state_revision <= snap["state_revision"]],
         run_dir,
         artifacts_root=resolved_artifacts_root,
+        workspace_root=workspace_root,
+        fallback_run_dir=fallback_run_dir,
     )
     product_verification = delivery_review.latest_product_verification(
         events, run_dir, artifacts_root=resolved_artifacts_root
@@ -1923,7 +2323,6 @@ def build_run_projection(
     post_dag = _build_post_dag_summary(
         events, snap["status"], run_dir, artifacts_root=resolved_artifacts_root
     )
-    fallback_run_dir = default_artifacts_root(store, Path(workspace_root).resolve()) / run_id
     deliberation = _build_deliberation_view(
         events, spec, run_dir=run_dir, fallback_dir=fallback_run_dir
     )
@@ -2214,7 +2613,19 @@ def build_run_projection(
             "detail": "融合完成后将生成新版本供您确认，期间暂不可批准旧版规格。",
             "actions": [],
         }
-    elif spec is not None and not spec_approved:
+    elif spec is not None and not spec_approved and not (
+        snap["status"] in (RunStatus.ALIGNING, RunStatus.RUNNING)
+        and (
+            workflow_view.get("current_node") == "critic"
+            or (
+                deliberation is not None
+                and isinstance(deliberation.get("stage1"), dict)
+                and isinstance(deliberation["stage1"].get("four_agent"), dict)
+                and deliberation["stage1"]["four_agent"].get("active_phase")
+                in ("decompose", "investigate", "debate", "synthesize")
+            )
+        )
+    ):
         blockers = spec.unresolved_blockers()
         hitl_banner = {
             "kind": "spec_gate",
@@ -2392,7 +2803,10 @@ def build_run_projection(
         elif event.event_type == "intake.triaged":
             triage_payload = dict(event.payload)
 
-    recent_progress, key_outputs = _build_run_progress(snap, events, dag_nodes, run_dir)
+    hermes_workers = _build_hermes_workers(store, run_id, workflow_name=workflow_name)
+    recent_progress, key_outputs = _build_run_progress(
+        snap, events, dag_nodes, run_dir, hermes_workers=hermes_workers
+    )
     return {
         "run_id": snap["run_id"],
         "title": snap["title"],
@@ -2466,6 +2880,7 @@ def build_run_projection(
         ),
         "delivery_acceptance": delivery_acceptance,
         "post_dag": post_dag,
+        "hermes_workers": hermes_workers,
         "events": [e.model_dump(mode="json") for e in events[-80:]],
         "latest_event_seq": events[-1].event_seq if events else 0,
     }
@@ -2482,7 +2897,7 @@ def _resolve_workspace_meta(
         if workspace is None:
             workspace = store.get_workspace(workspace_id)
         if workspace is not None:
-            return workspace_id, str(workspace["name"])
+            return str(workspace["workspace_id"]), str(workspace["name"])
     root = snap.get("workspace_root")
     if isinstance(root, str) and root.strip():
         canonical = store.canonical_root(root)
@@ -2569,6 +2984,108 @@ def aggregate_pantheon(runs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
     return seats
 
 
+@dataclass(frozen=True)
+class FederatedWorkspaceIndex:
+    """Canonical workspace directory merged across root and federated project stores."""
+
+    workspaces: tuple[dict[str, Any], ...]
+    by_id: dict[str, dict[str, Any]]
+    by_root: dict[str, dict[str, Any]]
+    aliases_by_canonical_id: dict[str, frozenset[str]]
+
+
+def build_federated_workspace_index(
+    stores: Sequence[RunStore],
+    *,
+    fallback_workspaces: Sequence[Mapping[str, Any]] = (),
+) -> FederatedWorkspaceIndex:
+    """Merge workspaces across stores by canonical ``root_path`` (earlier store wins)."""
+    canonical_list: list[dict[str, Any]] = []
+    by_root: dict[str, dict[str, Any]] = {}
+    by_id: dict[str, dict[str, Any]] = {}
+    aliases: dict[str, set[str]] = {}
+
+    def _ingest(item: Mapping[str, Any]) -> None:
+        ws_id = str(item.get("workspace_id") or "").strip()
+        raw_root = str(item.get("root_path") or "").strip()
+        if not ws_id or not raw_root:
+            return
+        canonical_root = RunStore.canonical_root(raw_root)
+        existing = by_root.get(canonical_root)
+        if existing is None:
+            if ws_id in by_id:
+                return
+            entry: dict[str, Any] = {
+                "workspace_id": ws_id,
+                "name": str(item.get("name") or Path(canonical_root).name or "workspace"),
+                "root_path": canonical_root,
+                "is_git_repo": bool(item.get("is_git_repo", False)),
+                "default_branch": item.get("default_branch"),
+                "created_at": str(item.get("created_at") or ""),
+                "updated_at": str(item.get("updated_at") or ""),
+            }
+            canonical_list.append(entry)
+            by_root[canonical_root] = entry
+            by_id[ws_id] = entry
+            aliases[ws_id] = {ws_id}
+            return
+        canonical_id = str(existing["workspace_id"])
+        by_id.setdefault(ws_id, existing)
+        aliases[canonical_id].add(ws_id)
+
+    for idx, current_store in enumerate(stores):
+        try:
+            workspace_rows = current_store.list_workspaces()
+        except sqlite3.Error:
+            if idx == 0:
+                raise
+            continue
+        for item in workspace_rows:
+            _ingest(item)
+
+    for fallback_item in fallback_workspaces:
+        _ingest(fallback_item)
+
+    return FederatedWorkspaceIndex(
+        workspaces=tuple(canonical_list),
+        by_id=by_id,
+        by_root=by_root,
+        aliases_by_canonical_id={k: frozenset(v) for k, v in aliases.items()},
+    )
+
+
+def _iso_sort_timestamp(value: Any) -> float:
+    if not isinstance(value, str) or not value.strip():
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def _row_matches_workspace_filter(
+    row: Mapping[str, Any],
+    *,
+    requested_workspace_id: str,
+    target_workspace: Mapping[str, Any] | None,
+    accepted_ids: frozenset[str],
+) -> bool:
+    row_ws_id = row.get("workspace_id")
+    if isinstance(row_ws_id, str) and row_ws_id:
+        if target_workspace is None:
+            return row_ws_id == requested_workspace_id
+        return row_ws_id in accepted_ids
+    if target_workspace is None:
+        return False
+    row_root = row.get("workspace_root")
+    if not isinstance(row_root, str) or not row_root.strip():
+        return False
+    return RunStore.canonical_root(row_root) == str(target_workspace["root_path"])
+
+
 def build_board_payload(
     store: RunStore,
     *,
@@ -2578,30 +3095,82 @@ def build_board_payload(
     task_type: str | None = None,
     ball_holder: str | None = None,
     include_archived: bool = False,
+    extra_stores: Sequence[RunStore] = (),
+    fallback_workspaces: Sequence[Mapping[str, Any]] = (),
+    workspace_index: FederatedWorkspaceIndex | None = None,
 ) -> dict[str, Any]:
-    workspace_list = store.list_workspaces()
-    workspaces = {str(item["workspace_id"]): item for item in workspace_list}
-    workspaces_by_root = {str(item["root_path"]): item for item in workspace_list}
-    rows = store.list_runs(
-        limit=None,
-        workspace_id=workspace_id,
-        workspace_mode=workspace_mode,
-        task_type=task_type,
-        include_archived=include_archived,
+    all_stores: tuple[RunStore, ...] = (store, *extra_stores)
+    ws_index = (
+        workspace_index
+        if workspace_index is not None
+        else build_federated_workspace_index(
+            all_stores, fallback_workspaces=fallback_workspaces
+        )
     )
-    summaries: list[dict[str, Any]] = []
-    for row in rows:
+    target_ws = ws_index.by_id.get(workspace_id) if workspace_id is not None else None
+    accepted_ids: frozenset[str] = (
+        ws_index.aliases_by_canonical_id.get(str(target_ws["workspace_id"]), frozenset())
+        if target_ws is not None
+        else frozenset()
+    )
+    active_workspace_id = (
+        str(target_ws["workspace_id"]) if target_ws is not None else workspace_id
+    )
+
+    seen_run_ids: set[str] = set()
+    ordered_entries: list[tuple[int, int, dict[str, Any]]] = []
+    for store_idx, current_store in enumerate(all_stores):
         try:
-            summaries.append(
-                build_run_summary(
-                    store,
-                    str(row["run_id"]),
-                    workspaces=workspaces,
-                    workspaces_by_root=workspaces_by_root,
-                )
+            rows = current_store.list_runs(
+                limit=None,
+                workspace_id=workspace_id if len(all_stores) == 1 and target_ws is None else None,
+                workspace_mode=workspace_mode,
+                task_type=task_type,
+                include_archived=include_archived,
             )
-        except NotFoundError:
+        except sqlite3.Error:
+            if store_idx == 0:
+                raise
             continue
+        for row_idx, row in enumerate(rows):
+            run_id = str(row["run_id"])
+            if run_id in seen_run_ids:
+                continue
+            seen_run_ids.add(run_id)
+            if workspace_id is not None and not _row_matches_workspace_filter(
+                row,
+                requested_workspace_id=workspace_id,
+                target_workspace=target_ws,
+                accepted_ids=accepted_ids,
+            ):
+                continue
+            try:
+                summary = build_run_summary(
+                    current_store,
+                    run_id,
+                    workspaces=ws_index.by_id,
+                    workspaces_by_root=ws_index.by_root,
+                )
+            except NotFoundError:
+                continue
+            except sqlite3.Error:
+                if store_idx == 0:
+                    raise
+                continue
+            ordered_entries.append((store_idx, row_idx, summary))
+
+    if len(all_stores) > 1:
+        ordered_entries.sort(
+            key=lambda item: (
+                _iso_sort_timestamp(item[2].get("updated_at")),
+                _iso_sort_timestamp(item[2].get("created_at")),
+                -item[0],
+                -item[1],
+            ),
+            reverse=True,
+        )
+
+    summaries = [item[2] for item in ordered_entries]
     pending_ruling_total = sum(
         1 for summary in summaries if summary["ball_holder"] == "human"
     )
@@ -2613,10 +3182,14 @@ def build_board_payload(
     if limit is not None:
         cap = max(limit, 0)
         if ball_holder is None and cap > 0:
-            human_runs = [item for item in runs if item["ball_holder"] == "human"]
-            other_runs = [item for item in runs if item["ball_holder"] != "human"]
-            remaining = max(cap - len(human_runs), 0)
-            runs = [*human_runs, *other_runs[:remaining]]
+            active_runs = [
+                item for item in runs if item["ball_holder"] in ("human", "agent")
+            ]
+            done_runs = [
+                item for item in runs if item["ball_holder"] not in ("human", "agent")
+            ]
+            remaining = max(cap - len(active_runs), 0)
+            runs = [*active_runs, *done_runs[:remaining]]
         else:
             runs = runs[:cap]
     return {
@@ -2625,20 +3198,42 @@ def build_board_payload(
         "default_run_id": runs[0]["run_id"] if runs else None,
         "pantheon": aggregate_pantheon(summaries),
         "pending_ruling_total": pending_ruling_total,
-        "active_workspace_id": workspace_id,
+        "active_workspace_id": active_workspace_id,
     }
 
 
-def build_workspace_counts(store: RunStore) -> dict[str, dict[str, int]]:
-    """Count active/waiting Oracles per registered workspace via the same classifier."""
+def build_workspace_counts(
+    store: RunStore,
+    *,
+    extra_stores: Sequence[RunStore] = (),
+    fallback_workspaces: Sequence[Mapping[str, Any]] = (),
+    workspace_index: FederatedWorkspaceIndex | None = None,
+) -> dict[str, dict[str, int]]:
+    """Count active/waiting Oracles per canonical workspace via the same classifier."""
+    all_stores: tuple[RunStore, ...] = (store, *extra_stores)
+    ws_index = (
+        workspace_index
+        if workspace_index is not None
+        else build_federated_workspace_index(
+            all_stores, fallback_workspaces=fallback_workspaces
+        )
+    )
     counts = {
         str(workspace["workspace_id"]): {
             "active_oracle_count": 0,
             "pending_ruling_count": 0,
         }
-        for workspace in store.list_workspaces()
+        for workspace in ws_index.workspaces
     }
-    for run in build_board_payload(store, limit=None, include_archived=False)["runs"]:
+    board = build_board_payload(
+        store,
+        limit=None,
+        include_archived=False,
+        extra_stores=extra_stores,
+        fallback_workspaces=fallback_workspaces,
+        workspace_index=ws_index,
+    )
+    for run in board["runs"]:
         workspace_id = run["workspace_id"]
         if not isinstance(workspace_id, str) or workspace_id not in counts:
             continue

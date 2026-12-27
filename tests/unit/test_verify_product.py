@@ -730,3 +730,557 @@ ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
     )
     assert bad_res.passed is False
     assert any("422" in f for f in bad_res.failures)
+
+
+def test_web_app_linked_assets_pass_valid_and_reject_404_or_html_fallback(
+    tmp_path: Path,
+) -> None:
+    def _asset_server(mode: str) -> str:
+        return f"""
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ["PORT"])
+MODE = {mode!r}
+HTML = (
+    b'<!doctype html><html><head>'
+    b'<link rel="stylesheet" href="/core/styles.css">'
+    b'<link rel="stylesheet" href="https://cdn.example.com/external.css">'
+    b'</head><body><h1>App</h1>'
+    b'<script type="module" src="/core/app.js"></script>'
+    b'<script src="data:text/javascript,void(0)"></script>'
+    b'</body></html>'
+)
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/":
+            code, ctype, body = 200, "text/html; charset=utf-8", HTML
+        elif self.path == "/core/styles.css":
+            if MODE == "html_fallback":
+                code, ctype, body = 200, "text/html; charset=utf-8", HTML
+            else:
+                code, ctype, body = 200, "text/css; charset=utf-8", b"body {{ margin: 0; }}"
+        elif self.path == "/core/app.js":
+            if MODE == "missing_js":
+                code, ctype, body = 404, "text/plain", b"Not Found"
+            else:
+                code, ctype, body = 200, "text/javascript", b"console.log('ok');"
+        else:
+            code, ctype, body = 404, "text/plain", b"Not Found"
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, format, *args): pass
+
+ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
+"""
+
+    # 1. Valid local CSS + JS (external CDN & data: URI safely ignored) -> passes.
+    ok_dir = tmp_path / "assets_ok"
+    ok_dir.mkdir()
+    ws_ok, _ = _paths(ok_dir)
+    (ws_ok / "app.py").write_text(_asset_server("ok"), encoding="utf-8")
+    ok_res = _verify(ok_dir, kind=DeliverableKind.WEB_APP)
+    assert ok_res.passed is True, ok_res.failures
+    assert any(
+        c["name"] == "web-assets-1" and c["status"] == "passed" and "2 linked" in c["detail"]
+        for c in ok_res.checks
+    )
+
+    # 2. Missing local <script src="/core/app.js"> (404) -> fails loud on web-assets-1.
+    miss_dir = tmp_path / "assets_404"
+    miss_dir.mkdir()
+    ws_miss, _ = _paths(miss_dir)
+    (ws_miss / "app.py").write_text(_asset_server("missing_js"), encoding="utf-8")
+    miss_res = _verify(miss_dir, kind=DeliverableKind.WEB_APP)
+    assert miss_res.passed is False
+    assert any(c["name"] == "web-assets-1" and c["status"] == "failed" for c in miss_res.checks)
+    assert any("/core/app.js" in f and "404" in f for f in miss_res.failures)
+
+    # 3. SPA HTML fallback returned for /core/styles.css -> fails loud on web-assets-1.
+    spa_dir = tmp_path / "assets_html_fallback"
+    spa_dir.mkdir()
+    ws_spa, _ = _paths(spa_dir)
+    (ws_spa / "app.py").write_text(_asset_server("html_fallback"), encoding="utf-8")
+    spa_res = _verify(spa_dir, kind=DeliverableKind.WEB_APP)
+    assert spa_res.passed is False
+    assert any(c["name"] == "web-assets-1" and c["status"] == "failed" for c in spa_res.checks)
+    assert any("/core/styles.css" in f and "HTML" in f for f in spa_res.failures)
+
+
+def test_web_app_browser_render_uncaught_js_error_fails_product_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from olympus.stages import verify_product as vp
+
+    ws, _ = _paths(tmp_path)
+    _write_web_app(ws, status=200)
+
+    def _fake_probe(url: str, shot_path: Path) -> tuple[str | None, list[str]]:
+        del url
+        shot_path.parent.mkdir(parents=True, exist_ok=True)
+        shot_path.write_bytes(b"fake-png")
+        return str(shot_path), ["ReferenceError: appShell is not defined"]
+
+    monkeypatch.setattr(vp, "_probe_browser_render", _fake_probe)
+    result = _verify(tmp_path, kind=DeliverableKind.WEB_APP)
+    assert result.passed is False
+    assert any(c["name"] == "browser-render" and c["status"] == "failed" for c in result.checks)
+    assert any("ReferenceError: appShell is not defined" in f for f in result.failures)
+
+
+def test_discover_server_command_handles_ts_mjs_nested_and_ignores_barrels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from olympus.stages import verify_product as vp
+
+    # 1. Nested TypeScript server (e.g. src/platform/main.ts) wins over barrel & test files.
+    ws_ts = tmp_path / "ts_nested"
+    (ws_ts / "src" / "collaboration").mkdir(parents=True)
+    (ws_ts / "src" / "platform").mkdir(parents=True)
+    (ws_ts / "tests" / "platform").mkdir(parents=True)
+    (ws_ts / "src" / "collaboration" / "index.ts").write_text(
+        "export const version = '1.0';\n", encoding="utf-8"
+    )
+    (ws_ts / "tests" / "platform" / "server.ts").write_text(
+        "import { createServer } from 'node:http'; createServer().listen(0);\n",
+        encoding="utf-8",
+    )
+    (ws_ts / "src" / "platform" / "main.ts").write_text(
+        "import { createServer } from 'node:http';\n"
+        "const srv = createServer((_req, res) => res.end('ok'));\n"
+        "if (process.argv[1]) srv.listen(Number(process.env.PORT ?? 3000));\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        vp.shutil, "which", lambda name: "/usr/bin/node" if name == "node" else None
+    )
+    monkeypatch.setattr(vp, "_node_supports_strip_types", lambda _bin: True)
+    cmd = vp._discover_server_command(ws_ts)
+    assert cmd is not None
+    assert cmd.argv == ("/usr/bin/node", "--experimental-strip-types", "src/platform/main.ts")
+    assert cmd.label == "node --experimental-strip-types src/platform/main.ts"
+
+    # 2. Older Node (<22.6) falls back cleanly to tsx for .ts entrypoints.
+    monkeypatch.setattr(vp, "_node_supports_strip_types", lambda _bin: False)
+    monkeypatch.setattr(
+        vp.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in {"node", "tsx"} else None,
+    )
+    tsx_cmd = vp._discover_server_command(ws_ts)
+    assert tsx_cmd is not None and tsx_cmd.argv == ("/usr/bin/tsx", "src/platform/main.ts")
+
+    # 3. Pure library, comment-only, and stub factory files must NOT trigger false discovery.
+    ws_lib = tmp_path / "lib_only"
+    (ws_lib / "src" / "lib").mkdir(parents=True)
+    (ws_lib / "src" / "lib" / "index.ts").write_text(
+        "// createServer().listen(3000)\nconst doc = 'createServer().listen(3000)';\n",
+        encoding="utf-8",
+    )
+    (ws_lib / "services" / "api" / "src").mkdir(parents=True)
+    (ws_lib / "services" / "api" / "src" / "server.mjs").write_text(
+        "export function createServer() { return {}; }\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(vp, "_node_supports_strip_types", lambda _bin: True)
+    assert vp._discover_server_command(ws_lib) is None
+
+    # 4. Root .mjs/.ts entrypoints require a real server listener signal (library barrels skipped).
+    ws_mjs = tmp_path / "root_mjs"
+    ws_mjs.mkdir()
+    (ws_mjs / "index.ts").write_text("export const version = '1.0';\n", encoding="utf-8")
+    (ws_mjs / "main.mjs").write_text("// server.listen(3000)\nexport {};\n", encoding="utf-8")
+    assert vp._discover_server_command(ws_mjs) is None
+
+    (ws_mjs / "server.mjs").write_text(
+        "import { createServer } from 'node:http'; createServer().listen(3000);\n",
+        encoding="utf-8",
+    )
+    mjs_cmd = vp._discover_server_command(ws_mjs)
+    assert mjs_cmd is not None and mjs_cmd.argv == ("/usr/bin/node", "server.mjs")
+
+    # Root pure-library index.ts must not shadow a real nested server entrypoint.
+    ws_shadow = tmp_path / "root_barrel_and_nested"
+    (ws_shadow / "src" / "platform").mkdir(parents=True)
+    (ws_shadow / "index.ts").write_text(
+        "export * from './src/platform/main.ts';\n", encoding="utf-8"
+    )
+    (ws_shadow / "src" / "platform" / "main.ts").write_text(
+        "import { createServer } from 'node:http'; createServer().listen(3000);\n",
+        encoding="utf-8",
+    )
+    shadow_cmd = vp._discover_server_command(ws_shadow)
+    assert shadow_cmd is not None
+    assert shadow_cmd.argv == (
+        "/usr/bin/node",
+        "--experimental-strip-types",
+        "src/platform/main.ts",
+    )
+
+
+def test_web_app_boots_nested_python_and_typescript_entrypoints_end_to_end(tmp_path: Path) -> None:
+    import shutil
+
+    from olympus.stages import verify_product as vp
+
+    # 1. Nested Python server (src/platform/main.py) boots, serves HTML, and survives restart.
+    py_dir = tmp_path / "nested_py"
+    py_dir.mkdir()
+    ws_py, _ = _paths(py_dir)
+    (ws_py / "src" / "platform").mkdir(parents=True)
+    py_body = '("<html><body><h1>nested-py</h1><p>" + BOOT_STATE + "</p></body></html>").encode()'
+    (ws_py / "src" / "platform" / "main.py").write_text(
+        _WEB_SERVER.format(body=py_body, status=200, content_type="text/html"),
+        encoding="utf-8",
+    )
+    py_res = _verify(py_dir, kind=DeliverableKind.WEB_APP)
+    assert py_res.passed is True, py_res.failures
+    assert any(
+        c["name"] == "discovery" and "src/platform/main.py" in c["detail"]
+        for c in py_res.checks
+    )
+
+    # 2. Nested TypeScript server (src/platform/main.ts) boots & serves HTML on Node >= 22.6.
+    node = shutil.which("node")
+    if node is not None and vp._node_supports_strip_types(node):
+        ts_dir = tmp_path / "nested_ts"
+        ts_dir.mkdir()
+        ws_ts, _ = _paths(ts_dir)
+        (ws_ts / "src" / "collaboration").mkdir(parents=True)
+        (ws_ts / "src" / "platform").mkdir(parents=True)
+        (ws_ts / "src" / "collaboration" / "index.ts").write_text(
+            "export const APP_TITLE: string = 'nested-ts';\n",
+            encoding="utf-8",
+        )
+        (ws_ts / "src" / "platform" / "main.ts").write_text(
+            "import { createServer } from 'node:http';\n"
+            "import { APP_TITLE } from '../collaboration/index.ts';\n"
+            "const port: number = Number(process.env.PORT ?? 3000);\n"
+            "const host: string = process.env.HOST ?? '127.0.0.1';\n"
+            "const body: string = "
+            "`<!doctype html><html><body><h1>${APP_TITLE}</h1></body></html>`;\n"
+            "const server = createServer((req, res) => {\n"
+            "  if (req.url === '/') {\n"
+            "    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });\n"
+            "    res.end(body);\n"
+            "  } else {\n"
+            "    res.writeHead(404);\n"
+            "    res.end();\n"
+            "  }\n"
+            "});\n"
+            "server.listen(port, host);\n",
+            encoding="utf-8",
+        )
+        ts_res = _verify(ts_dir, kind=DeliverableKind.WEB_APP)
+        assert ts_res.passed is True, ts_res.failures
+        assert any(
+            c["name"] == "discovery"
+            and c["detail"] == "node --experimental-strip-types src/platform/main.ts"
+            for c in ts_res.checks
+        )
+        assert len([c for c in ts_res.checks if c["name"].startswith("boot-")]) == 2
+
+
+def _seed_case(tmp_path: Path, name: str, files: dict[str, str]) -> Path:
+    case_dir = tmp_path / name
+    case_dir.mkdir()
+    ws, _ = _paths(case_dir)
+    for rel, content in files.items():
+        target = ws / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    return case_dir
+
+
+def test_desktop_rejects_in_memory_stub_empty_and_json_api_only(tmp_path: Path) -> None:
+    # 1. Exact reproduction: pure in-memory desktop view-model stub + JSON API backend, zero UI.
+    stub_dir = _seed_case(tmp_path, "stub_case", {
+        "package.json": json.dumps({"name": "office", "scripts": {"test": "node --test"}}),
+        "apps/desktop/src/main.mjs": (
+            'export function render() { return { screen: "login", title: "Office", lines: [] }; }\n'
+        ),
+        "services/office-api/src/server.mjs": "export function createServer() { return {}; }\n",
+    })
+    stub_res = _verify(stub_dir, kind=DeliverableKind.DESKTOP)
+    assert stub_res.passed is False
+    assert any(c["name"] == "desktop_surface" and c["status"] == "failed" for c in stub_res.checks)
+    assert any("desktop" in f.lower() and "in-memory stub" in f.lower() for f in stub_res.failures)
+
+    # 2. Empty workspace with deliverable_kind=desktop must fail closed.
+    empty_res = _verify(_seed_case(tmp_path, "empty_case", {}), kind=DeliverableKind.DESKTOP)
+    assert empty_res.passed is False
+    assert any(c["name"] == "desktop_surface" and c["status"] == "failed" for c in empty_res.checks)
+
+    # 3. Backend-only JSON HTTP server cannot impersonate a desktop GUI.
+    api_dir = _seed_case(tmp_path, "json_api_case", {"app.py": _API_SERVER})
+    api_res = _verify(api_dir, kind=DeliverableKind.DESKTOP)
+    assert api_res.passed is False
+    assert any(c["name"] == "primary-surface-1" and c["status"] == "failed" for c in api_res.checks)
+
+
+def test_desktop_rejects_spoofed_comments_test_html_and_broken_manifests(tmp_path: Path) -> None:
+    # 1. Comments, string literals, test-only HTML, unused GUI imports, and broken Python syntax.
+    spoof_dir = _seed_case(tmp_path, "spoof_case", {
+        "tests/fixtures/mock.html": "<!doctype html><html><body><h1>test only</h1></body></html>",
+        "fake_electron.js": (
+            '// new BrowserWindow(); win.loadFile("index.html");\n'
+            'const hint = "new BrowserWindow(); win.loadFile(\'index.html\')";\n'
+        ),
+        "fake_py.py": (
+            '# import tkinter as tk; tk.Tk().mainloop()\n'
+            '"""from PySide6.QtWidgets import QApplication"""\nimport tkinter\nVALUE = 1\n'
+        ),
+        "broken_py.py": "import tkinter as tk\ndef broken(:\n    tk.Tk()\n",
+    })
+    spoof_res = _verify(spoof_dir, kind=DeliverableKind.DESKTOP)
+    assert spoof_res.passed is False
+    assert any("SyntaxError" in f for f in spoof_res.failures)
+
+    # 2. Broken Electron manifest declaring a missing main file must fail fast without HTTP boot.
+    broken_elec = _seed_case(tmp_path, "broken_electron", {
+        "package.json": json.dumps({
+            "name": "broken", "main": "src/missing.js",
+            "scripts": {"start": "electron ."}, "devDependencies": {"electron": "^30.0.0"},
+        }),
+    })
+    elec_res = _verify(broken_elec, kind=DeliverableKind.DESKTOP)
+    assert elec_res.passed is False and elec_res.boot_log_path is None
+    assert any("src/missing.js" in f for f in elec_res.failures)
+
+    # 3. Electron calling loadFile() with non-HTML content in index.html must fail closed.
+    no_html = _seed_case(tmp_path, "electron_no_html", {
+        "package.json": json.dumps({
+            "name": "app", "main": "main.js", "devDependencies": {"electron": "^30.0.0"},
+        }),
+        "main.js": (
+            'const { BrowserWindow } = require("electron");\n'
+            'const win = new BrowserWindow({}); win.loadFile("index.html");\n'
+        ),
+        "index.html": '{"not": "html"}',
+    })
+    no_html_res = _verify(no_html, kind=DeliverableKind.DESKTOP)
+    assert no_html_res.passed is False
+    assert any("HTML renderer" in f for f in no_html_res.failures)
+
+
+def test_desktop_accepts_electron_tauri_native_gui_and_local_html_shell(tmp_path: Path) -> None:
+    # 1. Valid Electron monorepo with HTML renderer.
+    elec_dir = _seed_case(tmp_path, "valid_electron", {
+        "apps/desktop/package.json": json.dumps({
+            "name": "office-desktop", "main": "src/main.js", "devDependencies": {"electron": "^30"},
+        }),
+        "apps/desktop/src/main.js": (
+            'const { app, BrowserWindow } = require("electron");\n'
+            "app.whenReady().then(() => {\n"
+            "  const win = new BrowserWindow({ width: 1200, height: 800 });\n"
+            '  win.loadFile("../renderer/index.html");\n});\n'
+        ),
+        "apps/desktop/renderer/index.html": (
+            "<!doctype html><html><body><main><h1>Office Desktop</h1></main></body></html>"
+        ),
+    })
+    elec_res = _verify(elec_dir, kind=DeliverableKind.DESKTOP)
+    assert elec_res.passed is True, elec_res.failures
+    assert elec_res.boot_log_path is None
+    assert any(c["name"] == "desktop_surface" and c["status"] == "passed" for c in elec_res.checks)
+    assert any(c["name"] == "desktop_renderer" and c["status"] == "passed" for c in elec_res.checks)
+    if elec_res.screenshot_path is not None:
+        assert Path(elec_res.screenshot_path).is_file() and elec_res.screenshot_sha256 is not None
+
+    # 2. Valid Tauri config + HTML renderer.
+    tauri_dir = _seed_case(tmp_path, "valid_tauri", {
+        "src-tauri/tauri.conf.json": json.dumps({"productName": "OfficeTauri"}),
+        "index.html": "<!doctype html><html><body><h1>Tauri App</h1></body></html>",
+    })
+    tauri_res = _verify(tauri_dir, kind=DeliverableKind.DESKTOP)
+    assert tauri_res.passed is True, tauri_res.failures
+    assert any(
+        c["name"] == "desktop_renderer" and c["status"] == "passed" for c in tauri_res.checks
+    )
+
+    # 3. Valid native Python GUI (Tkinter + PySide6 class).
+    tk_dir = _seed_case(tmp_path, "valid_tkinter", {
+        "desktop_app.py": "import tkinter as tk\nroot = tk.Tk()\nroot.mainloop()\n",
+    })
+    tk_res = _verify(tk_dir, kind=DeliverableKind.DESKTOP)
+    assert tk_res.passed is True, tk_res.failures
+    assert any(
+        c["name"] == "desktop_runtime" and c["status"] == "skipped_no_display"
+        for c in tk_res.checks
+    )
+
+    qt_dir = _seed_case(tmp_path, "valid_pyside", {
+        "main.py": (
+            "from PySide6.QtWidgets import QApplication, QMainWindow\n"
+            "class MainWin(QMainWindow): pass\napp = QApplication([])\n"
+        ),
+    })
+    assert _verify(qt_dir, kind=DeliverableKind.DESKTOP).passed is True
+
+    # 4. Valid runnable local HTML UI desktop shell (boots twice, verifies HTML & restart).
+    shell_dir = _seed_case(tmp_path, "local_html_shell", {})
+    _write_web_app(shell_dir / "repo", status=200)
+    shell_res = _verify(shell_dir, kind=DeliverableKind.DESKTOP)
+    assert shell_res.passed is True, shell_res.failures
+    assert shell_res.boot_log_path is not None
+    assert len([c for c in shell_res.checks if c["name"].startswith("boot-")]) == 2
+    assert len([c for c in shell_res.checks if c["name"].startswith("primary-surface-")]) == 2
+
+
+def test_desktop_electron_load_url_requires_live_html_server(tmp_path: Path) -> None:
+    elec_files = {
+        "apps/desktop/package.json": json.dumps({
+            "name": "url-app", "main": "main.js", "dependencies": {"electron": "^30"},
+        }),
+        "apps/desktop/main.js": (
+            'const { BrowserWindow } = require("electron");\n'
+            'const win = new BrowserWindow({}); win.loadURL("http://127.0.0.1:3000");\n'
+        ),
+        # Unrelated docs HTML must never short-circuit loadURL() server verification.
+        "docs/guide.html": "<!doctype html><html><body><h1>Docs</h1></body></html>",
+    }
+    res_fail = _verify(
+        _seed_case(tmp_path, "load_url_no_srv", elec_files), kind=DeliverableKind.DESKTOP
+    )
+    assert res_fail.passed is False
+    assert any("loadURL()" in f for f in res_fail.failures)
+
+    with_srv = _seed_case(tmp_path, "load_url_with_srv", elec_files)
+    _write_web_app(with_srv / "repo", status=200)
+    res_ok = _verify(with_srv, kind=DeliverableKind.DESKTOP)
+    assert res_ok.passed is True, res_ok.failures
+    assert res_ok.boot_log_path is not None
+
+
+def test_desktop_shells_validate_declared_renderer_targets_and_reject_unrelated_docs(
+    tmp_path: Path,
+) -> None:
+    doc_html = "<!doctype html><html><body><h1>Unrelated Docs</h1></body></html>"
+    app_html = "<!doctype html><html><body><main><h1>Real App</h1></main></body></html>"
+
+    # 1. Electron loadFile pointing to a missing file must fail even if docs/guide.html exists.
+    elec_missing = _seed_case(tmp_path, "elec_missing_target", {
+        "apps/desktop/package.json": json.dumps({
+            "name": "app", "main": "src/main.js", "devDependencies": {"electron": "^30"},
+        }),
+        "apps/desktop/src/main.js": (
+            'const { BrowserWindow } = require("electron");\n'
+            'const win = new BrowserWindow({}); win.loadFile("../renderer/missing.html");\n'
+        ),
+        "docs/guide.html": doc_html,
+    })
+    res = _verify(elec_missing, kind=DeliverableKind.DESKTOP)
+    assert res.passed is False
+    assert any("missing.html" in f for f in res.failures)
+
+    # Electron path.join(__dirname, ...) resolves real target and passes.
+    elec_join = _seed_case(tmp_path, "elec_path_join_ok", {
+        "apps/desktop/package.json": json.dumps({
+            "name": "app", "main": "src/main.js", "devDependencies": {"electron": "^30"},
+        }),
+        "apps/desktop/src/main.js": (
+            'const path = require("path");\n'
+            'const { BrowserWindow } = require("electron");\n'
+            'const htmlEntry = path.join(__dirname, "..", "renderer", "app.html");\n'
+            "const win = new BrowserWindow({}); win.loadFile(htmlEntry);\n"
+        ),
+        "apps/desktop/renderer/app.html": app_html,
+    })
+    res_join = _verify(elec_join, kind=DeliverableKind.DESKTOP)
+    assert res_join.passed is True, res_join.failures
+
+    # 2. Tauri build.frontendDist pointing to missing dir must fail despite docs/guide.html.
+    tauri_missing = _seed_case(tmp_path, "tauri_missing_dist", {
+        "src-tauri/tauri.conf.json": json.dumps({"build": {"frontendDist": "../dist"}}),
+        "docs/guide.html": doc_html,
+    })
+    res_tauri_fail = _verify(tauri_missing, kind=DeliverableKind.DESKTOP)
+    assert res_tauri_fail.passed is False
+    assert any("frontendDist" in f for f in res_tauri_fail.failures)
+
+    tauri_ok = _seed_case(tmp_path, "tauri_valid_dist", {
+        "src-tauri/tauri.conf.json": json.dumps({"build": {"frontendDist": "../dist"}}),
+        "dist/index.html": app_html,
+        "docs/guide.html": doc_html,
+    })
+    res_tauri_ok = _verify(tauri_ok, kind=DeliverableKind.DESKTOP)
+    assert res_tauri_ok.passed is True, res_tauri_ok.failures
+    assert any(
+        c["name"] == "desktop_renderer" and "dist/index.html" in c["detail"]
+        for c in res_tauri_ok.checks
+    )
+
+    # Tauri without frontendDist still rejects unrelated docs/guide.html.
+    tauri_docs_only = _seed_case(tmp_path, "tauri_docs_only", {
+        "src-tauri/tauri.conf.json": json.dumps({"productName": "DocsOnly"}),
+        "docs/guide.html": doc_html,
+    })
+    assert _verify(tauri_docs_only, kind=DeliverableKind.DESKTOP).passed is False
+
+    # 3. Wails frontend:dir missing vs valid.
+    wails_missing = _seed_case(tmp_path, "wails_missing_fe", {
+        "wails.json": json.dumps({"name": "app", "frontend:dir": "frontend"}),
+        "docs/guide.html": doc_html,
+    })
+    res_wails_fail = _verify(wails_missing, kind=DeliverableKind.DESKTOP)
+    assert res_wails_fail.passed is False
+    assert any("frontend:dir" in f for f in res_wails_fail.failures)
+
+    wails_ok = _seed_case(tmp_path, "wails_valid_fe", {
+        "wails.json": json.dumps({"name": "app", "frontend:dir": "frontend"}),
+        "frontend/dist/index.html": app_html,
+    })
+    assert _verify(wails_ok, kind=DeliverableKind.DESKTOP).passed is True
+
+    # 4. Neutralino documentRoot/url missing vs valid.
+    neu_missing = _seed_case(tmp_path, "neu_missing_res", {
+        "neutralino.config.json": json.dumps({
+            "documentRoot": "/resources/", "url": "/app.html",
+        }),
+        "resources/index.html": app_html,
+        "docs/guide.html": doc_html,
+    })
+    res_neu_fail = _verify(neu_missing, kind=DeliverableKind.DESKTOP)
+    assert res_neu_fail.passed is False
+    assert any("/app.html" in f for f in res_neu_fail.failures)
+
+    neu_ok = _seed_case(tmp_path, "neu_valid_res", {
+        "neutralino.config.json": json.dumps({
+            "documentRoot": "/resources/", "url": "/resources/index.html",
+        }),
+        "resources/index.html": app_html,
+    })
+    assert _verify(neu_ok, kind=DeliverableKind.DESKTOP).passed is True
+
+
+def test_desktop_renderer_uncaught_js_error_fails_product_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from olympus.stages import verify_product as vp
+
+    elec_dir = _seed_case(tmp_path, "desktop_js_error", {
+        "package.json": json.dumps({
+            "name": "app", "main": "main.js", "devDependencies": {"electron": "^30"},
+        }),
+        "main.js": (
+            'const { BrowserWindow } = require("electron");\n'
+            'const win = new BrowserWindow({}); win.loadFile("index.html");\n'
+        ),
+        "index.html": "<!doctype html><html><body><h1>Desktop</h1></body></html>",
+    })
+
+    def _fake_probe(url: str, shot_path: Path) -> tuple[str | None, list[str]]:
+        del url
+        shot_path.parent.mkdir(parents=True, exist_ok=True)
+        shot_path.write_bytes(b"fake-png")
+        return str(shot_path), ["ReferenceError: desktopShell is not defined"]
+
+    monkeypatch.setattr(vp, "_probe_browser_render", _fake_probe)
+    result = _verify(elec_dir, kind=DeliverableKind.DESKTOP)
+    assert result.passed is False
+    assert any(c["name"] == "browser-render" and c["status"] == "failed" for c in result.checks)
+    assert any("ReferenceError: desktopShell is not defined" in f for f in result.failures)

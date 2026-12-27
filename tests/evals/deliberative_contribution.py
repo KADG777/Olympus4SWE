@@ -7,6 +7,8 @@ from collections.abc import Sequence
 
 from olympus.core.contracts import (
     CritiqueNote,
+    CritiquePerspective,
+    CritiqueSeverity,
     DeliberationSummary,
     DesignSpec,
     GoalSpec,
@@ -75,15 +77,43 @@ def commitment_text(spec: GoalSpec | None) -> str:
     return "\n".join(part for field in fields for part in _clauses(field))
 
 
+_FOUR_AGENT_PERSPECTIVE = {
+    "researcher": CritiquePerspective.ENGINEERING,
+    "logician": CritiquePerspective.QA,
+    "contrarian": CritiquePerspective.PRODUCT,
+}
+
+
 def review_notes(spec: GoalSpec | None, summary: DeliberationSummary | None) -> list[CritiqueNote]:
     notes = {note.id: note for note in spec.minority_notes} if spec else {}
     if summary:
         for note in (*summary.merged_notes, *summary.blocking_notes):
             notes.setdefault(note.id, note)
+        if summary.four_agent is not None:
+            for rnd in summary.four_agent.rounds:
+                for report in rnd.reports:
+                    perspective = _FOUR_AGENT_PERSPECTIVE.get(
+                        report.role, CritiquePerspective.ENGINEERING
+                    )
+                    for finding in report.findings:
+                        notes.setdefault(
+                            finding.finding_id,
+                            CritiqueNote(
+                                id=finding.finding_id,
+                                perspective=perspective,
+                                severity=CritiqueSeverity.WARNING,
+                                summary=f"{finding.title}: {finding.detail}".strip(": "),
+                                evidence_refs=list(finding.evidence_refs),
+                            ),
+                        )
     return list(notes.values())
 
 
-def _decisions(spec: GoalSpec, events: Sequence[RunEvent]) -> tuple[list[str], list[str]]:
+def _decisions(
+    spec: GoalSpec,
+    events: Sequence[RunEvent],
+    align_summary: DeliberationSummary | None = None,
+) -> tuple[list[str], list[str]]:
     # Follow explicit resynthesis links back to the decision. A generic approval
     # or the actor name "zeus" alone cannot establish a user vote.
     actors: dict[str, str] = {}
@@ -125,6 +155,13 @@ def _decisions(spec: GoalSpec, events: Sequence[RunEvent]) -> tuple[list[str], l
             automatic.add(note.id)
         elif actor in {"human", "user"} and _ADOPT.match((note.resolution_note or "").strip()):
             adopted.add(note.id)
+    if align_summary and align_summary.four_agent is not None:
+        # Only record AI auto-converged conflicts here; human ruling/override attribution
+        # rules stay untouched pending a dedicated judge-rule follow-up.
+        for rnd in align_summary.four_agent.rounds:
+            for conflict in rnd.resolved_conflicts:
+                if not conflict.overridden_by_human:
+                    automatic.add(conflict.conflict_id)
     return sorted(adopted), sorted(automatic)
 
 
@@ -206,7 +243,7 @@ def score_contribution(
     if design and (design.spec_id, design.spec_hash) != (spec.spec_id, spec.content_hash):
         design = None
     added, executable = _new_checks(initial, spec, plan, design)
-    adopted, automatic = _decisions(spec, events)
+    adopted, automatic = _decisions(spec, events, align_summary)
     notes = review_notes(spec, align_summary)
     gaps: list[GapEvidence] = []
     effective: set[str] = set()

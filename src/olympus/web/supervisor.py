@@ -12,6 +12,7 @@ from typing import Any
 import olympus.harness.activity as activity
 from olympus.core.contracts import (
     ApprovalTarget,
+    DeliberationSummary,
     DissentDispositionRecord,
     GoalSpec,
     HillclimbConfig,
@@ -213,6 +214,7 @@ class RunSupervisor:
                     "available": configured,
                     "models": model_items,
                     "error": None,
+                    "supports_control_plane": True,
                 }
             )
         if include_drivers:
@@ -230,6 +232,7 @@ class RunSupervisor:
                         "available": driver_entry.available,
                         "models": [m.model_dump(mode="json") for m in driver_entry.models],
                         "error": driver_entry.error,
+                        "supports_control_plane": driver_entry.supports_control_plane,
                     }
                 )
         return statuses
@@ -1304,22 +1307,46 @@ class RunSupervisor:
         cleaned = message.strip()
         if not cleaned:
             raise ValueError("ask_and_repair requires a non-empty 'message'")
+        run_lock = self._lock_for(run_id)
+        if not run_lock.acquire(blocking=False):
+            raise ConcurrencyConflictError(
+                f"Run {run_id} already has an active workflow or deliberation operation in "
+                "progress."
+            )
+        try:
+            return self._execute_ask_and_repair_locked(
+                run_id,
+                stage=stage,
+                target_id=target_id,
+                cleaned=cleaned,
+                actor=actor,
+                expected_revision=expected_revision,
+            )
+        finally:
+            run_lock.release()
+
+    def _execute_ask_and_repair_locked(
+        self,
+        run_id: str,
+        *,
+        stage: str,
+        target_id: str | None,
+        cleaned: str,
+        actor: str,
+        expected_revision: int | None,
+    ) -> dict[str, Any]:
         if stage == "align_deliberation":
             snap = self._preflight_deliberation_write(run_id, expected_revision=expected_revision)
             spec: GoalSpec | None = snap["spec"]
             if spec is None:
                 raise ValueError(f"Run {run_id} has no GoalSpec to repair.")
-            if blockers := spec.unresolved_blockers():
-                raise ValueError(
-                    f"Cannot resynthesize GoalSpec {spec.spec_id} with unresolved blockers: "
-                    f"{blockers}"
-                )
             if snap["status"] in (
                 RunStatus.PAUSED,
                 RunStatus.CANCELLED,
+                RunStatus.ALIGNING,
             ) or has_unfulfilled_revision(self.store.list_events(run_id)):
                 raise ConcurrencyConflictError(
-                    f"Run {run_id} was revised or interrupted before resynthesis"
+                    f"Run {run_id} was revised, aligning, or interrupted before resynthesis"
                 )
             repair_round_id = new_id("rep")
             recorded = snap.get("execution_drivers")
@@ -1341,13 +1368,39 @@ class RunSupervisor:
             )
             definition = load_workflow(str(snap["workflow_name"]))
             strict = definition.align_strict_canonical()
-            align.resynthesize_after_clarification(
-                run_id=run_id,
-                raw_goal=self._recorded_raw_input(run_id, str(snap["title"])),
-                constraints=self._recorded_constraints(run_id),
-                extra_feedback=cleaned,
-                strict_canonical=strict,
+            critic_node = next(
+                (n for n in definition.nodes if n.type == "critic_parallel"), None
             )
+            existing_s1 = align.load_deliberation_summary(run_id)
+            if existing_s1 is not None:
+                use_four_agent = existing_s1.four_agent is not None
+            else:
+                use_four_agent = critic_node is not None and bool(
+                    critic_node.params.get("four_agent", False)
+                )
+            if not use_four_agent and (blockers := spec.unresolved_blockers()):
+                raise ValueError(
+                    f"Cannot resynthesize GoalSpec {spec.spec_id} with unresolved blockers: "
+                    f"{blockers}"
+                )
+            if use_four_agent:
+                align.handle_four_agent_ask_and_repair(
+                    run_id=run_id,
+                    raw_goal=self._recorded_raw_input(run_id, str(snap["title"])),
+                    constraints=self._recorded_constraints(run_id),
+                    workspace_mode=str(snap.get("workspace_mode") or "") or None,
+                    target_id=target_id,
+                    message=cleaned,
+                    strict_canonical=strict,
+                )
+            else:
+                align.resynthesize_after_clarification(
+                    run_id=run_id,
+                    raw_goal=self._recorded_raw_input(run_id, str(snap["title"])),
+                    constraints=self._recorded_constraints(run_id),
+                    extra_feedback=cleaned,
+                    strict_canonical=strict,
+                )
             latest = self.store.get_run(run_id)
             self.store.append_event(
                 run_id=run_id,
@@ -1533,6 +1586,40 @@ class RunSupervisor:
     ) -> str | None:
         """Pick the graph entry point implied by confirmed artifacts and Stage 2 state."""
         resolved = resolve_resume_node(definition, snap, store=self.store)
+        critic_node = next((n for n in definition.nodes if n.type == "critic_parallel"), None)
+        gate_spec_node = next(
+            (
+                n.name
+                for n in definition.nodes
+                if n.type == "human_gate" and n.params.get("gate") == "spec"
+            ),
+            None,
+        )
+        spec_obj = snap.get("spec")
+        has_blocking_ambiguities = spec_obj is not None and any(
+            item.blocking and not (item.answer or "").strip()
+            for item in spec_obj.open_ambiguities
+        )
+        if (
+            critic_node is not None
+            and bool(critic_node.params.get("four_agent", False))
+            and resolved == gate_spec_node
+            and spec_obj is not None
+            and not has_blocking_ambiguities
+        ):
+            align_path = self.artifacts_root / str(snap["run_id"]) / "deliberation-align.json"
+            if not align_path.is_file():
+                return critic_node.name
+            try:
+                summary = DeliberationSummary.model_validate_json(
+                    align_path.read_text(encoding="utf-8")
+                )
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(
+                    f"Corrupted deliberation-align.json for run {snap['run_id']}: {exc}"
+                ) from exc
+            if summary.four_agent is None:
+                return critic_node.name
         design_node = next((n.name for n in definition.nodes if n.type == "design_spec"), None)
         delib_node = next(
             (n.name for n in definition.nodes if n.type == "design_deliberate"), None

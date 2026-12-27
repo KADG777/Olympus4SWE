@@ -39,6 +39,7 @@ from olympus.session.hermes import (
 _MUTATING_WORKFLOWS: frozenset[str] = frozenset(
     {
         "full_sdlc_tdd",
+        "full_sdlc_tdd_review",
         "repo_fast_patch",
         "pstack_bugfix",
         "pstack_craft",

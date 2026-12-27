@@ -23,10 +23,15 @@ from olympus.core.global_contracts import (
     EscalationRiskTier,
     EscalationScope,
     EscalationStatus,
+    FourAgentProgressSnapshot,
+    FourAgentSpecPreview,
+    PostApproveAction,
 )
 
 ZeusThreadState = Literal["idle", "running", "awaiting_user"]
-ZeusTurnState = Literal["running", "completed", "failed"]
+ZeusTurnState = Literal["running", "completed", "failed", "cancelled"]
+ZeusSteerMode = Literal["steer", "queue"]
+ZeusSteerAction = Literal["steered", "soft_steered", "queued", "started"]
 NyxDocKind = Literal["profile", "handoff", "project", "lesson"]
 NyxSearchSource = Literal["memory", "transcripts"]
 NyxSearchMode = Literal["fts5", "grep", "vector"]
@@ -65,7 +70,10 @@ class EscalationView(StrictModel):
     status: EscalationStatus
     round_index: int
     question_summary: str
+    raw_error: str = ""
+    recommended_option_id: str | None = None
     options: list[SymmetricOptionView] = Field(default_factory=list)
+    spec_preview: FourAgentSpecPreview | None = None
     hermes_evidence: list[str] = Field(default_factory=list)
     known_limitations: list[str] = Field(default_factory=list)
     residual_risk: str = ""
@@ -97,6 +105,8 @@ class ResolveEscalationRequest(StrictModel):
     selected_option_id: str | None = None
     ruling_message: str = ""
     approve_gate: bool | None = None
+    fork_rulings: dict[str, str] = Field(default_factory=dict)
+    post_approve_action: PostApproveAction | None = None
     save_profile_rule: bool = False
     profile_rule_text: str | None = None
 
@@ -137,6 +147,27 @@ class ZeusThreadSummary(StrictModel):
     pending_escalation_count: int = 0
 
 
+class ZeusAttachmentView(StrictModel):
+    attachment_id: str
+    name: str
+    mime_type: Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
+    size_bytes: int
+    url: str
+
+
+class ZeusAttachmentRef(StrictModel):
+    attachment_id: str = Field(min_length=1)
+    name: str | None = None
+    mime_type: str | None = None
+    size_bytes: int | None = None
+    url: str | None = None
+
+
+class ZeusAttachmentUploadResponse(StrictModel):
+    ok: Literal[True] = True
+    attachment: ZeusAttachmentView
+
+
 class ZeusMessageView(StrictModel):
     message_id: str
     thread_id: str
@@ -145,6 +176,7 @@ class ZeusMessageView(StrictModel):
     content: str
     project_id: str | None = None
     project_slug: str | None = None
+    attachments: list[ZeusAttachmentView] = Field(default_factory=list)
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: str
@@ -175,6 +207,7 @@ class ZeusDelegationView(StrictModel):
     status: DelegationStatus
     hermes_thread_id: str | None = None
     dispatched_run_ids: list[str] = Field(default_factory=list)
+    four_agent_progress: FourAgentProgressSnapshot | None = None
     summary: str | None = None
     created_at: str
     updated_at: str
@@ -194,6 +227,18 @@ class ZeusTurnStatus(StrictModel):
     resolved_project_slug: str | None = None
     routing_source: str | None = None
     routing_reason: str | None = None
+    supports_steer: bool = False
+    cancel_requested: bool = False
+    steer_count: int = 0
+
+
+class ZeusQueuedMessageView(StrictModel):
+    queue_id: str
+    thread_id: str
+    message: str
+    mode: ZeusSteerMode
+    attachments: list[ZeusAttachmentView] = Field(default_factory=list)
+    created_at: str
 
 
 class ZeusProjectView(StrictModel):
@@ -208,6 +253,7 @@ class ZeusProjectView(StrictModel):
     is_archived: bool
     updated_at: str
     active_delegation_count: int = 0
+    active_run_count: int = 0
     pending_escalation_count: int = 0
     latest_run_id: str | None = None
 
@@ -265,10 +311,12 @@ class ZeusThreadDetailResponse(StrictModel):
     escalations: list[EscalationView]
     digests: list[ZeusDigestView] = Field(default_factory=list)
     active_turn: ZeusTurnStatus | None = None
+    queued_messages: list[ZeusQueuedMessageView] = Field(default_factory=list)
 
 
 class SendZeusMessageRequest(StrictModel):
-    message: str
+    message: str = ""
+    attachments: list[ZeusAttachmentRef] = Field(default_factory=list)
     provider: str | None = None
     model: str | None = None
     base_url: str | None = None
@@ -277,6 +325,33 @@ class SendZeusMessageRequest(StrictModel):
     router_provider: str | None = None
     router_model: str | None = None
     idle_distill_minutes: int | None = None
+
+
+class SteerZeusThreadRequest(StrictModel):
+    message: str = ""
+    attachments: list[ZeusAttachmentRef] = Field(default_factory=list)
+    mode: ZeusSteerMode = "steer"
+    provider: str | None = None
+    model: str | None = None
+    base_url: str | None = None
+    record_only: bool = False
+    target_project_slug: str | None = None
+    router_provider: str | None = None
+    router_model: str | None = None
+    idle_distill_minutes: int | None = None
+
+
+class ZeusSteerResponse(StrictModel):
+    ok: Literal[True] = True
+    action: ZeusSteerAction
+    turn: ZeusTurnStatus | None = None
+    queued_message: ZeusQueuedMessageView | None = None
+    message_id: str | None = None
+
+
+class CancelZeusTurnRequest(StrictModel):
+    reason: str | None = None
+    clear_queue: bool = False
 
 
 class ZeusTurnAcceptedResponse(StrictModel):
@@ -301,6 +376,15 @@ class ZeusProjectResponse(StrictModel):
 
 class UpdateProjectAliasesRequest(StrictModel):
     aliases: list[str] = Field(default_factory=list)
+
+
+class RenameProjectRequest(StrictModel):
+    name: str = Field(min_length=1)
+    keep_old_alias: bool = True
+
+
+class ArchiveProjectRequest(StrictModel):
+    force: bool = False
 
 
 class ZeusProjectMessagesResponse(StrictModel):
@@ -348,6 +432,7 @@ class ZeusStreamSnapshot(StrictModel):
     threads: list[ZeusThreadSummary]
     projects: list[ZeusProjectView]
     active_turns: list[ZeusTurnStatus]
+    queued_messages: list[ZeusQueuedMessageView] = Field(default_factory=list)
     pending_escalations: list[EscalationView]
     recent_digests: list[ZeusDigestView] = Field(default_factory=list)
     pending_escalation_count: int
@@ -489,12 +574,16 @@ class NyxOverridesResponse(StrictModel):
 
 
 __all__ = [
+    "CancelZeusTurnRequest",
     "CreateZeusThreadRequest",
     "EscalationListResponse",
     "EscalationOverrideResponse",
     "EscalationResolveResponse",
     "EscalationResponse",
     "EscalationView",
+    "FourAgentProgressSnapshot",
+    "FourAgentSpecPreview",
+    "PostApproveAction",
     "NyxContextStatusResponse",
     "NyxDocKind",
     "NyxDocListResponse",
@@ -511,8 +600,10 @@ __all__ = [
     "NyxSearchSource",
     "NyxVerifySummary",
     "OverrideEscalationRequest",
+    "RenameProjectRequest",
     "ResolveEscalationRequest",
     "SendZeusMessageRequest",
+    "SteerZeusThreadRequest",
     "SymmetricOptionView",
     "UpdateNyxProjectRequest",
     "UpdateProfileRequest",
@@ -533,8 +624,12 @@ __all__ = [
     "ZeusProjectMessagesResponse",
     "ZeusProjectResponse",
     "ZeusProjectView",
+    "ZeusQueuedMessageView",
     "ZeusRuntimeConfig",
     "ZeusRuntimeConfigResponse",
+    "ZeusSteerAction",
+    "ZeusSteerMode",
+    "ZeusSteerResponse",
     "ZeusStreamSnapshot",
     "ZeusThreadDetailResponse",
     "ZeusThreadListResponse",

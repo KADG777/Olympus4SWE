@@ -131,7 +131,7 @@ function Stage2ChallengeRow({ challenge, targetOptionLabel, disabled, onDispose,
 
 export function Stage2DeliberationPanel({ stage2, pausedNode, busy, runAction, workbench }: {
   stage2: DeliberationStage2View; pausedNode: string | null; busy: boolean;
-  runAction: (fn: () => Promise<void>) => Promise<void>; workbench: Workbench;
+  runAction: (fn: () => Promise<unknown>) => Promise<void>; workbench: Workbench;
 }) {
   const t = useT();
   const options = stage2.options || [];

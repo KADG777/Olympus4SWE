@@ -534,6 +534,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/zeus/attachments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Upload Zeus Attachment */
+        post: operations["upload_zeus_attachment_api_zeus_attachments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/attachments/{attachment_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Zeus Attachment */
+        get: operations["get_zeus_attachment_api_zeus_attachments__attachment_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/zeus/digests": {
         parameters: {
             query?: never;
@@ -585,6 +619,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/zeus/projects/{slug}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Rename Zeus Project */
+        patch: operations["rename_zeus_project_api_zeus_projects__slug__patch"];
+        trace?: never;
+    };
     "/api/zeus/projects/{slug}/aliases": {
         parameters: {
             query?: never;
@@ -602,6 +653,23 @@ export interface paths {
         patch: operations["update_zeus_project_aliases_api_zeus_projects__slug__aliases_patch"];
         trace?: never;
     };
+    "/api/zeus/projects/{slug}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Archive Zeus Project */
+        post: operations["archive_zeus_project_api_zeus_projects__slug__archive_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/zeus/projects/{slug}/messages": {
         parameters: {
             query?: never;
@@ -613,6 +681,23 @@ export interface paths {
         get: operations["get_zeus_project_messages_api_zeus_projects__slug__messages_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/projects/{slug}/unarchive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Unarchive Zeus Project */
+        post: operations["unarchive_zeus_project_api_zeus_projects__slug__unarchive_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -741,6 +826,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/zeus/threads/{thread_id}/steer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Steer Zeus Thread */
+        post: operations["steer_zeus_thread_api_zeus_threads__thread_id__steer_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/zeus/turns/{turn_id}": {
         parameters: {
             query?: never;
@@ -752,6 +854,23 @@ export interface paths {
         get: operations["get_zeus_turn_api_zeus_turns__turn_id__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/turns/{turn_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel Zeus Turn */
+        post: operations["cancel_zeus_turn_api_zeus_turns__turn_id__cancel_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -871,6 +990,70 @@ export interface components {
             sync: boolean;
             /** Target Hash */
             target_hash?: string | null;
+        };
+        /** AgentMandate */
+        AgentMandate: {
+            /** Focus Questions */
+            focus_questions?: string[];
+            /** Mission */
+            mission: string;
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "researcher" | "logician" | "contrarian";
+        };
+        /** AgentTurnMetric */
+        AgentTurnMetric: {
+            /**
+             * Cached Tokens
+             * @default 0
+             */
+            cached_tokens: number;
+            /** Completed At */
+            completed_at?: string | null;
+            /**
+             * Duration Ms
+             * @default 0
+             */
+            duration_ms: number;
+            /**
+             * Input Tokens
+             * @default 0
+             */
+            input_tokens: number;
+            /** Model */
+            model?: string | null;
+            /**
+             * Output Tokens
+             * @default 0
+             */
+            output_tokens: number;
+            /**
+             * Phase
+             * @enum {string}
+             */
+            phase: "decompose" | "investigate" | "debate" | "synthesize";
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "captain" | "researcher" | "logician" | "contrarian";
+            /** Started At */
+            started_at?: string | null;
+            /**
+             * Status
+             * @default completed
+             * @enum {string}
+             */
+            status: "running" | "completed" | "failed";
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /** Turn Id */
+            turn_id: string;
         };
         /** AmbiguityItem */
         AmbiguityItem: {
@@ -1008,6 +1191,14 @@ export interface components {
             /** Target Hash */
             target_hash?: string | null;
         };
+        /** ArchiveProjectRequest */
+        ArchiveProjectRequest: {
+            /**
+             * Force
+             * @default false
+             */
+            force: boolean;
+        };
         /** AskAndRepairCommand */
         AskAndRepairCommand: {
             /**
@@ -1090,6 +1281,25 @@ export interface components {
             total_tokens: number;
             /** Unknown Outcome Calls */
             unknown_outcome_calls: number;
+        };
+        /** CancelZeusTurnRequest */
+        CancelZeusTurnRequest: {
+            /**
+             * Clear Queue
+             * @default false
+             */
+            clear_queue: boolean;
+            /** Reason */
+            reason?: string | null;
+        };
+        /** CaptainPlan */
+        CaptainPlan: {
+            /** Key Tensions */
+            key_tensions?: string[];
+            /** Mandates */
+            mandates?: components["schemas"]["AgentMandate"][];
+            /** Problem Framing */
+            problem_framing: string;
         };
         /** ChallengeResponse */
         ChallengeResponse: {
@@ -1639,6 +1849,9 @@ export interface components {
             choices?: components["schemas"]["DeliberationChoice"][];
             /** Code Conflicts */
             code_conflicts?: components["schemas"]["CodeConflictItem"][];
+            /** Corruption Error */
+            corruption_error?: string | null;
+            four_agent?: components["schemas"]["FourAgentDeliberation"] | null;
             /** Interjections */
             interjections?: components["schemas"]["DeliberationInterjectionView"][];
             /** Merged Notes */
@@ -1687,6 +1900,7 @@ export interface components {
             counts: components["schemas"]["DeliveryCounts"];
             /** Criteria */
             criteria: components["schemas"]["DeliveryCriterion"][];
+            output?: components["schemas"]["DeliveryOutputView"] | null;
             product_verification?: components["schemas"]["ProductVerificationView"] | null;
             /** Spec Hash */
             spec_hash: string;
@@ -1748,6 +1962,35 @@ export interface components {
             log_hash: string;
             /** Receipt Id */
             receipt_id: string;
+        };
+        /** DeliveryOutputView */
+        DeliveryOutputView: {
+            /** Deliverable Kind */
+            deliverable_kind?: string | null;
+            /** Entrypoint */
+            entrypoint?: string | null;
+            /**
+             * File Count
+             * @default 0
+             */
+            file_count: number;
+            /** Launch Command */
+            launch_command?: string | null;
+            /** Output Dir */
+            output_dir: string;
+            /**
+             * Same As Workspace
+             * @default false
+             */
+            same_as_workspace: boolean;
+            /** Top Level Entries */
+            top_level_entries?: string[];
+            /** Windows Launch Command */
+            windows_launch_command?: string | null;
+            /** Windows Output Dir */
+            windows_output_dir?: string | null;
+            /** Workspace Root */
+            workspace_root: string;
         };
         /** DemoPreset */
         DemoPreset: {
@@ -2071,6 +2314,13 @@ export interface components {
             /** Question Summary */
             question_summary: string;
             /**
+             * Raw Error
+             * @default
+             */
+            raw_error: string;
+            /** Recommended Option Id */
+            recommended_option_id?: string | null;
+            /**
              * Residual Risk
              * @default
              */
@@ -2097,6 +2347,7 @@ export interface components {
              * @enum {string}
              */
             scope: "zeus_internal" | "user_inbox";
+            spec_preview?: components["schemas"]["FourAgentSpecPreview"] | null;
             /** Stale After Seconds */
             stale_after_seconds: number;
             /**
@@ -2174,6 +2425,226 @@ export interface components {
             prefix: string;
             /** Quick Roots */
             quick_roots: components["schemas"]["QuickRoot"][];
+        };
+        /**
+         * FourAgentAcceptanceItemPreview
+         * @description Read-only preview of one requirement and its acceptance criteria.
+         */
+        FourAgentAcceptanceItemPreview: {
+            /**
+             * Actor
+             * @default
+             */
+            actor: string;
+            /** Criteria */
+            criteria?: string[];
+            /** Id */
+            id: string;
+            /** Title */
+            title: string;
+        };
+        /** FourAgentDeliberation */
+        FourAgentDeliberation: {
+            /**
+             * Active Phase
+             * @default ready
+             */
+            active_phase: ("decompose" | "investigate" | "debate" | "synthesize") | "ready";
+            /** Agent Runs */
+            agent_runs?: components["schemas"]["AgentTurnMetric"][];
+            /** Rounds */
+            rounds?: components["schemas"]["FourAgentRound"][];
+        };
+        /**
+         * FourAgentForkOptionPreview
+         * @description Read-only preview of one human-decision option produced by four-agent deliberation.
+         */
+        FourAgentForkOptionPreview: {
+            /**
+             * Is Recommended
+             * @default false
+             */
+            is_recommended: boolean;
+            /** Label */
+            label: string;
+            /** Option Id */
+            option_id: string;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /**
+             * Tradeoff
+             * @default
+             */
+            tradeoff: string;
+        };
+        /**
+         * FourAgentForkPreview
+         * @description Read-only preview of a blocking/non-blocking human decision fork.
+         */
+        FourAgentForkPreview: {
+            /**
+             * Blocking
+             * @default true
+             */
+            blocking: boolean;
+            /** Chosen Answer */
+            chosen_answer?: string | null;
+            /** Chosen Option Id */
+            chosen_option_id?: string | null;
+            /** Decision Id */
+            decision_id: string;
+            /** Options */
+            options?: components["schemas"]["FourAgentForkOptionPreview"][];
+            /** Topic */
+            topic: string;
+            /**
+             * Why Human Must Decide
+             * @default
+             */
+            why_human_must_decide: string;
+        };
+        /**
+         * FourAgentProgressSnapshot
+         * @description Compact read-only progress snapshot projected from Stage 1 four-agent events/state.
+         */
+        FourAgentProgressSnapshot: {
+            /**
+             * Active Phase
+             * @default decompose
+             * @enum {string}
+             */
+            active_phase: "decompose" | "investigate" | "debate" | "synthesize" | "ready";
+            /**
+             * Ariadne Deep Link
+             * @default
+             */
+            ariadne_deep_link: string;
+            /**
+             * Pending Decision Count
+             * @default 0
+             */
+            pending_decision_count: number;
+            /**
+             * Resolved Conflict Count
+             * @default 0
+             */
+            resolved_conflict_count: number;
+            /** Roles Completed */
+            roles_completed?: string[];
+            /** Roles Running */
+            roles_running?: string[];
+            /**
+             * Round Index
+             * @default 0
+             */
+            round_index: number;
+            /** Run Id */
+            run_id: string;
+        };
+        /** FourAgentRound */
+        FourAgentRound: {
+            /** Adopted Insights */
+            adopted_insights?: string[];
+            /** Debate Messages */
+            debate_messages?: components["schemas"]["PeerDebateMessage"][];
+            /** Executive Summary */
+            executive_summary: string;
+            /** Pending Decisions */
+            pending_decisions?: components["schemas"]["HumanDecisionFork"][];
+            plan: components["schemas"]["CaptainPlan"];
+            /** Reports */
+            reports?: components["schemas"]["SpecialistReport"][];
+            /** Resolved Conflicts */
+            resolved_conflicts?: components["schemas"]["ResolvedConflict"][];
+            /**
+             * Round Index
+             * @default 0
+             */
+            round_index: number;
+            /**
+             * Shared Prefix Chars
+             * @default 0
+             */
+            shared_prefix_chars: number;
+            /**
+             * Spec Version
+             * @default 1
+             */
+            spec_version: number;
+            /**
+             * Trigger
+             * @default initial
+             * @enum {string}
+             */
+            trigger: "initial" | "human_followup";
+            /**
+             * User Followup
+             * @default
+             */
+            user_followup: string;
+        };
+        /**
+         * FourAgentSpecPreview
+         * @description Compact read-only summary of a Stage 1 four-agent GoalSpec for Zeus/User rulings.
+         */
+        FourAgentSpecPreview: {
+            /** Acceptance Items */
+            acceptance_items?: components["schemas"]["FourAgentAcceptanceItemPreview"][];
+            /**
+             * Ariadne Deep Link
+             * @default
+             */
+            ariadne_deep_link: string;
+            /**
+             * Can Handoff To Hermes
+             * @default true
+             */
+            can_handoff_to_hermes: boolean;
+            /** Decision Forks */
+            decision_forks?: components["schemas"]["FourAgentForkPreview"][];
+            /**
+             * Executive Summary
+             * @default
+             */
+            executive_summary: string;
+            /**
+             * Goal Spec Hash
+             * @default
+             */
+            goal_spec_hash: string;
+            /** Goal Summary */
+            goal_summary: string;
+            /**
+             * Handoff Blocked Reason
+             * @default
+             */
+            handoff_blocked_reason: string;
+            /** Observable Surfaces */
+            observable_surfaces?: string[];
+            /** Out Of Scope */
+            out_of_scope?: string[];
+            /**
+             * Resolved Conflict Count
+             * @default 0
+             */
+            resolved_conflict_count: number;
+            /** Resolved Conflict Summaries */
+            resolved_conflict_summaries?: string[];
+            /**
+             * Round Index
+             * @default 0
+             */
+            round_index: number;
+            /** Run Id */
+            run_id: string;
+            /**
+             * Spec Version
+             * @default 1
+             */
+            spec_version: number;
         };
         /**
          * GlobalInvariant
@@ -2256,6 +2727,106 @@ export interface components {
             /** Version */
             version: string;
         };
+        /** HermesWorkerView */
+        HermesWorkerView: {
+            /** Changed Files */
+            changed_files?: string[];
+            /**
+             * Changed Files Count
+             * @default 0
+             */
+            changed_files_count: number;
+            /**
+             * Diff Stat
+             * @default
+             */
+            diff_stat: string;
+            /**
+             * Driver Name
+             * @default
+             */
+            driver_name: string;
+            /** Finished At */
+            finished_at?: string | null;
+            /**
+             * Input Tokens
+             * @default 0
+             */
+            input_tokens: number;
+            /**
+             * Last Action
+             * @default
+             */
+            last_action: string;
+            /** Last Activity At */
+            last_activity_at?: string | null;
+            /** Model */
+            model?: string | null;
+            /**
+             * Output Tokens
+             * @default 0
+             */
+            output_tokens: number;
+            /**
+             * Promoted
+             * @default false
+             */
+            promoted: boolean;
+            /**
+             * Read Only
+             * @default false
+             */
+            read_only: boolean;
+            /** Role */
+            role: string;
+            /** Skill Refs */
+            skill_refs?: string[];
+            /** Started At */
+            started_at: string;
+            /** Status */
+            status: string;
+            /**
+             * Step Count
+             * @default 0
+             */
+            step_count: number;
+            /** Stop Reason */
+            stop_reason?: string | null;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /**
+             * Task Prompt
+             * @default
+             */
+            task_prompt: string;
+            /** Thread Id */
+            thread_id: string;
+            /** Title */
+            title: string;
+            /** Updated At */
+            updated_at: string;
+            /** Worker Id */
+            worker_id: string;
+            /**
+             * Workflow Name
+             * @default
+             */
+            workflow_name: string;
+            /**
+             * Workspace Isolation
+             * @default worktree
+             */
+            workspace_isolation: string;
+            /** Worktree Label */
+            worktree_label?: string | null;
+            /** Worktree Path */
+            worktree_path?: string | null;
+            /** Write Scope */
+            write_scope?: string[];
+        };
         /** HitlBanner */
         HitlBanner: {
             /** Actions */
@@ -2274,6 +2845,50 @@ export interface components {
             task_id?: string | null;
             /** Tone */
             tone: string;
+        };
+        /** HumanDecisionFork */
+        HumanDecisionFork: {
+            /**
+             * Blocking
+             * @default true
+             */
+            blocking: boolean;
+            /** Chosen Answer */
+            chosen_answer?: string | null;
+            /** Chosen Option Id */
+            chosen_option_id?: string | null;
+            /** Decision Id */
+            decision_id: string;
+            /** Options */
+            options?: components["schemas"]["HumanDecisionOption"][];
+            /** Parties */
+            parties?: ("captain" | "researcher" | "logician" | "contrarian")[];
+            /** Topic */
+            topic: string;
+            /**
+             * Why Human Must Decide
+             * @default
+             */
+            why_human_must_decide: string;
+        };
+        /** HumanDecisionOption */
+        HumanDecisionOption: {
+            /** Label */
+            label: string;
+            /** Option Id */
+            option_id: string;
+            /**
+             * Recommended
+             * @default false
+             */
+            recommended: boolean;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /** Supported By */
+            supported_by?: ("captain" | "researcher" | "logician" | "contrarian")[];
         };
         /**
          * InterfaceContract
@@ -2711,6 +3326,35 @@ export interface components {
             /** Reason */
             reason?: string | null;
         };
+        /** PeerDebateMessage */
+        PeerDebateMessage: {
+            /** Claim */
+            claim: string;
+            /**
+             * From Role
+             * @enum {string}
+             */
+            from_role: "researcher" | "logician" | "contrarian";
+            /** Message Id */
+            message_id: string;
+            /** Reasoning */
+            reasoning: string;
+            /**
+             * Stance
+             * @enum {string}
+             */
+            stance: "challenge" | "verify" | "refine" | "agree";
+            /**
+             * Suggested Resolution
+             * @default
+             */
+            suggested_resolution: string;
+            /**
+             * To Role
+             * @enum {string}
+             */
+            to_role: "researcher" | "logician" | "contrarian" | "all";
+        };
         /** PostDagRoundItem */
         PostDagRoundItem: {
             /** Changed Paths */
@@ -2914,6 +3558,11 @@ export interface components {
             label: string;
             /** Models */
             models?: components["schemas"]["ModelCatalogItem"][];
+            /**
+             * Supports Control Plane
+             * @default true
+             */
+            supports_control_plane: boolean;
         };
         /** ProviderTimeoutRetry */
         ProviderTimeoutRetry: {
@@ -3053,6 +3702,16 @@ export interface components {
             /** Verdicts */
             verdicts: components["schemas"]["ReviewVerdict"][];
         };
+        /** RenameProjectRequest */
+        RenameProjectRequest: {
+            /**
+             * Keep Old Alias
+             * @default true
+             */
+            keep_old_alias: boolean;
+            /** Name */
+            name: string;
+        };
         /** ReopenRunCommand */
         ReopenRunCommand: {
             /**
@@ -3139,6 +3798,12 @@ export interface components {
         ResolveEscalationRequest: {
             /** Approve Gate */
             approve_gate?: boolean | null;
+            /** Fork Rulings */
+            fork_rulings?: {
+                [key: string]: string;
+            };
+            /** Post Approve Action */
+            post_approve_action?: ("handoff_hermes" | "promote_design" | "revise_only") | null;
             /** Profile Rule Text */
             profile_rule_text?: string | null;
             /**
@@ -3155,6 +3820,27 @@ export interface components {
             save_profile_rule: boolean;
             /** Selected Option Id */
             selected_option_id?: string | null;
+        };
+        /** ResolvedConflict */
+        ResolvedConflict: {
+            /** Conflict Id */
+            conflict_id: string;
+            /**
+             * Overridden By Human
+             * @default false
+             */
+            overridden_by_human: boolean;
+            /** Parties */
+            parties?: ("captain" | "researcher" | "logician" | "contrarian")[];
+            /**
+             * Rationale
+             * @default
+             */
+            rationale: string;
+            /** Resolution */
+            resolution: string;
+            /** Topic */
+            topic: string;
         };
         /** ResumeCommand */
         ResumeCommand: {
@@ -3422,6 +4108,8 @@ export interface components {
             design_approved: boolean;
             /** Events */
             events: components["schemas"]["RunEvent"][];
+            /** Hermes Workers */
+            hermes_workers?: components["schemas"]["HermesWorkerView"][];
             hitl_banner?: components["schemas"]["HitlBanner"] | null;
             /** Key Outputs */
             key_outputs: components["schemas"]["KeyOutputItem"][];
@@ -3613,11 +4301,16 @@ export interface components {
         };
         /** SendZeusMessageRequest */
         SendZeusMessageRequest: {
+            /** Attachments */
+            attachments?: components["schemas"]["ZeusAttachmentRef"][];
             /** Base Url */
             base_url?: string | null;
             /** Idle Distill Minutes */
             idle_distill_minutes?: number | null;
-            /** Message */
+            /**
+             * Message
+             * @default
+             */
             message: string;
             /** Model */
             model?: string | null;
@@ -3640,6 +4333,33 @@ export interface components {
          * @enum {string}
          */
         SpecStatus: "draft" | "awaiting_human" | "confirmed" | "superseded";
+        /** SpecialistFinding */
+        SpecialistFinding: {
+            /** Detail */
+            detail: string;
+            /** Evidence Refs */
+            evidence_refs?: string[];
+            /** Finding Id */
+            finding_id: string;
+            /** Title */
+            title: string;
+        };
+        /** SpecialistReport */
+        SpecialistReport: {
+            /** Blind Spots Flagged */
+            blind_spots_flagged?: string[];
+            /** Findings */
+            findings?: components["schemas"]["SpecialistFinding"][];
+            /** Headline */
+            headline: string;
+            /** Proposed Requirements */
+            proposed_requirements?: string[];
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "researcher" | "logician" | "contrarian";
+        };
         /** StagePipelineItem */
         StagePipelineItem: {
             /** Id */
@@ -3648,6 +4368,41 @@ export interface components {
             label: string;
             /** Status */
             status: string;
+        };
+        /** SteerZeusThreadRequest */
+        SteerZeusThreadRequest: {
+            /** Attachments */
+            attachments?: components["schemas"]["ZeusAttachmentRef"][];
+            /** Base Url */
+            base_url?: string | null;
+            /** Idle Distill Minutes */
+            idle_distill_minutes?: number | null;
+            /**
+             * Message
+             * @default
+             */
+            message: string;
+            /**
+             * Mode
+             * @default steer
+             * @enum {string}
+             */
+            mode: "steer" | "queue";
+            /** Model */
+            model?: string | null;
+            /** Provider */
+            provider?: string | null;
+            /**
+             * Record Only
+             * @default false
+             */
+            record_only: boolean;
+            /** Router Model */
+            router_model?: string | null;
+            /** Router Provider */
+            router_provider?: string | null;
+            /** Target Project Slug */
+            target_project_slug?: string | null;
         };
         /** SubagentStep */
         SubagentStep: {
@@ -4223,6 +4978,11 @@ export interface components {
             created_at: string;
             /** Default Branch */
             default_branch?: string | null;
+            /**
+             * Is Archived
+             * @default false
+             */
+            is_archived: boolean;
             /** Is Git Repo */
             is_git_repo: boolean;
             /** Name */
@@ -4238,6 +4998,45 @@ export interface components {
             updated_at: string;
             /** Workspace Id */
             workspace_id: string;
+        };
+        /** ZeusAttachmentRef */
+        ZeusAttachmentRef: {
+            /** Attachment Id */
+            attachment_id: string;
+            /** Mime Type */
+            mime_type?: string | null;
+            /** Name */
+            name?: string | null;
+            /** Size Bytes */
+            size_bytes?: number | null;
+            /** Url */
+            url?: string | null;
+        };
+        /** ZeusAttachmentUploadResponse */
+        ZeusAttachmentUploadResponse: {
+            attachment: components["schemas"]["ZeusAttachmentView"];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+        };
+        /** ZeusAttachmentView */
+        ZeusAttachmentView: {
+            /** Attachment Id */
+            attachment_id: string;
+            /**
+             * Mime Type
+             * @enum {string}
+             */
+            mime_type: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+            /** Name */
+            name: string;
+            /** Size Bytes */
+            size_bytes: number;
+            /** Url */
+            url: string;
         };
         /** ZeusBudgetSummary */
         ZeusBudgetSummary: {
@@ -4260,6 +5059,7 @@ export interface components {
             delegation_id: string;
             /** Dispatched Run Ids */
             dispatched_run_ids?: string[];
+            four_agent_progress?: components["schemas"]["FourAgentProgressSnapshot"] | null;
             /** Hermes Thread Id */
             hermes_thread_id?: string | null;
             /**
@@ -4378,6 +5178,8 @@ export interface components {
         };
         /** ZeusMessageView */
         ZeusMessageView: {
+            /** Attachments */
+            attachments?: components["schemas"]["ZeusAttachmentView"][];
             /** Content */
             content: string;
             /** Created At */
@@ -4461,6 +5263,11 @@ export interface components {
              * @default 0
              */
             active_delegation_count: number;
+            /**
+             * Active Run Count
+             * @default 0
+             */
+            active_run_count: number;
             /** Aliases */
             aliases?: string[];
             /**
@@ -4498,6 +5305,24 @@ export interface components {
             /** Updated At */
             updated_at: string;
         };
+        /** ZeusQueuedMessageView */
+        ZeusQueuedMessageView: {
+            /** Attachments */
+            attachments?: components["schemas"]["ZeusAttachmentView"][];
+            /** Created At */
+            created_at: string;
+            /** Message */
+            message: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "steer" | "queue";
+            /** Queue Id */
+            queue_id: string;
+            /** Thread Id */
+            thread_id: string;
+        };
         /** ZeusRuntimeConfig */
         ZeusRuntimeConfig: {
             /**
@@ -4525,6 +5350,24 @@ export interface components {
              */
             ok: true;
         };
+        /** ZeusSteerResponse */
+        ZeusSteerResponse: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "steered" | "soft_steered" | "queued" | "started";
+            /** Message Id */
+            message_id?: string | null;
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            queued_message?: components["schemas"]["ZeusQueuedMessageView"] | null;
+            turn?: components["schemas"]["ZeusTurnStatus"] | null;
+        };
         /** ZeusStreamSnapshot */
         ZeusStreamSnapshot: {
             /** Active Turns */
@@ -4541,6 +5384,8 @@ export interface components {
             pending_escalations: components["schemas"]["EscalationView"][];
             /** Projects */
             projects: components["schemas"]["ZeusProjectView"][];
+            /** Queued Messages */
+            queued_messages?: components["schemas"]["ZeusQueuedMessageView"][];
             /** Recent Digests */
             recent_digests?: components["schemas"]["ZeusDigestView"][];
             /** Running Delegation Count */
@@ -4565,6 +5410,8 @@ export interface components {
              * @constant
              */
             ok: true;
+            /** Queued Messages */
+            queued_messages?: components["schemas"]["ZeusQueuedMessageView"][];
             thread: components["schemas"]["ZeusThreadSummary"];
         };
         /** ZeusThreadListResponse */
@@ -4634,6 +5481,11 @@ export interface components {
         ZeusTurnStatus: {
             /** Assistant Message Id */
             assistant_message_id?: string | null;
+            /**
+             * Cancel Requested
+             * @default false
+             */
+            cancel_requested: boolean;
             /** Created At */
             created_at: string;
             /** Delegation Ids */
@@ -4654,7 +5506,17 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "running" | "completed" | "failed";
+            status: "running" | "completed" | "failed" | "cancelled";
+            /**
+             * Steer Count
+             * @default 0
+             */
+            steer_count: number;
+            /**
+             * Supports Steer
+             * @default false
+             */
+            supports_steer: boolean;
             /** Thread Id */
             thread_id: string;
             /** Turn Id */
@@ -5851,7 +6713,9 @@ export interface operations {
     };
     list_workspaces_api_workspaces_get: {
         parameters: {
-            query?: never;
+            query?: {
+                include_archived?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -5984,6 +6848,93 @@ export interface operations {
             };
         };
     };
+    upload_zeus_attachment_api_zeus_attachments_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusAttachmentUploadResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    get_zeus_attachment_api_zeus_attachments__attachment_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                attachment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_zeus_digests_api_zeus_digests_get: {
         parameters: {
             query?: {
@@ -6049,7 +7000,9 @@ export interface operations {
     };
     list_zeus_projects_api_zeus_projects_get: {
         parameters: {
-            query?: never;
+            query?: {
+                include_archived?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -6076,6 +7029,59 @@ export interface operations {
             };
         };
     };
+    rename_zeus_project_api_zeus_projects__slug__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenameProjectRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusProjectResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
     update_zeus_project_aliases_api_zeus_projects__slug__aliases_patch: {
         parameters: {
             query?: never;
@@ -6088,6 +7094,59 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["UpdateProjectAliasesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusProjectResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    archive_zeus_project_api_zeus_projects__slug__archive_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ArchiveProjectRequest"] | null;
             };
         };
         responses: {
@@ -6167,6 +7226,55 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    unarchive_zeus_project_api_zeus_projects__slug__unarchive_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusProjectResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
                 };
             };
         };
@@ -6592,6 +7700,59 @@ export interface operations {
             };
         };
     };
+    steer_zeus_thread_api_zeus_threads__thread_id__steer_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                thread_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SteerZeusThreadRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusSteerResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
     get_zeus_turn_api_zeus_turns__turn_id__get: {
         parameters: {
             query?: never;
@@ -6628,6 +7789,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    cancel_zeus_turn_api_zeus_turns__turn_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CancelZeusTurnRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusTurnStatusResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
                 };
             };
         };

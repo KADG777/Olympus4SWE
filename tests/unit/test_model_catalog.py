@@ -19,6 +19,7 @@ from olympus.harness.catalog import (
     RoleModelDefaults,
     load_role_model_defaults,
     model_defaults_path,
+    parse_antigravity_models_output,
     parse_codebuddy_help_output,
     parse_opencode_models_output,
     parse_pi_models_output,
@@ -27,6 +28,7 @@ from olympus.harness.catalog import (
     sanitize_probe_error,
     save_role_model_defaults,
 )
+from olympus.harness.cli_env import ProbeCommandResult
 from olympus.harness.codebuddy import _CodeBuddyTurn
 from olympus.harness.driver import DriverTurnRequest
 from olympus.providers.base import MockLLMProvider
@@ -111,6 +113,7 @@ def test_probe_driver_catalog_timeout_redaction_and_caching(
     monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
     monkeypatch.setattr("olympus.harness.codex.codex_available", lambda: False)
     monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: False)
     monkeypatch.setattr(
         catalog,
         "_resolve_cli_binary",
@@ -119,18 +122,23 @@ def test_probe_driver_catalog_timeout_redaction_and_caching(
         else None,
     )
 
-    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    def _fake_probe(cmd: list[str], **_kwargs: object) -> ProbeCommandResult:
         calls.append(cmd)
         if cmd[0].endswith("pi"):
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=4.0)
-        return subprocess.CompletedProcess(
-            args=cmd,
+            return ProbeCommandResult(
+                returncode=None,
+                stdout="",
+                stderr="",
+                timed_out=True,
+                error="probe timed out",
+            )
+        return ProbeCommandResult(
             returncode=1,
             stdout="",
             stderr="fatal error Bearer secret_token_xyz987654",
         )
 
-    monkeypatch.setattr(catalog.subprocess, "run", _fake_run)
+    monkeypatch.setattr(catalog, "run_probe_command", _fake_probe)
 
     first = probe_driver_catalog(refresh=True, timeout_seconds=1.0, cache_ttl_seconds=60.0)
     by_id = {entry.id: entry for entry in first}
@@ -144,12 +152,146 @@ def test_probe_driver_catalog_timeout_redaction_and_caching(
     assert "[REDACTED]" in by_id["opencode"].error
     assert by_id["codebuddy"].available is False
     assert by_id["codebuddy"].error == "not found on PATH"
+    assert by_id["antigravity"].available is False
+    assert by_id["antigravity"].error == "not found on PATH"
+    assert by_id["antigravity"].supports_control_plane is False
 
     # Cached second call must not invoke subprocess again.
     call_count = len(calls)
     second = probe_driver_catalog(refresh=False, timeout_seconds=1.0, cache_ttl_seconds=60.0)
     assert len(calls) == call_count
     assert [e.id for e in second] == [e.id for e in first]
+    reset_driver_catalog_cache()
+
+
+def test_parse_antigravity_models_output_strips_ansi_and_spinners() -> None:
+    sample = (
+        "\x1b[?25lFetching available models...\r"
+        "\x1b[32mgemini-4-neon-high\x1b[0m\tGemini Neon (High)\n"
+        "Fetching available models...\n"
+        "gemini-4-neon-high\tGemini Neon (High)\n"
+        "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+        "gemini-pro-orchestrator-neon  Orchestrator (Neon)\n"
+        "Not a valid model sentence\n"
+    )
+    items = parse_antigravity_models_output(sample)
+    assert [m.id for m in items] == [
+        "gemini-4-neon-high",
+        "claude-opus-5-5-high",
+        "gemini-pro-orchestrator-neon",
+    ]
+    assert items[0].label == "Gemini Neon (High)"
+    assert items[0].provider_prefix == "gemini"
+    assert items[0].supports_thinking is False
+    assert items[1].label == "Claude Opus 5.5 (High)"
+    assert items[1].provider_prefix == "claude"
+    assert items[2].label == "Orchestrator (Neon)"
+
+
+def test_probe_driver_catalog_antigravity_models_timeout_and_cache_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reset_driver_catalog_cache()
+    monkeypatch.setattr("olympus.harness.pi.pi_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.opencode.opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codex.codex_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: True)
+    monkeypatch.setattr(
+        catalog,
+        "_resolve_cli_binary",
+        lambda env_var, default_name: "/fake/bin/agy" if default_name == "agy" else None,
+    )
+
+    monkeypatch.setattr(
+        catalog,
+        "run_probe_command",
+        lambda cmd, **_kw: ProbeCommandResult(
+            returncode=0,
+            stdout="Fetching available models...\rgemini-4-neon-high\tGemini Neon (High)\n",
+            stderr="Fetching available models...\r",
+        ),
+    )
+    monkeypatch.setenv("OLYMPUS_AGY_BIN", "/fake/bin/agy-v1")
+    entries = probe_driver_catalog(refresh=True, timeout_seconds=2.0, cache_ttl_seconds=60.0)
+    agy_entry = next(e for e in entries if e.id == "antigravity")
+    assert agy_entry.available is True
+    assert agy_entry.label == "Antigravity"
+    assert agy_entry.supports_control_plane is False
+    assert [m.id for m in agy_entry.models] == ["gemini-4-neon-high"]
+    assert agy_entry.error is None
+
+    # Changing OLYMPUS_AGY_BIN invalidates cache key and hits timeout protection.
+    monkeypatch.setenv("OLYMPUS_AGY_BIN", "/fake/bin/agy-v2")
+    monkeypatch.setattr(
+        catalog,
+        "run_probe_command",
+        lambda cmd, **_kw: ProbeCommandResult(
+            returncode=None,
+            stdout="",
+            stderr="",
+            timed_out=True,
+            error="probe timed out",
+        ),
+    )
+    entries2 = probe_driver_catalog(refresh=False, timeout_seconds=1.0, cache_ttl_seconds=60.0)
+    agy_entry2 = next(e for e in entries2 if e.id == "antigravity")
+    assert agy_entry2.available is True
+    assert agy_entry2.models == []
+    assert agy_entry2.error == "model probe timed out"
+    assert agy_entry2.supports_control_plane is False
+    reset_driver_catalog_cache()
+
+
+def test_probe_driver_catalog_coalesces_concurrent_cold_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    reset_driver_catalog_cache()
+    probe_calls = 0
+    probe_lock = threading.Lock()
+
+    monkeypatch.setattr("olympus.harness.pi.pi_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.opencode.opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codex.codex_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: True)
+    monkeypatch.setattr(
+        catalog,
+        "_resolve_cli_binary",
+        lambda env_var, default_name: "/fake/bin/agy" if default_name == "agy" else None,
+    )
+
+    def _slow_probe(_cmd: list[str], **_kw: object) -> ProbeCommandResult:
+        nonlocal probe_calls
+        with probe_lock:
+            probe_calls += 1
+        threading.Event().wait(0.15)
+        return ProbeCommandResult(
+            returncode=0,
+            stdout="gemini-4-neon-high\tGemini Neon (High)\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(catalog, "run_probe_command", _slow_probe)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        results = list(
+            pool.map(
+                lambda _: probe_driver_catalog(refresh=False, timeout_seconds=2.0),
+                range(5),
+            )
+        )
+
+    assert probe_calls == 1
+    assert all(
+        next(e for e in batch if e.id == "antigravity").models[0].id == "gemini-4-neon-high"
+        for batch in results
+    )
     reset_driver_catalog_cache()
 
 
@@ -382,6 +524,45 @@ def test_web_providers_and_model_defaults_roundtrip_and_run_inheritance(
             )
             assert bad_worker.status_code == 422
 
+            # Reject antigravity/agy in primary slot with 422, while allowing it in worker slot.
+            for bad_driver in ("antigravity", "agy"):
+                bad_primary = client.patch(
+                    "/api/model-defaults",
+                    json={
+                        "primary": {
+                            "kind": "driver",
+                            "provider": bad_driver,
+                            "model": "gemini-4-neon-high",
+                        }
+                    },
+                )
+                assert bad_primary.status_code == 422
+
+            good_agy_worker = client.patch(
+                "/api/model-defaults",
+                json={
+                    "worker": {
+                        "kind": "driver",
+                        "provider": "antigravity",
+                        "model": "gemini-4-neon-high",
+                    }
+                },
+            )
+            assert good_agy_worker.status_code == 200
+            assert good_agy_worker.json()["defaults"]["worker"]["provider"] == "antigravity"
+            # Restore codebuddy worker before verifying ZeusWebBridge forwarding below.
+            restore_res = client.patch(
+                "/api/model-defaults",
+                json={
+                    "worker": {
+                        "kind": "driver",
+                        "provider": "codebuddy",
+                        "model": "qwen4-max",
+                    }
+                },
+            )
+            assert restore_res.status_code == 200
+
             # ZeusWebBridge forwards persisted dual-tier drivers into ZeusConfig.
             zeus_svc = app_service.zeus_bridge._build_zeus_service(control_plane=True)
             assert zeus_svc.config.stage_driver == "pi@google-ai-ultra/gemini-helium"
@@ -395,3 +576,44 @@ def test_web_providers_and_model_defaults_roundtrip_and_run_inheritance(
             assert reset_res.json()["defaults"]["worker"]["kind"] == "auto"
     finally:
         sup.shutdown()
+
+
+def test_role_model_defaults_rejects_primary_antigravity_and_degrades_on_load(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    for bad_driver in ("antigravity", "agy"):
+        with pytest.raises(ValidationError, match="primary slot cannot use driver 'antigravity'"):
+            RoleModelDefaults(
+                primary=ModelSlotConfig(
+                    kind="driver",
+                    provider=bad_driver,
+                    model="gemini-4-neon-high",
+                )
+            )
+
+    # Corrupted / legacy persisted file with primary=antigravity degrades cleanly to auto.
+    home = tmp_path / "olympus-home"
+    defaults_file = model_defaults_path(home)
+    defaults_file.parent.mkdir(parents=True, exist_ok=True)
+    defaults_file.write_text(
+        json.dumps(
+            {
+                "primary": {
+                    "kind": "driver",
+                    "provider": "antigravity",
+                    "model": "gemini-4-neon-high",
+                },
+                "worker": {
+                    "kind": "driver",
+                    "provider": "antigravity",
+                    "model": "gemini-4-neon-high",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_role_model_defaults(home)
+    assert loaded.primary.kind == "auto"
+    assert loaded.worker.kind == "auto"

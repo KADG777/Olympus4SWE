@@ -24,15 +24,17 @@ from olympus.core.contracts import (
     BudgetPolicy,
     PromotionReceipt,
     RunMode,
+    RunStatus,
     WorkerRecord,
     WorkerSpec,
     WorkerStatus,
     new_id,
     utc_now,
 )
+from olympus.core.host_exec_policy import redact_secrets
 from olympus.core.provisioning_rules import validate_project_slug
 from olympus.core.scope_paths import normalize_scope_path, scopes_overlap
-from olympus.core.store import NotFoundError, RunStore
+from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.core.verification_contracts import (
     MAX_VERIFICATION_ROUNDS,
     VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED,
@@ -110,6 +112,105 @@ _TERMINAL_STATUSES: frozenset[WorkerStatus] = frozenset(
     {"completed", "failed", "cancelled", "timed_out"}
 )
 _MAX_SUMMARY_CHARS = 4_000
+_MAX_LAST_ACTION_CHARS = 160
+_TEXT_DELTA_BUFFER_CHARS = 512
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
+_TOOL_NAME_RE = re.compile(r"^[a-zA-Z][\w.-]{0,63}$", re.ASCII)
+_TOOL_ACTION_HINTS: dict[str, str] = {
+    "read_file": "workspace file",
+    "write_file": "workspace file",
+    "edit_file": "workspace file",
+    "glob_files": "workspace search",
+    "grep_files": "workspace search",
+    "run_bash": "shell command",
+    "read": "workspace file",
+    "write": "workspace file",
+    "edit": "workspace file",
+    "find": "workspace search",
+    "grep": "workspace search",
+    "ls": "workspace search",
+    "bash": "shell command",
+}
+
+
+def _redact_worker_text(text: str) -> str:
+    """Scrub API keys, credential assignments, URL passwords, PEM keys, and Bearer tokens."""
+    return _BEARER_TOKEN_RE.sub("Bearer [REDACTED]", redact_secrets(text))
+
+
+def _sanitize_worker_action(text: str, *, max_chars: int = _MAX_LAST_ACTION_CHARS) -> str:
+    """Redact secrets, flatten whitespace, and bound length for live worker previews."""
+    cleaned = _redact_worker_text(text)
+    cleaned = " ".join(cleaned.replace("\r", " ").replace("\n", " ").split()).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _extract_last_action_line(text: str) -> str | None:
+    """Redact full accumulated text first, then return the bounded last non-empty line."""
+    redacted = _redact_worker_text(text)
+    lines = [line.strip() for line in redacted.splitlines() if line.strip()]
+    if not lines:
+        return None
+    return _sanitize_worker_action(lines[-1])
+
+
+def _summarize_worker_activity(
+    kind: str, payload: Mapping[str, Any]
+) -> tuple[str | None, int | None, bool]:
+    """Extract (sanitized_action, live_step_hint, is_structural_event) from a driver event."""
+    raw_step = payload.get("step")
+    step_hint = raw_step if type(raw_step) is int and raw_step > 0 else None
+
+    if kind == "agent.tool_started":
+        raw_tool = payload.get("tool")
+        tool = (
+            raw_tool
+            if isinstance(raw_tool, str) and _TOOL_NAME_RE.fullmatch(raw_tool)
+            else "tool"
+        )
+        raw_target = payload.get("target_hint") or payload.get("target") or payload.get("path")
+        target = (
+            _sanitize_worker_action(str(raw_target), max_chars=96)
+            if isinstance(raw_target, str) and raw_target.strip()
+            else _TOOL_ACTION_HINTS.get(tool, "")
+        )
+        summary = f"{tool} · {target}" if target else f"{tool} (running)"
+        return _sanitize_worker_action(summary), step_hint, True
+
+    if kind == "agent.tool_finished":
+        raw_tool = payload.get("tool")
+        tool = (
+            raw_tool
+            if isinstance(raw_tool, str) and _TOOL_NAME_RE.fullmatch(raw_tool)
+            else "tool"
+        )
+        status = payload.get("status")
+        if not isinstance(status, str) or status not in ("ok", "error", "denied"):
+            status = "error" if payload.get("is_error") is True else "ok"
+        dur = payload.get("duration_ms")
+        dur_suffix = f" ({dur}ms)" if type(dur) is int and dur > 0 else ""
+        return _sanitize_worker_action(f"{tool} · {status}{dur_suffix}"), step_hint, True
+
+    if kind == "agent.compaction":
+        phase = payload.get("phase")
+        label = f"compaction · {phase}" if phase in ("start", "end") else "compaction"
+        return label, step_hint, True
+
+    if kind == "agent.steered":
+        return "received guidance", step_hint, True
+
+    if kind == "text_delta":
+        raw_text = payload.get("text")
+        if isinstance(raw_text, str) and raw_text.strip():
+            return _extract_last_action_line(raw_text), step_hint, False
+        return None, step_hint, False
+
+    if kind == "llm":
+        return "model turn active", step_hint, False
+
+    return None, step_hint, False
 
 
 class WorkerGuardrailError(ValueError):
@@ -138,6 +239,7 @@ class WorkerOrchestratorConfig:
     enable_holdout_isolation: bool = True
     bwrap_bin_override: str | None = None
     use_bwrap_probe: bool = True
+    activity_flush_interval_s: float = 1.5
 
     def clamped_concurrency(self) -> int:
         return max(1, min(self.max_concurrent_workers, 6))
@@ -379,6 +481,63 @@ class WorkerOrchestrator:
             self._thread_runs[thread_id] = run_id
             return run_id
 
+    def _mark_backing_run_running(
+        self,
+        run_id: str,
+        *,
+        worker_id: str,
+        worker_role: str,
+    ) -> None:
+        """Advance a newly created or paused backing run to RUNNING on worker spawn.
+
+        Terminal or other non-resumable statuses are left untouched.
+        """
+        for _ in range(2):
+            try:
+                snap = self.store.get_run(run_id)
+            except NotFoundError:
+                return
+            if snap["status"] not in (RunStatus.CREATED, RunStatus.PAUSED):
+                return
+            try:
+                self.store.set_run_status(
+                    run_id,
+                    RunStatus.RUNNING,
+                    expected_revision=int(snap["state_revision"]),
+                    actor="hermes",
+                    stage="hermes_orchestrator",
+                    detail={"worker_id": worker_id, "worker_role": worker_role},
+                )
+                return
+            except ConcurrencyConflictError:
+                continue
+            except Exception:  # noqa: BLE001 - never fail worker spawn on non-fatal status transition
+                return
+
+    def _mark_backing_run_paused(self, run_id: str, *, reason: str) -> None:
+        """Pause a RUNNING backing run when active workers are interrupted by shutdown."""
+        for _ in range(2):
+            try:
+                snap = self.store.get_run(run_id)
+            except NotFoundError:
+                return
+            if snap["status"] != RunStatus.RUNNING:
+                return
+            try:
+                self.store.set_run_status(
+                    run_id,
+                    RunStatus.PAUSED,
+                    expected_revision=int(snap["state_revision"]),
+                    actor="hermes",
+                    stage="hermes_orchestrator",
+                    detail={"reason": _sanitize_worker_action(reason, max_chars=120)},
+                )
+                return
+            except ConcurrencyConflictError:
+                continue
+            except Exception:  # noqa: BLE001 - shutdown must never raise on status persistence
+                return
+
     def _driver_registry_for(self, run_id: str) -> DriverRegistry:
         if self._explicit_driver_registry is not None:
             return self._explicit_driver_registry
@@ -405,7 +564,19 @@ class WorkerOrchestrator:
         from olympus.harness.driver import DriverTarget
 
         registry = self._driver_registry_for(run_id)
-        role_slot = "reviewer" if spec.worker_role == "verifier" else "worker"
+        needs_read_only = bool(spec.read_only or spec.worker_role == "verifier")
+        if spec.worker_role == "verifier":
+            role_slot = "reviewer"
+        elif spec.read_only:
+            worker_slot_target = self.execution_drivers.resolve_target_for_role("worker")
+            reviewer_slot_target = self.execution_drivers.resolve_target_for_role("reviewer")
+            use_reviewer = (
+                reviewer_slot_target.driver != "auto"
+                or worker_slot_target.driver in {"auto", "antigravity", "agy"}
+            )
+            role_slot = "reviewer" if use_reviewer else "worker"
+        else:
+            role_slot = "worker"
         slot_target = self.execution_drivers.resolve_target_for_role(role_slot)
         if spec.driver and spec.driver.strip():
             raw_spec = spec.driver.strip()
@@ -420,7 +591,13 @@ class WorkerOrchestrator:
         else:
             target = slot_target
             raw_spec = target.to_driver_spec()
-        driver_spec = resolve_driver_spec(raw_spec, provider=self._provider)
+            if needs_read_only and target.driver in {"antigravity", "agy"}:
+                raw_spec = "auto"
+        driver_spec = resolve_driver_spec(
+            raw_spec,
+            provider=self._provider,
+            require_read_only=needs_read_only,
+        )
         driver, model_override = registry.resolve(driver_spec)
         resolved_model = spec.model.strip() if spec.model and spec.model.strip() else model_override
         if resolved_model != target.model or driver.name != target.driver:
@@ -691,10 +868,17 @@ class WorkerOrchestrator:
                 skill_refs=list(spec.skill_refs),
                 depth=next_depth,
                 timeout_s=timeout_s,
+                task_prompt=_sanitize_worker_action(spec.prompt, max_chars=2_000),
+                last_activity_at=utc_now(),
                 acceptance_spec_hash=spec.acceptance_spec_hash,
                 verification_round=spec.verification_round,
             )
             self.store.create_hermes_worker(record)
+            self._mark_backing_run_running(
+                target_run_id,
+                worker_id=worker_id,
+                worker_role=spec.worker_role,
+            )
             self._emit_event(
                 target_run_id,
                 event_type="hermes.worker_spawned",
@@ -776,11 +960,7 @@ class WorkerOrchestrator:
                 strict_scope=eff_strict_spawn,
                 write_scope=normalized_scope,
                 forbidden_globs=merged_forbidden,
-                max_steps=(
-                    spec.max_steps
-                    if spec.max_steps is not None
-                    else (12 if spec.worker_role == "ops" else None)
-                ),
+                max_steps=spec.max_steps,
                 trace_path=trace_dir / "trace.jsonl",
                 model=resolved_model,
                 pi_provider=resolved_target.effective_pi_provider(),
@@ -837,8 +1017,82 @@ class WorkerOrchestrator:
                 with suppress(Exception):
                     handle.cancel(reason=reason)
 
+        live_steps = 0
+        tool_starts = 0
+        text_buffer = ""
+        last_action_text = ""
+        last_flush_mono = 0.0
+        last_flushed_action = ""
+        last_flushed_steps = 0
+        activity_lock = threading.Lock()
+        flush_interval_s = max(0.0, float(self.config.activity_flush_interval_s))
+        structural_min_interval_s = min(0.25, flush_interval_s)
+
+        def _on_event(kind: str, payload: dict[str, Any]) -> None:
+            nonlocal live_steps, tool_starts, text_buffer, last_action_text
+            nonlocal last_flush_mono, last_flushed_action, last_flushed_steps
+            now_mono = time.monotonic()
+            should_flush = False
+            steps_to_write = 0
+            action_to_write: str | None = None
+            with activity_lock:
+                if kind == "text_delta":
+                    raw_step = payload.get("step")
+                    step_hint = raw_step if type(raw_step) is int and raw_step > 0 else None
+                    is_structural = False
+                    raw_text = payload.get("text")
+                    if isinstance(raw_text, str):
+                        if payload.get("replace") is True:
+                            text_buffer = raw_text[-_TEXT_DELTA_BUFFER_CHARS:]
+                        else:
+                            text_buffer = (text_buffer + raw_text)[-_TEXT_DELTA_BUFFER_CHARS:]
+                        action = _extract_last_action_line(text_buffer)
+                    else:
+                        action = None
+                else:
+                    action, step_hint, is_structural = _summarize_worker_activity(kind, payload)
+                    if is_structural:
+                        text_buffer = ""
+                if step_hint is not None:
+                    live_steps = max(live_steps, step_hint)
+                if kind == "agent.tool_started":
+                    tool_starts += 1
+                    live_steps = max(live_steps, tool_starts)
+                elif kind == "llm" and live_steps == 0:
+                    live_steps = 1
+                if action and (kind != "llm" or not last_action_text):
+                    # Keep specific tool actions over generic model heartbeat text.
+                    last_action_text = action
+                elapsed = now_mono - last_flush_mono
+                changed = (
+                    live_steps != last_flushed_steps
+                    or (last_action_text != last_flushed_action and bool(last_action_text))
+                )
+                should_flush = (
+                    last_flush_mono == 0.0
+                    or (is_structural and (changed or elapsed >= structural_min_interval_s))
+                    or (
+                        elapsed >= flush_interval_s
+                        and (changed or action is not None or kind == "llm")
+                    )
+                )
+                if should_flush:
+                    last_flush_mono = now_mono
+                    last_flushed_steps = live_steps
+                    last_flushed_action = last_action_text
+                    steps_to_write = live_steps
+                    action_to_write = last_action_text or None
+            if should_flush:
+                with suppress(Exception):
+                    self.store.touch_hermes_worker_activity(
+                        live.worker_id,
+                        steps_taken=steps_to_write,
+                        last_action=action_to_write,
+                        last_activity_at=utc_now(),
+                    )
+
         try:
-            outcome = driver.run_turn(request, on_handle=_on_handle)
+            outcome = driver.run_turn(request, on_event=_on_event, on_handle=_on_handle)
         except Exception as exc:  # noqa: BLE001 - capture worker failures deterministically
             error_msg = f"{type(exc).__name__}: {exc}"
         finally:
@@ -900,7 +1154,13 @@ class WorkerOrchestrator:
         cache_r = outcome.total_cache_read_tokens if outcome is not None else 0
         cache_w = outcome.total_cache_write_tokens if outcome is not None else 0
         reasoning_t = outcome.total_reasoning_tokens if outcome is not None else 0
-        steps_taken = outcome.steps_taken if outcome is not None else 0
+        with activity_lock:
+            observed_live_steps = live_steps
+            observed_last_action = last_action_text
+        steps_taken = max(
+            outcome.steps_taken if outcome is not None else 0,
+            observed_live_steps,
+        )
         driver_already_settled = False
         with suppress(Exception):
             driver_already_settled = any(
@@ -928,6 +1188,7 @@ class WorkerOrchestrator:
                 )
 
         existing = self.store.get_hermes_worker(live.worker_id)
+        finished_now = utc_now()
         if existing is not None:
             updated = existing.model_copy(
                 update={
@@ -942,7 +1203,9 @@ class WorkerOrchestrator:
                         outcome.final_content if outcome is not None else ""
                     ),
                     "error_message": error_msg,
-                    "finished_at": utc_now(),
+                    "last_action": observed_last_action or existing.last_action,
+                    "last_activity_at": finished_now,
+                    "finished_at": finished_now,
                 }
             )
             self.store.update_hermes_worker(updated)
@@ -954,6 +1217,8 @@ class WorkerOrchestrator:
             payload={
                 "worker_id": live.worker_id,
                 "thread_id": live.thread_id,
+                "worker_role": existing.worker_role if existing is not None else "",
+                "title": existing.title if existing is not None else "",
                 "status": status,
                 "steps_taken": steps_taken,
                 "input_tokens": in_tok,
@@ -2169,6 +2434,7 @@ class WorkerOrchestrator:
 
     def shutdown(self, *, wait: bool = True) -> None:
         handles_to_cancel: list[tuple[ActiveTurnHandle, str]] = []
+        affected_runs: dict[str, str] = {}
         with self._lock:
             self._closed = True
             active_copy = list(self._active.values())
@@ -2176,6 +2442,7 @@ class WorkerOrchestrator:
                 live.cancel_requested = True
                 if not live.cancel_reason:
                     live.cancel_reason = "WorkerOrchestrator shutting down"
+                affected_runs.setdefault(live.run_id, live.cancel_reason)
                 if live.timer is not None:
                     live.timer.cancel()
                 if live.handle is not None:
@@ -2184,3 +2451,5 @@ class WorkerOrchestrator:
             with suppress(Exception):
                 handle.cancel(reason=reason)
         self._pool.shutdown(wait=wait, cancel_futures=not wait)
+        for run_id, reason in affected_runs.items():
+            self._mark_backing_run_paused(run_id, reason=reason)

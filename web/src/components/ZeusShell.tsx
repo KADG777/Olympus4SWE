@@ -6,69 +6,145 @@
  */
 import {
   AlertCircle,
+  ArrowDown,
   ArrowUp,
   ArrowUpRight,
   Check,
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
+  Download,
+  Eraser,
+  ExternalLink,
+  FileText,
   FolderGit2,
   History,
+  ImagePlus,
   Inbox,
+  Keyboard,
+  Languages,
   Layers,
+  Loader2,
+  MessageSquare,
   Moon,
   PanelLeft,
-  PanelRightOpen,
   Pencil,
   RefreshCw,
   RotateCcw,
+  Scale,
+  Search,
   Settings,
+  ShieldAlert,
   Sparkles,
+  Square,
   StickyNote,
   Sun,
+  Terminal,
   Wrench,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+} from "react";
 
 import { ApiError } from "../api/client";
 import { useZeusStream } from "../api/useZeusStream";
 import {
+  cancelZeusTurn,
   createZeusThread,
   getZeusRuntimeConfig,
   getZeusThread,
   getZeusTurn,
   handoffZeusThread,
+  listEscalations,
   renameZeusThread,
   sendZeusMessage,
+  steerZeusThread,
+  uploadZeusAttachment,
   type EscalationView,
+  type ZeusAttachmentRef,
+  type ZeusAttachmentView,
   type ZeusDelegationView,
   type ZeusDigestView,
   type ZeusMessageView,
   type ZeusProjectView,
+  type ZeusQueuedMessageView,
   type ZeusRuntimeConfig,
   type ZeusStreamSnapshot,
   type ZeusThreadDetailResponse,
   type ZeusThreadSummary,
   type ZeusTurnStatus,
 } from "../api/zeusClient";
-import { LocaleToggle, useT } from "../i18n";
+import { LocaleToggle, useI18n, useT } from "../i18n";
+import {
+  copyTextToClipboard,
+  extractClipboardImageFiles,
+  isSupportedImageFile,
+} from "../lib/clipboard";
 import { cn } from "../lib/cn";
+import {
+  isCommandPaletteTrigger,
+  isShortcutsHelpTrigger,
+} from "../lib/commandPalette";
+import {
+  clearComposerDraft,
+  composeMessageWithPastedTexts,
+  createPastedTextItem,
+  filterSlashCommands,
+  formatPastedByteSize,
+  LARGE_PASTE_CHAR_THRESHOLD,
+  matchSlashCommandQuery,
+  MAX_PASTE_TEXT_ITEMS,
+  NEW_THREAD_DRAFT_KEY,
+  readComposerDraft,
+  resolveDraftStorageKey,
+  SLASH_COMMANDS,
+  stripInvisibleUnicode,
+  writeComposerDraft,
+  type PastedTextItem,
+  type SlashCommandEntry,
+} from "../lib/composerUtils";
+import {
+  computeTimelineScrollState,
+  readZeusScrollPosition,
+  resolveRestoreScrollTarget,
+  writeZeusScrollPosition,
+} from "../lib/zeusScrollMemory";
+import {
+  cleanEscalationDumpFromMessage,
+  mergeEscalationDiscussionDraft,
+  resolveEscalationDisplay,
+} from "../lib/escalationDisplay";
+import { downloadChapterMarkdown } from "../lib/exportTranscript";
 import type { View } from "../lib/labels";
-import { usePreferences } from "../state/preferences";
+import { extractToolName } from "../lib/toolCallFormat";
+import { isMacPlatform, usePreferences, useSendShortcut } from "../state/preferences";
 import type { AppRoute } from "../state/routes";
 import type { Theme } from "../state/workbench";
+import { CommandPalette, type CommandPaletteAction } from "./CommandPalette";
+import { ComposerEscalationDock } from "./ComposerEscalationDock";
+import { ShortcutsDialog } from "./ShortcutsDialog";
 import { EscalationRulingCard } from "./EscalationRulingCard";
+import { InlineCodeText } from "./InlineCodeText";
+import { ProjectSidebarSection } from "./ProjectSidebarSection";
 import { MarkdownContent } from "./MarkdownContent";
 import { ModelSwitcherPopover } from "./ModelSwitcherPopover";
 import { NyxContextBoard } from "./NyxContextBoard";
 import { OlympusMark } from "./OlympusMark";
 import { ProjectContextRail } from "./ProjectContextRail";
 import { SettingsView } from "./SettingsView";
+import { ToolCallDisclosure } from "./ToolCallDisclosure";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Kbd } from "./ui/kbd";
-import { Popover, PopoverClose, PopoverPopup, PopoverTitle, PopoverTrigger } from "./ui/popover";
 import { ScrollArea } from "./ui/scroll-area";
 import { Separator } from "./ui/separator";
 import { StatusDot } from "./ui/status-dot";
@@ -99,28 +175,113 @@ type TimelineItem =
   | { kind: "escalation"; sortKey: string; rank: number; data: EscalationView }
   | { kind: "digest"; sortKey: string; rank: number; data: ZeusDigestView };
 
-const INITIAL_CONTINUOUS_CHAPTERS = 3;
-
-function extractToolName(call: Record<string, unknown>): string {
-  for (const key of ["name", "tool", "tool_name"]) {
-    const val = call[key];
-    if (typeof val === "string" && val.trim()) return val.trim();
-  }
-  return "tool";
+function isCaretOnFirstLine(el: HTMLTextAreaElement): boolean {
+  if (el.selectionStart !== el.selectionEnd) return false;
+  return !el.value.slice(0, el.selectionStart).includes("\n");
 }
 
-function summarizeToolCall(call: Record<string, unknown>): string {
-  const name = extractToolName(call);
-  const args = call.arguments ?? call.args ?? call.input;
-  if (args && typeof args === "object") {
-    const record = args as Record<string, unknown>;
-    const highlight =
-      record.project_slug ?? record.project ?? record.query ?? record.slug ?? record.title;
-    if (typeof highlight === "string" && highlight.trim()) {
-      return `${name}(${highlight.trim()})`;
+function isCaretOnLastLine(el: HTMLTextAreaElement): boolean {
+  if (el.selectionStart !== el.selectionEnd) return false;
+  return !el.value.slice(el.selectionEnd).includes("\n");
+}
+
+const MESSAGE_NAV_HIGHLIGHT_MS = 1200;
+
+const INITIAL_CONTINUOUS_CHAPTERS = 3;
+const PASTED_TEXT_PREVIEW_CHAR_LIMIT = 120_000;
+
+function MessageCopyButton({
+  messageId,
+  text,
+}: {
+  messageId: string;
+  text: string;
+}) {
+  const t = useT();
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = useCallback(async () => {
+    if (!text) return;
+    const ok = await copyTextToClipboard(text);
+    if (!ok) return;
+    setCopied(true);
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
     }
-  }
-  return name;
+    timerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      timerRef.current = null;
+    }, 1800);
+  }, [text]);
+
+  return (
+    <button
+      type="button"
+      data-copy-message={messageId}
+      data-copied={copied ? "true" : undefined}
+      onClick={() => void handleCopy()}
+      aria-label={copied ? t("已复制") : t("复制消息")}
+      title={copied ? t("已复制") : t("复制消息")}
+      className={cn(
+        "inline-flex cursor-pointer items-center gap-1 rounded-md border border-transparent px-1.5 py-0.5 text-3xs font-medium transition-[opacity,colors,transform] duration-150 active:scale-[0.97]",
+        copied
+          ? "border-success/25 bg-success-surface text-success-foreground opacity-100"
+          : "text-muted-foreground opacity-0 hover:border-border/70 hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100",
+      )}
+    >
+      {copied ? (
+        <>
+          <Check className="size-3" aria-hidden="true" />
+          <span>{t("已复制")}</span>
+        </>
+      ) : (
+        <>
+          <Copy className="size-3" aria-hidden="true" />
+          <span>{t("复制")}</span>
+        </>
+      )}
+    </button>
+  );
+}
+
+type ComposerAttachmentItem = {
+  localId: string;
+  file: File;
+  name: string;
+  previewUrl: string;
+  status: "uploading" | "ready" | "error";
+  attachment?: ZeusAttachmentView;
+  error?: string;
+};
+
+type LightboxAttachment = {
+  url: string;
+  name: string;
+  mimeType?: string;
+  sizeBytes?: number;
+};
+
+const MAX_COMPOSER_ATTACHMENTS = 6;
+const MAX_COMPOSER_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
+function formatAttachmentBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function makeLocalAttachmentId(): string {
+  return `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 function nyxProvenanceForMessage(msg: ZeusMessageView): "recall" | "update" | null {
@@ -141,12 +302,6 @@ function delegationTone(status: ZeusDelegationView["status"]): "ok" | "warn" | "
   if (status === "awaiting_human" || status === "paused") return "warn";
   if (status === "running" || status === "dispatched" || status === "completed") return "ok";
   if (status === "failed") return "bad";
-  return "muted";
-}
-
-function projectTone(project: ZeusProjectView): "warn" | "ok" | "muted" {
-  if (project.pending_escalation_count > 0) return "warn";
-  if (project.active_delegation_count > 0) return "ok";
   return "muted";
 }
 
@@ -252,8 +407,10 @@ export function ZeusShell({
   onNavigate,
   onOpenNyx,
 }: ZeusShellProps) {
-  const t = useT();
+  const { t, locale, toggleLocale } = useI18n();
   const prefs = usePreferences();
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   const [snapshot, setSnapshot] = useState<ZeusStreamSnapshot | null>(null);
   const [chaptersById, setChaptersById] = useState<Record<string, ZeusThreadDetailResponse>>({});
@@ -266,7 +423,14 @@ export function ZeusShell({
   const [sidebarHovered, setSidebarHovered] = useState(false);
   const suppressHoverRef = useRef(false);
   const hoverCloseTimerRef = useRef<number | null>(null);
-  const [peekOpen, setPeekOpen] = useState(false);
+  const projectInteractionActiveRef = useRef(false);
+  const sidebarPointerInsideRef = useRef(false);
+  const [dockExpandedOverride, setDockExpandedOverride] = useState<boolean | null>(null);
+  const [activeDockEscalationId, setActiveDockEscalationId] = useState<string | null>(null);
+  const [dockHighlighted, setDockHighlighted] = useState(false);
+  const dockContainerRef = useRef<HTMLDivElement>(null);
+  const dockHighlightTimerRef = useRef<number | null>(null);
+  const prevCurrentThreadPendingRef = useRef<number>(0);
 
   const isSidebarPeek = !sidebarPinned && sidebarHovered;
   const isSidebarVisible = sidebarPinned || isSidebarPeek;
@@ -279,15 +443,19 @@ export function ZeusShell({
   }, []);
 
   const openHoverPeek = useCallback(() => {
+    sidebarPointerInsideRef.current = true;
     if (sidebarPinned || suppressHoverRef.current) return;
     clearHoverCloseTimer();
     setSidebarHovered(true);
   }, [clearHoverCloseTimer, sidebarPinned]);
 
   const scheduleCloseHoverPeek = useCallback(() => {
+    sidebarPointerInsideRef.current = false;
+    if (projectInteractionActiveRef.current) return;
     clearHoverCloseTimer();
     hoverCloseTimerRef.current = window.setTimeout(() => {
       hoverCloseTimerRef.current = null;
+      if (projectInteractionActiveRef.current) return;
       suppressHoverRef.current = false;
       setSidebarHovered(false);
     }, 140);
@@ -316,11 +484,30 @@ export function ZeusShell({
   useEffect(() => {
     return () => clearHoverCloseTimer();
   }, [clearHoverCloseTimer]);
-  const [draft, setDraft] = useState("");
+  const initialDraftKey = resolveDraftStorageKey(threadId);
+  const initialStoredDraft = useMemo(() => readComposerDraft(initialDraftKey), []);
+  const [draft, setDraft] = useState(initialStoredDraft.text);
+  const [pastedTexts, setPastedTexts] = useState<PastedTextItem[]>(
+    initialStoredDraft.pastedTexts,
+  );
+  const pastedTextsRef = useRef<PastedTextItem[]>(initialStoredDraft.pastedTexts);
+  const [previewPastedText, setPreviewPastedText] = useState<PastedTextItem | null>(null);
+  const [previewCopied, setPreviewCopied] = useState(false);
+  const [unicodeNotice, setUnicodeNotice] = useState<string | null>(null);
+  const unicodeNoticeTimerRef = useRef<number | null>(null);
+  const [isComposing, setIsComposing] = useState(false);
+  const [slashDismissedQuery, setSlashDismissedQuery] = useState<string | null>(null);
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
+  const [hydratedDraftKey, setHydratedDraftKey] = useState<string>(initialDraftKey);
+  const currentDraftKeyRef = useRef<string>(initialDraftKey);
+  const draftRef = useRef<string>(initialStoredDraft.text);
   const [sending, setSending] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [handingOff, setHandingOff] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [localTurn, setLocalTurn] = useState<ZeusTurnStatus | null>(null);
+  const sendShortcut = useSendShortcut();
+  const isMac = useMemo(() => isMacPlatform(), []);
 
   // Inline chapter rename state
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -341,11 +528,30 @@ export function ZeusShell({
   const highlightTimerRef = useRef<number | null>(null);
 
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef<number>(0);
+  const [composerAttachments, setComposerAttachments] = useState<ComposerAttachmentItem[]>([]);
+  const composerAttachmentsRef = useRef<ComposerAttachmentItem[]>([]);
+  const [isDraggingImages, setIsDraggingImages] = useState(false);
+  const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
+  const [lightboxAttachment, setLightboxAttachment] = useState<LightboxAttachment | null>(null);
+  const timelineScrollRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef<boolean>(true);
+  const hydratedScrollKeyRef = useRef<string | null>(null);
+  const restoringScrollRef = useRef<boolean>(false);
+  const expectedProgrammaticScrollTopRef = useRef<number | null>(null);
+  const restoringRafRef = useRef<number | null>(null);
+  const scrollingToEndRef = useRef<boolean>(false);
+  const scrollingToEndTimerRef = useRef<number | null>(null);
+  const [showScrollToEnd, setShowScrollToEnd] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
   const lastFingerprintRef = useRef<string>("");
   const loadSeqRef = useRef<number>(0);
   const trackedTurnRef = useRef<ZeusTurnStatus | null>(null);
   const lastSubmittedRef = useRef<{ threadId: string; text: string } | null>(null);
+  const historyCursorRef = useRef<number | null>(null);
+  const draftBeforeHistoryRef = useRef<string>("");
+  const navCursorRef = useRef<number | null>(null);
 
   const threads = useMemo(
     () => sortChaptersByHeadPriority(snapshot?.threads ?? []),
@@ -364,6 +570,79 @@ export function ZeusShell({
   const headThreadId = threads[0]?.thread_id ?? null;
   const isFocusedHistorical = Boolean(threadId && headThreadId && threadId !== headThreadId);
   const targetThreadId = threadId ?? headThreadId;
+  const draftStorageKey = resolveDraftStorageKey(targetThreadId);
+  currentDraftKeyRef.current = draftStorageKey;
+
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  useEffect(() => {
+    pastedTextsRef.current = pastedTexts;
+  }, [pastedTexts]);
+
+  // Restore per-thread draft when switching threads (and migrate initial "__new__" input
+  // when the homepage first resolves its head thread id without wiping user typing).
+  // Updating `hydratedDraftKey` via state batches with `setDraft` so the persistence effect
+  // skips the transition frame and never writes the previous thread's draft to the new key.
+  useEffect(() => {
+    if (hydratedDraftKey === draftStorageKey) return;
+
+    const restored = readComposerDraft(draftStorageKey);
+    const liveDraft = draftRef.current || composerRef.current?.value || "";
+    const hasCurrentInput =
+      liveDraft.length > 0 || pastedTextsRef.current.length > 0;
+    const resolvingInitialHead =
+      hydratedDraftKey === NEW_THREAD_DRAFT_KEY &&
+      draftStorageKey !== NEW_THREAD_DRAFT_KEY &&
+      !threadId;
+
+    if (
+      resolvingInitialHead &&
+      hasCurrentInput &&
+      !restored.text &&
+      restored.pastedTexts.length === 0
+    ) {
+      clearComposerDraft(NEW_THREAD_DRAFT_KEY);
+      writeComposerDraft(draftStorageKey, liveDraft, pastedTextsRef.current);
+      draftRef.current = liveDraft;
+      setDraft((prev) => (prev.length > 0 ? prev : liveDraft));
+      setHydratedDraftKey(draftStorageKey);
+      return;
+    }
+
+    setHydratedDraftKey(draftStorageKey);
+    draftRef.current = restored.text;
+    setDraft(restored.text);
+    setPastedTexts(restored.pastedTexts);
+    setSlashDismissedQuery(null);
+    setSlashActiveIndex(0);
+  }, [draftStorageKey, hydratedDraftKey, threadId]);
+
+  // Persist current thread draft whenever it changes after hydration settles.
+  useEffect(() => {
+    if (hydratedDraftKey !== draftStorageKey) return;
+    writeComposerDraft(draftStorageKey, draft, pastedTexts);
+  }, [draft, pastedTexts, draftStorageKey, hydratedDraftKey]);
+
+  useEffect(() => {
+    return () => {
+      if (unicodeNoticeTimerRef.current !== null) {
+        window.clearTimeout(unicodeNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showUnicodeNotice = useCallback((message: string) => {
+    setUnicodeNotice(message);
+    if (unicodeNoticeTimerRef.current !== null) {
+      window.clearTimeout(unicodeNoticeTimerRef.current);
+    }
+    unicodeNoticeTimerRef.current = window.setTimeout(() => {
+      setUnicodeNotice(null);
+      unicodeNoticeTimerRef.current = null;
+    }, 6000);
+  }, []);
 
   const visibleChapterIds = useMemo(() => {
     if (isFocusedHistorical && threadId) {
@@ -386,6 +665,7 @@ export function ZeusShell({
           threads: [],
           projects: [],
           active_turns: [],
+          queued_messages: [],
           pending_escalations: [],
           pending_escalation_count: 0,
           running_delegation_count: 0,
@@ -426,6 +706,39 @@ export function ZeusShell({
     [],
   );
 
+  const mergeProjectIntoSnapshot = useCallback(
+    (incoming: ZeusProjectView) => {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const idx = prev.projects.findIndex((p) => p.project_id === incoming.project_id);
+        const nextProjects =
+          idx >= 0
+            ? prev.projects.map((p, i) => (i === idx ? incoming : p))
+            : [...prev.projects, incoming];
+        return {
+          ...prev,
+          projects: nextProjects,
+        };
+      });
+      if (projectRailSlug === incoming.slug) {
+        setProjectRailRefresh((n) => n + 1);
+      }
+    },
+    [projectRailSlug],
+  );
+
+  const handleProjectInteractionActiveChange = useCallback(
+    (active: boolean) => {
+      projectInteractionActiveRef.current = active;
+      if (active) {
+        clearHoverCloseTimer();
+      } else if (!sidebarPinned && !sidebarPointerInsideRef.current) {
+        scheduleCloseHoverPeek();
+      }
+    },
+    [clearHoverCloseTimer, scheduleCloseHoverPeek, sidebarPinned],
+  );
+
   const loadChapters = useCallback(
     async (ids: string[], activeId: string | null) => {
       if (ids.length === 0) {
@@ -455,18 +768,39 @@ export function ZeusShell({
           return;
         }
         const prevTurn = trackedTurnRef.current;
+        const tailMsg = activeDetail.messages[activeDetail.messages.length - 1];
+        const isSupersededByCompletedTurn = (turn: ZeusTurnStatus) =>
+          Boolean(
+            tailMsg &&
+              tailMsg.role === "assistant" &&
+              tailMsg.message_id !== turn.assistant_message_id &&
+              tailMsg.created_at.localeCompare(turn.created_at) >= 0,
+          );
         if (prevTurn && prevTurn.thread_id === checkId) {
-          if (prevTurn.status === "failed") {
+          if (prevTurn.status === "failed" && !isSupersededByCompletedTurn(prevTurn)) {
             restoreDraftIfUnpersisted(checkId, activeDetail.messages);
+            return;
+          }
+          if (prevTurn.status === "cancelled" && !isSupersededByCompletedTurn(prevTurn)) {
             return;
           }
           if (prevTurn.status === "running") {
             try {
               const turnRes = await getZeusTurn(prevTurn.turn_id);
               if (seq !== loadSeqRef.current) return;
-              if (turnRes.turn.status === "failed") {
+              if (
+                turnRes.turn.status === "failed" &&
+                !isSupersededByCompletedTurn(turnRes.turn)
+              ) {
                 setTrackedTurn(turnRes.turn);
                 restoreDraftIfUnpersisted(checkId, activeDetail.messages);
+                return;
+              }
+              if (
+                turnRes.turn.status === "cancelled" &&
+                !isSupersededByCompletedTurn(turnRes.turn)
+              ) {
+                setTrackedTurn(turnRes.turn);
                 return;
               }
               if (turnRes.turn.status === "running") {
@@ -530,13 +864,16 @@ export function ZeusShell({
       const turnsPart = next.active_turns
         .map(
           (turn) =>
-            `${turn.thread_id}:${turn.turn_id}:${turn.status}:${turn.resolved_project_slug ?? ""}:${turn.updated_at}`,
+            `${turn.thread_id}:${turn.turn_id}:${turn.status}:${turn.supports_steer ? "1" : "0"}:${turn.cancel_requested ? "1" : "0"}:${turn.steer_count ?? 0}:${turn.resolved_project_slug ?? ""}:${turn.updated_at}`,
         )
+        .join(",");
+      const queuedPart = (next.queued_messages ?? [])
+        .map((item) => `${item.thread_id}:${item.queue_id}:${item.mode}`)
         .join(",");
       const escPart = next.pending_escalations
         .map((esc) => `${esc.escalation_id}:${esc.status}:${esc.updated_at}`)
         .join(",");
-      const fingerprint = `${summaryPart}|${turnsPart}|${next.running_delegation_count}|${escPart}`;
+      const fingerprint = `${summaryPart}|${turnsPart}|${queuedPart}|${next.running_delegation_count}|${escPart}`;
       if (fingerprint !== lastFingerprintRef.current) {
         lastFingerprintRef.current = fingerprint;
         void loadChapters(nextIds, nextTarget);
@@ -559,6 +896,9 @@ export function ZeusShell({
           if (res.turn.status === "failed") {
             setTrackedTurn(res.turn);
             void loadChapters(refreshIds, pollThreadId);
+          } else if (res.turn.status === "cancelled") {
+            setTrackedTurn(res.turn);
+            void loadChapters(refreshIds, pollThreadId);
           } else if (res.turn.status === "completed") {
             setTrackedTurn(null);
             if (lastSubmittedRef.current?.threadId === pollThreadId) {
@@ -567,7 +907,10 @@ export function ZeusShell({
             void loadChapters(refreshIds, pollThreadId);
           } else if (
             res.turn.updated_at !== localTurn.updated_at ||
-            res.turn.resolved_project_slug !== localTurn.resolved_project_slug
+            res.turn.resolved_project_slug !== localTurn.resolved_project_slug ||
+            res.turn.supports_steer !== localTurn.supports_steer ||
+            res.turn.cancel_requested !== localTurn.cancel_requested ||
+            res.turn.steer_count !== localTurn.steer_count
           ) {
             setTrackedTurn(res.turn);
           }
@@ -596,17 +939,54 @@ export function ZeusShell({
     if (candidates.length === 0) return null;
     return candidates.reduce((best, cur) => {
       if (cur.turn_id !== best.turn_id) {
+        if (cur.status === "running" && best.status !== "running") return cur;
+        if (best.status === "running" && cur.status !== "running") return best;
         return cur.created_at.localeCompare(best.created_at) >= 0 ? cur : best;
       }
       const timeCmp = cur.updated_at.localeCompare(best.updated_at);
       if (timeCmp > 0) return cur;
       if (timeCmp < 0) return best;
+      if (cur.supports_steer && !best.supports_steer) return cur;
+      if (cur.cancel_requested && !best.cancel_requested) return cur;
+      if ((cur.steer_count ?? 0) > (best.steer_count ?? 0)) return cur;
       if (cur.resolved_project_slug && !best.resolved_project_slug) return cur;
       return best;
     });
   }, [activeDetail?.active_turn, targetThreadId, snapshot?.active_turns, localTurn]);
 
-  const isTurnRunning = activeTurn?.status === "running" || sending;
+  const queuedForThread: ZeusQueuedMessageView[] = useMemo(() => {
+    if (!targetThreadId) return [];
+    if (sse && Array.isArray(snapshot?.queued_messages)) {
+      return snapshot.queued_messages.filter(
+        (item) => item.thread_id === targetThreadId,
+      );
+    }
+    return activeDetail?.queued_messages ?? [];
+  }, [activeDetail?.queued_messages, snapshot, sse, targetThreadId]);
+
+  const isActiveTurnRunning = activeTurn?.status === "running";
+  const isTurnRunning = isActiveTurnRunning || sending;
+  const isThreadBusyForHandoff = isTurnRunning || queuedForThread.length > 0;
+
+  const sentUserHistory = useMemo(() => {
+    const items: string[] = [];
+    for (const msg of activeDetail?.messages ?? []) {
+      if (msg.role === "user" && msg.content.trim()) {
+        items.push(msg.content);
+      }
+    }
+    for (const queued of queuedForThread) {
+      if (queued.message.trim()) {
+        items.push(queued.message);
+      }
+    }
+    return items;
+  }, [activeDetail?.messages, queuedForThread]);
+
+  useEffect(() => {
+    historyCursorRef.current = null;
+    draftBeforeHistoryRef.current = "";
+  }, [targetThreadId]);
 
   const renderedChapters = useMemo(() => {
     const mapped = visibleChapterIds
@@ -658,19 +1038,22 @@ export function ZeusShell({
     [],
   );
 
-  const highlightMessageInDom = useCallback((messageId: string): boolean => {
-    const targetEl = document.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
-    if (!(targetEl instanceof HTMLElement)) return false;
-    setHighlightedMessageId(messageId);
-    if (highlightTimerRef.current !== null) {
-      window.clearTimeout(highlightTimerRef.current);
-    }
-    targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
-    highlightTimerRef.current = window.setTimeout(() => {
-      setHighlightedMessageId((cur) => (cur === messageId ? null : cur));
-    }, 2200);
-    return true;
-  }, []);
+  const highlightMessageInDom = useCallback(
+    (messageId: string, durationMs = 2200): boolean => {
+      const targetEl = document.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
+      if (!(targetEl instanceof HTMLElement)) return false;
+      setHighlightedMessageId(messageId);
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedMessageId((cur) => (cur === messageId ? null : cur));
+      }, durationMs);
+      return true;
+    },
+    [],
+  );
 
   const handleFocusRailMessage = useCallback(
     (messageId: string, msgThreadId?: string) => {
@@ -696,14 +1079,61 @@ export function ZeusShell({
     return collected;
   }, [renderedChapters]);
 
+  const navigateTimelineMessages = useCallback(
+    (direction: "prev" | "next"): boolean => {
+      const total = allChronologicalMessages.length;
+      if (total === 0) return false;
+      let nextIdx: number;
+      if (direction === "prev") {
+        nextIdx = navCursorRef.current === null ? total - 1 : Math.max(0, navCursorRef.current - 1);
+      } else {
+        nextIdx =
+          navCursorRef.current === null ? total - 1 : Math.min(total - 1, navCursorRef.current + 1);
+      }
+      navCursorRef.current = nextIdx;
+      const target = allChronologicalMessages[nextIdx];
+      if (!target) return false;
+      return highlightMessageInDom(target.message_id, MESSAGE_NAV_HIGHLIGHT_MS);
+    },
+    [allChronologicalMessages, highlightMessageInDom],
+  );
+
+  useEffect(() => {
+    navCursorRef.current = null;
+  }, [targetThreadId, allChronologicalMessages.length]);
+
+  useEffect(() => {
+    if (activeMode !== "zeus") return;
+    function onWindowKeyDown(e: KeyboardEvent) {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (!e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.tagName === "SELECT" ||
+          active.isContentEditable)
+      ) {
+        return;
+      }
+      if (navigateTimelineMessages(e.key === "ArrowUp" ? "prev" : "next")) {
+        e.preventDefault();
+      }
+    }
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, [activeMode, navigateTimelineMessages]);
+
   // Complete deferred scroll/highlight once a cross-chapter focus navigation finishes loading
   useEffect(() => {
     const pendingId = pendingFocusMessageIdRef.current;
     if (!pendingId) return;
-    if (highlightMessageInDom(pendingId)) {
+    if (highlightMessageInDom(pendingId) || Boolean(activeDetail)) {
       pendingFocusMessageIdRef.current = null;
     }
-  }, [allChronologicalMessages, highlightMessageInDom]);
+  }, [activeDetail, allChronologicalMessages, highlightMessageInDom]);
 
   const handleCloseProjectRail = useCallback(() => {
     const closedSlug = projectRailSlug;
@@ -841,13 +1271,274 @@ export function ZeusShell({
     }
   }, [projectRailSlug, allChronologicalMessages.length]);
 
-  useEffect(() => {
-    if (activeMode === "zeus" && totalRenderedItems > 0) {
-      endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-    }
-  }, [activeMode, totalRenderedItems]);
+  const hasTargetChapterLoaded = Boolean(activeDetail);
+  const hasTimelineContent = totalRenderedItems > 0 || isTurnRunning;
 
-  const mentionMatch = /(?:^|\s)@([A-Za-z0-9_-]*)$/.exec(draft);
+  const cancelScrollingToEnd = useCallback(() => {
+    scrollingToEndRef.current = false;
+    if (scrollingToEndTimerRef.current !== null) {
+      window.clearTimeout(scrollingToEndTimerRef.current);
+      scrollingToEndTimerRef.current = null;
+    }
+  }, []);
+
+  const clearRestoringGuard = useCallback(() => {
+    restoringScrollRef.current = false;
+    expectedProgrammaticScrollTopRef.current = null;
+    if (restoringRafRef.current !== null) {
+      window.cancelAnimationFrame(restoringRafRef.current);
+      restoringRafRef.current = null;
+    }
+  }, []);
+
+  const applyProgrammaticScrollTop = useCallback(
+    (node: HTMLDivElement, targetTop: number) => {
+      if (restoringRafRef.current !== null) {
+        window.cancelAnimationFrame(restoringRafRef.current);
+        restoringRafRef.current = null;
+      }
+      restoringScrollRef.current = true;
+      node.scrollTop = targetTop;
+      expectedProgrammaticScrollTopRef.current = node.scrollTop;
+      restoringRafRef.current = window.requestAnimationFrame(() => {
+        restoringScrollRef.current = false;
+        expectedProgrammaticScrollTopRef.current = null;
+        restoringRafRef.current = null;
+      });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    return () => {
+      cancelScrollingToEnd();
+      clearRestoringGuard();
+    };
+  }, [cancelScrollingToEnd, clearRestoringGuard]);
+
+  const handleTimelineScroll = useCallback(() => {
+    const el = timelineScrollRef.current;
+    if (!el) return;
+    if (
+      activeMode !== "zeus" ||
+      !targetThreadId ||
+      !hasTargetChapterLoaded ||
+      hydratedScrollKeyRef.current !== targetThreadId
+    ) {
+      return;
+    }
+    if (el.clientHeight <= 0 || el.scrollHeight <= 0) return;
+
+    if (restoringScrollRef.current) {
+      const expected = expectedProgrammaticScrollTopRef.current;
+      clearRestoringGuard();
+      if (expected !== null && Math.abs(el.scrollTop - expected) <= 1) {
+        return;
+      }
+    }
+
+    const scrollState = computeTimelineScrollState(el);
+    if (scrollingToEndRef.current) {
+      if (scrollState.nearBottom) {
+        cancelScrollingToEnd();
+        isNearBottomRef.current = true;
+        setShowScrollToEnd(false);
+        writeZeusScrollPosition(targetThreadId, {
+          scrollTop: scrollState.scrollTop,
+          nearBottom: true,
+        });
+      }
+      return;
+    }
+
+    isNearBottomRef.current = scrollState.nearBottom;
+    setShowScrollToEnd(scrollState.showScrollToEnd);
+    writeZeusScrollPosition(targetThreadId, {
+      scrollTop: scrollState.scrollTop,
+      nearBottom: scrollState.nearBottom,
+    });
+  }, [
+    activeMode,
+    cancelScrollingToEnd,
+    clearRestoringGuard,
+    hasTargetChapterLoaded,
+    targetThreadId,
+  ]);
+
+  const scrollToTimelineEnd = useCallback(
+    (behavior: ScrollBehavior = "smooth") => {
+      isNearBottomRef.current = true;
+      setShowScrollToEnd(false);
+      const el = timelineScrollRef.current;
+      if (el) {
+        if (targetThreadId) {
+          writeZeusScrollPosition(targetThreadId, {
+            scrollTop: Math.max(0, el.scrollHeight - el.clientHeight),
+            nearBottom: true,
+          });
+        }
+        if (behavior === "smooth") {
+          cancelScrollingToEnd();
+          scrollingToEndRef.current = true;
+          scrollingToEndTimerRef.current = window.setTimeout(() => {
+            cancelScrollingToEnd();
+          }, 1200);
+          el.scrollTo({ top: el.scrollHeight, behavior });
+        } else {
+          cancelScrollingToEnd();
+          applyProgrammaticScrollTop(el, el.scrollHeight);
+        }
+      } else {
+        endRef.current?.scrollIntoView({ behavior, block: "end" });
+      }
+    },
+    [applyProgrammaticScrollTop, cancelScrollingToEnd, targetThreadId],
+  );
+
+  // Restore saved per-chapter scroll position instantaneously before paint (no smooth replay)
+  // when entering Zeus mode or switching chapters, and auto-follow new items/turns only while near bottom.
+  useLayoutEffect(() => {
+    if (activeMode !== "zeus") {
+      cancelScrollingToEnd();
+      clearRestoringGuard();
+      hydratedScrollKeyRef.current = null;
+      return;
+    }
+    if (!targetThreadId || !hasTargetChapterLoaded || !hasTimelineContent) {
+      if (hydratedScrollKeyRef.current !== targetThreadId) {
+        cancelScrollingToEnd();
+        clearRestoringGuard();
+        hydratedScrollKeyRef.current = null;
+      }
+      return;
+    }
+    const el = timelineScrollRef.current;
+    if (!el) {
+      cancelScrollingToEnd();
+      clearRestoringGuard();
+      hydratedScrollKeyRef.current = null;
+      return;
+    }
+
+    const needsRestore = hydratedScrollKeyRef.current !== targetThreadId;
+    if (needsRestore) {
+      cancelScrollingToEnd();
+      if (pendingFocusMessageIdRef.current) {
+        if (el.clientHeight > 0 && el.scrollHeight > 0) {
+          const focusState = computeTimelineScrollState(el);
+          isNearBottomRef.current = focusState.nearBottom;
+          setShowScrollToEnd(focusState.showScrollToEnd);
+        }
+        hydratedScrollKeyRef.current = targetThreadId;
+        return;
+      }
+      const saved = readZeusScrollPosition(targetThreadId);
+      const applyInstantRestore = (): boolean => {
+        const node = timelineScrollRef.current;
+        if (!node || node.clientHeight <= 0 || node.scrollHeight <= 0) return false;
+        const target = resolveRestoreScrollTarget(saved, node);
+        applyProgrammaticScrollTop(
+          node,
+          target.nearBottom ? node.scrollHeight : target.targetScrollTop,
+        );
+        const actual = computeTimelineScrollState(node);
+        const nearBottom = target.nearBottom ? true : actual.nearBottom;
+        const showButton = target.nearBottom ? false : actual.showScrollToEnd;
+        isNearBottomRef.current = nearBottom;
+        setShowScrollToEnd(showButton);
+        hydratedScrollKeyRef.current = targetThreadId;
+        return true;
+      };
+
+      if (!applyInstantRestore()) {
+        const rafId = window.requestAnimationFrame(() => {
+          applyInstantRestore();
+        });
+        return () => window.cancelAnimationFrame(rafId);
+      }
+      return;
+    }
+
+    if (isNearBottomRef.current) {
+      cancelScrollingToEnd();
+      applyProgrammaticScrollTop(el, el.scrollHeight);
+      setShowScrollToEnd(false);
+      if (el.clientHeight > 0 && el.scrollHeight > 0) {
+        writeZeusScrollPosition(targetThreadId, {
+          scrollTop: el.scrollTop,
+          nearBottom: true,
+        });
+      }
+    }
+  }, [
+    activeMode,
+    activeTurn?.status,
+    activeTurn?.steer_count,
+    activeTurn?.turn_id,
+    applyProgrammaticScrollTop,
+    cancelScrollingToEnd,
+    clearRestoringGuard,
+    hasTargetChapterLoaded,
+    hasTimelineContent,
+    isTurnRunning,
+    queuedForThread.length,
+    sendError,
+    targetThreadId,
+    totalRenderedItems,
+  ]);
+
+  const slashQuery = !isComposing ? matchSlashCommandQuery(draft) : null;
+  const slashSuggestions = useMemo(() => {
+    if (slashQuery === null) return [];
+    if (slashDismissedQuery === slashQuery) return [];
+    return filterSlashCommands(slashQuery);
+  }, [slashQuery, slashDismissedQuery]);
+
+  const safeSlashIndex =
+    slashSuggestions.length > 0
+      ? Math.min(slashActiveIndex, slashSuggestions.length - 1)
+      : 0;
+
+  useEffect(() => {
+    setSlashActiveIndex(0);
+  }, [slashQuery]);
+
+  function applySlashCommand(
+    entry: SlashCommandEntry,
+    mode: "execute" | "complete" = "execute",
+  ) {
+    if (
+      mode === "execute" &&
+      entry.kind === "command" &&
+      !entry.argsHintKey &&
+      readyComposerAttachments.length === 0 &&
+      pastedTextsRef.current.length === 0
+    ) {
+      setSlashDismissedQuery(null);
+      setSlashActiveIndex(0);
+      void submitMessage(entry.command);
+      return;
+    }
+
+    const nextText = entry.localizedInsertTextKey
+      ? t(entry.localizedInsertTextKey)
+      : (entry.insertText ?? `${entry.command} `);
+    const nextSlashQuery = matchSlashCommandQuery(nextText);
+    historyCursorRef.current = null;
+    setSlashDismissedQuery(nextSlashQuery);
+    setSlashActiveIndex(0);
+    setDraft(nextText);
+    window.setTimeout(() => {
+      const el = composerRef.current;
+      if (!el) return;
+      el.focus();
+      const endPos = nextText.length;
+      el.setSelectionRange(endPos, endPos);
+    }, 0);
+  }
+
+  const mentionMatch =
+    slashSuggestions.length === 0 ? /(?:^|\s)@([A-Za-z0-9_-]*)$/.exec(draft) : null;
   const mentionSuggestions = useMemo(() => {
     if (!mentionMatch) return [];
     const prefix = mentionMatch[1].toLowerCase();
@@ -871,7 +1562,7 @@ export function ZeusShell({
   }
 
   async function handleHandoffChapter() {
-    if (!targetThreadId || handingOff || isTurnRunning) return;
+    if (!targetThreadId || handingOff || isThreadBusyForHandoff) return;
     setHandingOff(true);
     setSendError(null);
     try {
@@ -904,19 +1595,402 @@ export function ZeusShell({
     }
   }
 
-  async function submitMessage(rawText: string) {
-    const text = rawText.trim();
-    if (!text || isTurnRunning) return;
+  async function handleCancelTurn() {
+    if (!activeTurn || activeTurn.status !== "running" || cancelling) return;
+    setCancelling(true);
+    setSendError(null);
+    try {
+      const res = await cancelZeusTurn(activeTurn.turn_id);
+      setTrackedTurn(res.turn);
+      if (targetThreadId) {
+        void loadChapters(visibleChapterIds, targetThreadId);
+      }
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : t("中断 Zeus 回合失败"));
+    } finally {
+      setCancelling(false);
+    }
+  }
 
-    if (text === "/recall" || text.startsWith("/recall ")) {
-      const query = text.slice("/recall".length).trim();
-      setDraft("");
-      onOpenNyx({ tab: "search", searchQuery: query });
+  const clearComposerAttachments = useCallback(() => {
+    setComposerAttachments((prev) => {
+      for (const item of prev) {
+        URL.revokeObjectURL(item.previewUrl);
+      }
+      return [];
+    });
+    setAttachmentNotice(null);
+  }, []);
+
+  const prevTargetThreadIdRef = useRef<string | null>(targetThreadId);
+  useEffect(() => {
+    const prev = prevTargetThreadIdRef.current;
+    prevTargetThreadIdRef.current = targetThreadId;
+    if (prev !== null && prev !== targetThreadId) {
+      clearComposerAttachments();
+    }
+  }, [targetThreadId, clearComposerAttachments]);
+
+  useEffect(() => {
+    composerAttachmentsRef.current = composerAttachments;
+  }, [composerAttachments]);
+
+  useEffect(() => {
+    return () => {
+      for (const item of composerAttachmentsRef.current) {
+        URL.revokeObjectURL(item.previewUrl);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!lightboxAttachment && !previewPastedText) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setLightboxAttachment(null);
+        setPreviewPastedText(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxAttachment, previewPastedText]);
+
+  const startAttachmentUpload = useCallback(
+    (localId: string, file: File) => {
+      void uploadZeusAttachment(file)
+        .then((res) => {
+          setComposerAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? {
+                    ...item,
+                    status: "ready",
+                    attachment: res.attachment,
+                    name: res.attachment.name,
+                    error: undefined,
+                  }
+                : item,
+            ),
+          );
+        })
+        .catch((err) => {
+          const message = err instanceof Error ? err.message : t("上传图片失败");
+          setComposerAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? {
+                    ...item,
+                    status: "error",
+                    error: message,
+                  }
+                : item,
+            ),
+          );
+        });
+    },
+    [t],
+  );
+
+  const enqueueImageFiles = useCallback(
+    (incoming: File[]) => {
+      if (incoming.length === 0) return;
+      const notices: string[] = [];
+      const currentCount = composerAttachmentsRef.current.length;
+      let remainingSlots = Math.max(0, MAX_COMPOSER_ATTACHMENTS - currentCount);
+      const accepted: ComposerAttachmentItem[] = [];
+
+      for (const file of incoming) {
+        if (!isSupportedImageFile(file)) {
+          notices.push(t("仅支持 PNG、JPEG、GIF、WebP 图片（不支持 SVG）"));
+          continue;
+        }
+        if (file.size > MAX_COMPOSER_ATTACHMENT_BYTES) {
+          notices.push(t("单张图片不能超过 10 MiB"));
+          continue;
+        }
+        if (remainingSlots <= 0) {
+          notices.push(t("单条消息最多附带 6 张图片"));
+          break;
+        }
+        remainingSlots -= 1;
+        const localId = makeLocalAttachmentId();
+        const fallbackExt =
+          file.type === "image/jpeg"
+            ? "jpg"
+            : file.type === "image/gif"
+              ? "gif"
+              : file.type === "image/webp"
+                ? "webp"
+                : "png";
+        const displayName = file.name?.trim() || `pasted-image.${fallbackExt}`;
+        accepted.push({
+          localId,
+          file,
+          name: displayName,
+          previewUrl: URL.createObjectURL(file),
+          status: "uploading",
+        });
+      }
+
+      if (notices.length > 0) {
+        setAttachmentNotice(Array.from(new Set(notices)).join("；"));
+      } else {
+        setAttachmentNotice(null);
+      }
+      if (accepted.length === 0) return;
+
+      setComposerAttachments((prev) => [...prev, ...accepted]);
+      for (const item of accepted) {
+        startAttachmentUpload(item.localId, item.file);
+      }
+    },
+    [startAttachmentUpload, t],
+  );
+
+  const removeComposerAttachment = useCallback((localId: string) => {
+    setComposerAttachments((prev) => {
+      const target = prev.find((item) => item.localId === localId);
+      if (target) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((item) => item.localId !== localId);
+    });
+  }, []);
+
+  const retryComposerAttachment = useCallback(
+    (localId: string) => {
+      const target = composerAttachmentsRef.current.find((item) => item.localId === localId);
+      if (!target) return;
+      setComposerAttachments((prev) =>
+        prev.map((item) =>
+          item.localId === localId ? { ...item, status: "uploading", error: undefined } : item,
+        ),
+      );
+      startAttachmentUpload(localId, target.file);
+    },
+    [startAttachmentUpload],
+  );
+
+  const removePastedText = useCallback((pasteId: string) => {
+    setPastedTexts((prev) => prev.filter((item) => item.id !== pasteId));
+    setPreviewPastedText((prev) => (prev?.id === pasteId ? null : prev));
+  }, []);
+
+  const handleComposerPaste = useCallback(
+    (e: ClipboardEvent<HTMLElement>) => {
+      const { files, hadUnsupportedImage, readFailed } = extractClipboardImageFiles(
+        e.clipboardData,
+      );
+      if (readFailed) {
+        setAttachmentNotice(t("无法读取剪贴板中的图片，请重试或点击图片按钮选择文件"));
+      } else if (hadUnsupportedImage && files.length === 0) {
+        setAttachmentNotice(t("仅支持 PNG、JPEG、GIF、WebP 图片（不支持 SVG）"));
+      }
+      if (files.length > 0) {
+        enqueueImageFiles(files);
+      }
+
+      const plainText = e.clipboardData?.getData("text/plain") ?? "";
+      if (!plainText) {
+        if (files.length > 0) {
+          e.preventDefault();
+        }
+        return;
+      }
+
+      const { cleaned, removedCount } = stripInvisibleUnicode(plainText);
+      if (removedCount > 0) {
+        showUnicodeNotice(t("已移除 {count} 个不可见字符", { count: removedCount }));
+      }
+
+      if (cleaned.length >= LARGE_PASTE_CHAR_THRESHOLD) {
+        e.preventDefault();
+        if (pastedTextsRef.current.length >= MAX_PASTE_TEXT_ITEMS) {
+          setAttachmentNotice(t("最多附加 8 份大段粘贴文本"));
+          return;
+        }
+        const created = createPastedTextItem(cleaned, pastedTextsRef.current);
+        setPastedTexts((prev) => [...prev, created]);
+        return;
+      }
+
+      if (removedCount > 0) {
+        e.preventDefault();
+        const el = composerRef.current;
+        const current = draftRef.current;
+        const start = el ? el.selectionStart : current.length;
+        const end = el ? el.selectionEnd : current.length;
+        const nextDraft = `${current.slice(0, start)}${cleaned}${current.slice(end)}`;
+        historyCursorRef.current = null;
+        setSlashDismissedQuery(null);
+        setDraft(nextDraft);
+        const nextCursor = start + cleaned.length;
+        window.requestAnimationFrame(() => {
+          const targetEl = composerRef.current;
+          if (!targetEl) return;
+          targetEl.focus();
+          targetEl.setSelectionRange(nextCursor, nextCursor);
+        });
+      }
+    },
+    [enqueueImageFiles, showUnicodeNotice, t],
+  );
+
+  const handleComposerDragEnter = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!Array.from(e.dataTransfer.types).includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingImages(true);
+  }, []);
+
+  const handleComposerDragOver = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!Array.from(e.dataTransfer.types).includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  }, []);
+
+  const handleComposerDragLeave = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!Array.from(e.dataTransfer.types).includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingImages(false);
+    }
+  }, []);
+
+  const handleComposerDrop = useCallback(
+    (e: DragEvent<HTMLDivElement>) => {
+      if (!Array.from(e.dataTransfer.types).includes("Files")) return;
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setIsDraggingImages(false);
+      const droppedFiles = Array.from(e.dataTransfer.files ?? []);
+      if (droppedFiles.length > 0) {
+        enqueueImageFiles(droppedFiles);
+      }
+    },
+    [enqueueImageFiles],
+  );
+
+  const readyComposerAttachments = useMemo(
+    () =>
+      composerAttachments
+        .filter((item) => item.status === "ready" && item.attachment)
+        .map((item) => item.attachment!),
+    [composerAttachments],
+  );
+  const hasUploadingAttachments = useMemo(
+    () => composerAttachments.some((item) => item.status === "uploading"),
+    [composerAttachments],
+  );
+  const hasFailedAttachments = useMemo(
+    () => composerAttachments.some((item) => item.status === "error"),
+    [composerAttachments],
+  );
+  const canSubmitComposer =
+    !sending &&
+    !hasUploadingAttachments &&
+    !hasFailedAttachments &&
+    (Boolean(draft.trim()) || readyComposerAttachments.length > 0 || pastedTexts.length > 0);
+
+  async function submitMessage(
+    rawText: string,
+    intent?: "send" | "steer" | "queue",
+  ) {
+    const trimmedRaw = rawText.trim();
+    if (sending) return;
+    if (hasUploadingAttachments || hasFailedAttachments) {
+      setAttachmentNotice(t("请等待图片上传完成或移除失败图片后再发送"));
       return;
     }
+    const attachmentRefs: ZeusAttachmentRef[] = readyComposerAttachments.map((att) => ({
+      attachment_id: att.attachment_id,
+      name: att.name,
+    }));
+    const originDraftKey = draftStorageKey;
+    const currentPastedTexts = pastedTextsRef.current;
+    const clearAllDraftState = (resolvedId?: string | null) => {
+      clearComposerDraft(originDraftKey);
+      const resolvedKey = resolvedId ? resolveDraftStorageKey(resolvedId) : null;
+      if (resolvedKey) {
+        clearComposerDraft(resolvedKey);
+      }
+      const stillOnOrigin =
+        currentDraftKeyRef.current === originDraftKey ||
+        (originDraftKey === NEW_THREAD_DRAFT_KEY &&
+          Boolean(resolvedKey) &&
+          currentDraftKeyRef.current === resolvedKey);
+      if (stillOnOrigin) {
+        setDraft("");
+        setPastedTexts([]);
+        setPreviewPastedText(null);
+        setSlashDismissedQuery(null);
+      }
+      return stillOnOrigin;
+    };
+
+    if (attachmentRefs.length === 0 && currentPastedTexts.length === 0) {
+      if (trimmedRaw === "/recall" || trimmedRaw.startsWith("/recall ")) {
+        const query = trimmedRaw.slice("/recall".length).trim();
+        historyCursorRef.current = null;
+        draftBeforeHistoryRef.current = "";
+        clearAllDraftState();
+        onOpenNyx({ tab: "search", searchQuery: query });
+        return;
+      }
+      if (trimmedRaw === "/context") {
+        historyCursorRef.current = null;
+        draftBeforeHistoryRef.current = "";
+        clearAllDraftState();
+        onNavigate({ kind: "context" });
+        return;
+      }
+      if (trimmedRaw === "/runs") {
+        historyCursorRef.current = null;
+        draftBeforeHistoryRef.current = "";
+        clearAllDraftState();
+        onNavigate({ kind: "runs" });
+        return;
+      }
+      if (trimmedRaw === "/settings") {
+        historyCursorRef.current = null;
+        draftBeforeHistoryRef.current = "";
+        clearAllDraftState();
+        onNavigate({ kind: "settings" });
+        return;
+      }
+    }
+
+    const expandedRaw =
+      trimmedRaw === "/status"
+        ? t("请汇总当前所有活跃项目、运行中委派任务和待处理升级的状态。")
+        : rawText;
+    const text = composeMessageWithPastedTexts(expandedRaw, currentPastedTexts);
+    if (!text && attachmentRefs.length === 0) return;
+
+    historyCursorRef.current = null;
+    draftBeforeHistoryRef.current = "";
+    cancelScrollingToEnd();
+    isNearBottomRef.current = true;
+    setShowScrollToEnd(false);
+    if (targetThreadId) {
+      const el = timelineScrollRef.current;
+      if (el) {
+        applyProgrammaticScrollTop(el, el.scrollHeight);
+      }
+      writeZeusScrollPosition(targetThreadId, {
+        scrollTop: el ? el.scrollTop : 0,
+        nearBottom: true,
+      });
+    }
+
+    const effectiveIntent =
+      intent ?? (isActiveTurnRunning ? "steer" : "send");
 
     setSending(true);
     setSendError(null);
+    setAttachmentNotice(null);
+    let activeSendTargetId = targetThreadId;
     try {
       let sendTargetId = targetThreadId;
       let nextIds = visibleChapterIds;
@@ -926,21 +2000,83 @@ export function ZeusShell({
         mergeThreadIntoSnapshot(created.thread);
         nextIds = [sendTargetId];
       }
+      activeSendTargetId = sendTargetId;
       lastSubmittedRef.current = { threadId: sendTargetId, text };
-      const accepted = await sendZeusMessage(sendTargetId, {
-        message: text,
+      const modelPayload = {
         ...(prefs.defaultProvider ? { provider: prefs.defaultProvider } : {}),
         ...(prefs.defaultModel ? { model: prefs.defaultModel } : {}),
-      });
-      setDraft("");
-      setTrackedTurn(accepted.turn);
-      await loadChapters(nextIds, sendTargetId);
-      const refreshedHead = await getZeusThread(sendTargetId);
-      mergeThreadIntoSnapshot(refreshedHead.thread);
+      };
+      const attachmentPayload =
+        attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {};
+
+      if (effectiveIntent === "steer" || effectiveIntent === "queue" || isActiveTurnRunning) {
+        const mode = effectiveIntent === "queue" ? "queue" : "steer";
+        const steered = await steerZeusThread(sendTargetId, {
+          message: text,
+          mode,
+          ...attachmentPayload,
+          ...modelPayload,
+        });
+        if (clearAllDraftState(sendTargetId)) {
+          clearComposerAttachments();
+        }
+        if (steered.turn) {
+          setTrackedTurn(steered.turn);
+        }
+        if (steered.queued_message) {
+          const queuedItem = steered.queued_message;
+          setSnapshot((prev) => {
+            if (!prev) return prev;
+            const existing = prev.queued_messages ?? [];
+            if (existing.some((item) => item.queue_id === queuedItem.queue_id)) {
+              return prev;
+            }
+            const nextQueued =
+              queuedItem.mode === "steer"
+                ? [queuedItem, ...existing]
+                : [...existing, queuedItem];
+            return { ...prev, queued_messages: nextQueued };
+          });
+        }
+        await loadChapters(nextIds, sendTargetId);
+        const refreshedHead = await getZeusThread(sendTargetId);
+        mergeThreadIntoSnapshot(refreshedHead.thread);
+      } else {
+        const accepted = await sendZeusMessage(sendTargetId, {
+          message: text,
+          ...attachmentPayload,
+          ...modelPayload,
+        });
+        if (clearAllDraftState(sendTargetId)) {
+          clearComposerAttachments();
+        }
+        setTrackedTurn(accepted.turn);
+        await loadChapters(nextIds, sendTargetId);
+        const refreshedHead = await getZeusThread(sendTargetId);
+        mergeThreadIntoSnapshot(refreshedHead.thread);
+      }
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        setSendError(t("Zeus 正在思考并调用控制工具…"));
-        if (targetThreadId) void loadChapters(visibleChapterIds, targetThreadId);
+      const conflictThreadId = activeSendTargetId ?? targetThreadId;
+      if (err instanceof ApiError && err.status === 409 && conflictThreadId) {
+        try {
+          const fallback = await steerZeusThread(conflictThreadId, {
+            message: text,
+            mode: "steer",
+            ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
+            ...(prefs.defaultProvider ? { provider: prefs.defaultProvider } : {}),
+            ...(prefs.defaultModel ? { model: prefs.defaultModel } : {}),
+          });
+          if (clearAllDraftState(conflictThreadId)) {
+            clearComposerAttachments();
+          }
+          if (fallback.turn) setTrackedTurn(fallback.turn);
+          await loadChapters(visibleChapterIds, conflictThreadId);
+          return;
+        } catch (fallbackErr) {
+          setSendError(
+            fallbackErr instanceof Error ? fallbackErr.message : t("中途插话或排队失败"),
+          );
+        }
       } else {
         setSendError(err instanceof Error ? err.message : t("发送消息给 Zeus 失败"));
       }
@@ -968,13 +2104,215 @@ export function ZeusShell({
     onNavigate({ kind: "run", runId, view });
   }
 
-  function handleEscalationResolved() {
+  const refreshPendingEscalations = useCallback(async () => {
+    try {
+      const res = await listEscalations({ scope: "user_inbox", status: "awaiting_user" });
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              pending_escalations: res.escalations,
+              pending_escalation_count: res.pending_user_count,
+            }
+          : prev,
+      );
+    } catch {
+      // Best-effort refresh; live SSE stream reconciles when connected.
+    }
+  }, []);
+
+  function handleEscalationResolved(resolved?: EscalationView) {
+    if (resolved && resolved.status !== "awaiting_user") {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const prevList = prev.pending_escalations ?? [];
+        const nextPending = prevList.filter(
+          (item) => item.escalation_id !== resolved.escalation_id,
+        );
+        const removed = nextPending.length < prevList.length;
+        return {
+          ...prev,
+          pending_escalations: nextPending,
+          pending_escalation_count: removed
+            ? Math.max(0, (prev.pending_escalation_count ?? prevList.length) - 1)
+            : nextPending.length,
+        };
+      });
+    }
     void loadChapters(visibleChapterIds, targetThreadId);
+    void refreshPendingEscalations();
+  }
+
+  function handleDiscussEscalationInChat(escalation: EscalationView) {
+    setDockExpandedOverride(false);
+    if (activeMode !== "zeus") {
+      onNavigate({ kind: "zeus" });
+    }
+    const projectLabel =
+      escalation.project_slug ||
+      projects.find((p) => p.project_id === escalation.project_id)?.slug ||
+      "";
+    const prefill = projectLabel
+      ? t("关于 {project} 待裁决项 {id}（当前选项都不满意），我想继续讨论：", {
+          project: projectLabel,
+          id: escalation.escalation_id,
+        })
+      : t("关于待裁决项 {id}（当前选项都不满意），我想继续讨论：", {
+          id: escalation.escalation_id,
+        });
+    setDraft((prev) =>
+      mergeEscalationDiscussionDraft(prev, escalation.escalation_id, prefill),
+    );
+    window.setTimeout(() => {
+      const el = composerRef.current;
+      if (!el) return;
+      el.focus();
+      const endPos = el.value.length;
+      el.setSelectionRange(endPos, endPos);
+    }, 0);
   }
 
   function handleOpenNyxRef(ref: string) {
     onOpenNyx({ docRef: ref });
   }
+
+  const visibleThreadIds = useMemo(() => {
+    const ids = new Set<string>(visibleChapterIds);
+    if (targetThreadId) ids.add(targetThreadId);
+    return ids;
+  }, [targetThreadId, visibleChapterIds]);
+
+  const { dockPendingEscalations, effectivePendingCount } = useMemo(() => {
+    const loadedChapters: ZeusThreadDetailResponse[] = [];
+    const seenChapterIds = new Set<string>();
+    for (const cid of visibleChapterIds) {
+      const ch = chaptersById[cid];
+      if (ch && !seenChapterIds.has(cid)) {
+        seenChapterIds.add(cid);
+        loadedChapters.push(ch);
+      }
+    }
+    if (activeDetail && !seenChapterIds.has(activeDetail.thread.thread_id)) {
+      loadedChapters.push(activeDetail);
+    }
+
+    const resolvedInVisible = new Set<string>();
+    const byId = new Map<string, EscalationView>();
+    for (const ch of loadedChapters) {
+      for (const esc of ch.escalations ?? []) {
+        if (esc.status !== "awaiting_user") {
+          resolvedInVisible.add(esc.escalation_id);
+        } else if (esc.scope === "user_inbox") {
+          byId.set(esc.escalation_id, esc);
+        }
+      }
+    }
+    let filteredFromSnapshot = 0;
+    for (const esc of pendingEscalations) {
+      if (resolvedInVisible.has(esc.escalation_id)) {
+        filteredFromSnapshot += 1;
+        continue;
+      }
+      if (esc.scope === "user_inbox" && esc.status === "awaiting_user" && !byId.has(esc.escalation_id)) {
+        byId.set(esc.escalation_id, esc);
+      }
+    }
+
+    const currentList: EscalationView[] = [];
+    const visibleOtherList: EscalationView[] = [];
+    const otherList: EscalationView[] = [];
+    for (const esc of byId.values()) {
+      if (targetThreadId && esc.zeus_thread_id === targetThreadId) {
+        currentList.push(esc);
+      } else if (esc.zeus_thread_id && visibleThreadIds.has(esc.zeus_thread_id)) {
+        visibleOtherList.push(esc);
+      } else {
+        otherList.push(esc);
+      }
+    }
+    const ordered = [...currentList, ...visibleOtherList, ...otherList];
+    const adjustedSnapshotCount = Math.max(0, pendingCount - filteredFromSnapshot);
+    const syncedCount =
+      ordered.length === 0 && filteredFromSnapshot > 0
+        ? 0
+        : Math.max(ordered.length, adjustedSnapshotCount);
+    return { dockPendingEscalations: ordered, effectivePendingCount: syncedCount };
+  }, [
+    activeDetail,
+    chaptersById,
+    pendingCount,
+    pendingEscalations,
+    targetThreadId,
+    visibleChapterIds,
+    visibleThreadIds,
+  ]);
+
+  const currentThreadPendingCount = useMemo(
+    () =>
+      dockPendingEscalations.filter(
+        (esc) => targetThreadId && esc.zeus_thread_id === targetThreadId,
+      ).length,
+    [dockPendingEscalations, targetThreadId],
+  );
+
+  const dockExpanded =
+    dockExpandedOverride !== null ? dockExpandedOverride : currentThreadPendingCount > 0;
+
+  const activeDockEscalation = useMemo(() => {
+    if (dockPendingEscalations.length === 0) return null;
+    if (activeDockEscalationId) {
+      const found = dockPendingEscalations.find(
+        (esc) => esc.escalation_id === activeDockEscalationId,
+      );
+      if (found) return found;
+    }
+    return dockPendingEscalations[0] ?? null;
+  }, [activeDockEscalationId, dockPendingEscalations]);
+
+  useEffect(() => {
+    setDockExpandedOverride(null);
+    setActiveDockEscalationId(null);
+    prevCurrentThreadPendingRef.current = 0;
+  }, [targetThreadId]);
+
+  useEffect(() => {
+    if (currentThreadPendingCount > 0 && prevCurrentThreadPendingRef.current === 0) {
+      setDockExpandedOverride(null);
+    }
+    prevCurrentThreadPendingRef.current = currentThreadPendingCount;
+  }, [currentThreadPendingCount]);
+
+  useEffect(() => {
+    return () => {
+      if (dockHighlightTimerRef.current !== null) {
+        window.clearTimeout(dockHighlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const focusEscalationDock = useCallback(
+    (escalationId?: string) => {
+      if (activeMode !== "zeus") {
+        onNavigate({ kind: "zeus", threadId: targetThreadId ?? undefined });
+      }
+      if (escalationId) {
+        setActiveDockEscalationId(escalationId);
+      }
+      setDockExpandedOverride(true);
+      setDockHighlighted(true);
+      if (dockHighlightTimerRef.current !== null) {
+        window.clearTimeout(dockHighlightTimerRef.current);
+      }
+      dockHighlightTimerRef.current = window.setTimeout(() => {
+        dockHighlightTimerRef.current = null;
+        setDockHighlighted(false);
+      }, 1400);
+      window.requestAnimationFrame(() => {
+        dockContainerRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    },
+    [activeMode, onNavigate, targetThreadId],
+  );
 
   function handleSelectChapter(th: ZeusThreadSummary) {
     if (th.thread_id === headThreadId) {
@@ -999,22 +2337,345 @@ export function ZeusShell({
     !isFocusedHistorical &&
     Boolean(targetThreadId) &&
     (activeDetail?.messages.length ?? 0) > 0;
+  const canExportMarkdown =
+    activeMode === "zeus" &&
+    Boolean(activeDetail) &&
+    (activeDetail?.messages.length ?? 0) > 0;
+  const handleExportMarkdown = useCallback(() => {
+    if (!activeDetail || activeDetail.messages.length === 0) return;
+    downloadChapterMarkdown({
+      thread_id: activeDetail.thread.thread_id,
+      title: chapterDisplayTitle(activeDetail, t("对话片段")),
+      created_at: activeDetail.thread.created_at,
+      updated_at: activeDetail.thread.updated_at,
+      messages: activeDetail.messages,
+    });
+  }, [activeDetail, t]);
   const isEmptyState =
     activeMode === "zeus" && !detailLoading && totalRenderedItems === 0 && !isTurnRunning;
 
+  useEffect(() => {
+    const onGlobalKeyDown = (event: KeyboardEvent) => {
+      if (isCommandPaletteTrigger(event)) {
+        event.preventDefault();
+        setShortcutsOpen(false);
+        setCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+      if (!commandPaletteOpen && isShortcutsHelpTrigger(event, event.target as HTMLElement | null)) {
+        event.preventDefault();
+        setShortcutsOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown, true);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown, true);
+  }, [commandPaletteOpen]);
+
+  const handleClearComposer = useCallback(() => {
+    setDraft("");
+    setPastedTexts([]);
+    clearComposerAttachments();
+    clearComposerDraft(draftStorageKey);
+    historyCursorRef.current = null;
+    setSlashDismissedQuery(null);
+    setSlashActiveIndex(0);
+    if (activeMode !== "zeus") {
+      onNavigate({ kind: "zeus" });
+    }
+    window.setTimeout(() => composerRef.current?.focus(), 0);
+  }, [activeMode, clearComposerAttachments, draftStorageKey, onNavigate]);
+
+  const modKeyLabel = isMac ? "⌘" : "Ctrl";
+  const paletteHandlersRef = useRef({
+    applySlashCommand,
+    handleHandoffChapter,
+    handleSelectChapter,
+  });
+  paletteHandlersRef.current = {
+    applySlashCommand,
+    handleHandoffChapter,
+    handleSelectChapter,
+  };
+
+  const commandPaletteCommands = useMemo<CommandPaletteAction[]>(() => {
+    const items: CommandPaletteAction[] = [
+      {
+        id: "nav-zeus",
+        category: "navigation",
+        title: t("Zeus · 主控对话"),
+        subtitle: t("返回连续主控对话工作面"),
+        keywords: ["zeus", "home", "chat", "主控", "对话", "首页"],
+        active: activeMode === "zeus",
+        icon: <MessageSquare className="size-3.5" />,
+        onSelect: () => {
+          onNavigate({ kind: "zeus" });
+          window.setTimeout(() => composerRef.current?.focus(), 0);
+        },
+      },
+      {
+        id: "nav-nyx",
+        category: "navigation",
+        title: t("记忆与上下文 (Nyx Context)"),
+        subtitle: t("查看与编辑跨项目记忆便签、用户偏好与经验规则"),
+        keywords: ["nyx", "context", "memory", "notes", "记忆", "上下文", "便签"],
+        active: activeMode === "context",
+        icon: <StickyNote className="size-3.5" />,
+        onSelect: () => onOpenNyx(),
+      },
+      {
+        id: "nav-runs",
+        category: "navigation",
+        title: t("全部运行 (Runs)"),
+        subtitle: t("查看并追踪全部工作流与代理运行记录"),
+        keywords: ["runs", "ariadne", "tasks", "pipeline", "运行", "任务", "全部运行"],
+        icon: <Layers className="size-3.5" />,
+        onSelect: () => onNavigate({ kind: "runs" }),
+      },
+      {
+        id: "nav-settings",
+        category: "navigation",
+        title: t("工作台设置 (Settings)"),
+        subtitle: t("配置默认模型、发送快捷键与外观主题"),
+        keywords: ["settings", "preferences", "model", "config", "设置", "偏好", "模型"],
+        active: activeMode === "settings",
+        icon: <Settings className="size-3.5" />,
+        onSelect: () => onNavigate({ kind: "settings" }),
+      },
+      {
+        id: "action-toggle-theme",
+        category: "actions",
+        title: theme === "dark" ? t("切换到浅色主题") : t("切换到深色主题"),
+        subtitle:
+          theme === "dark"
+            ? t("当前为曜石深色，切换为暖石浅色外观")
+            : t("当前为暖石浅色，切换为曜石深色外观"),
+        keywords: ["theme", "dark", "light", "appearance", "主题", "深色", "浅色", "亮色", "暗色"],
+        icon: theme === "dark" ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />,
+        onSelect: () => onToggleTheme(),
+      },
+      {
+        id: "action-toggle-locale",
+        category: "actions",
+        title: locale === "zh" ? t("切换为英文界面") : t("切换为简体中文"),
+        subtitle: locale === "zh" ? "Switch UI language to English" : "切换工作台界面语言为简体中文",
+        keywords: ["language", "locale", "english", "chinese", "en", "zh", "语言", "中英文", "英文", "中文"],
+        badge: locale === "zh" ? "ZH → EN" : "EN → ZH",
+        icon: <Languages className="size-3.5" />,
+        onSelect: () => toggleLocale(),
+      },
+      {
+        id: "action-new-conversation",
+        category: "actions",
+        title: canHandoff ? t("新建对话（阶段交接）") : t("新建对话"),
+        subtitle: canHandoff
+          ? t("保存当前阶段交接摘要并开启全新对话章节")
+          : t("回到 Zeus 主控对话并聚焦输入框"),
+        keywords: ["new", "handoff", "conversation", "chapter", "新建", "对话", "交接", "新章节"],
+        disabled: canHandoff && (handingOff || isThreadBusyForHandoff),
+        icon: <Sparkles className="size-3.5" />,
+        onSelect: () => {
+          if (canHandoff && !handingOff && !isThreadBusyForHandoff) {
+            void paletteHandlersRef.current.handleHandoffChapter();
+          } else {
+            onNavigate({ kind: "zeus" });
+            window.setTimeout(() => composerRef.current?.focus(), 0);
+          }
+        },
+      },
+      {
+        id: "action-clear-composer",
+        category: "actions",
+        title: t("清空当前输入"),
+        subtitle: t("清除草稿文本、折叠粘贴胶囊与待发图片附件"),
+        keywords: ["clear", "reset", "draft", "composer", "清空", "输入", "草稿"],
+        disabled:
+          draft.length === 0 &&
+          pastedTexts.length === 0 &&
+          composerAttachments.length === 0,
+        icon: <Eraser className="size-3.5" />,
+        onSelect: handleClearComposer,
+      },
+      {
+        id: "action-shortcuts",
+        category: "actions",
+        title: t("打开快捷键速查表"),
+        subtitle: t("查看当前全部已生效的键盘快捷键与发送键设置"),
+        keywords: ["shortcuts", "keyboard", "keys", "help", "hotkeys", "快捷键", "帮助", "速查"],
+        shortcut: ["?"],
+        icon: <Keyboard className="size-3.5" />,
+        onSelect: () => setShortcutsOpen(true),
+      },
+    ];
+
+    for (const proj of projects) {
+      items.push({
+        id: `project-${proj.slug}`,
+        category: "projects",
+        title: proj.name,
+        subtitle: proj.is_archived
+          ? t("已归档 · 打开项目运行记录 (@{slug})", { slug: proj.slug })
+          : t("切换至项目上下文抽屉 (@{slug})", { slug: proj.slug }),
+        keywords: [proj.slug, proj.name, "project", "项目", proj.is_archived ? "archived" : "active"],
+        badge: proj.is_archived ? t("已归档") : `@${proj.slug}`,
+        active: !proj.is_archived && projectRailSlug === proj.slug && activeMode === "zeus",
+        icon: <FolderGit2 className="size-3.5" />,
+        onSelect: () => {
+          if (proj.is_archived) {
+            onNavigate({ kind: "runs", projectSlug: proj.slug });
+          } else {
+            if (activeMode !== "zeus") onNavigate({ kind: "zeus" });
+            openProjectRail(proj.slug, { autoPulled: false });
+          }
+        },
+      });
+    }
+
+    for (const th of threads) {
+      const isSelected =
+        activeMode === "zeus" &&
+        (isFocusedHistorical ? th.thread_id === threadId : th.thread_id === headThreadId);
+      items.push({
+        id: `chapter-${th.thread_id}`,
+        category: "chapters",
+        title: th.title,
+        subtitle: formatChapterDate(th.updated_at),
+        keywords: [th.title, th.thread_id, "chapter", "thread", "history", "章节", "历史"],
+        active: isSelected,
+        icon: <History className="size-3.5" />,
+        onSelect: () => paletteHandlersRef.current.handleSelectChapter(th),
+      });
+    }
+
+    for (const entry of SLASH_COMMANDS) {
+      items.push({
+        id: `slash-${entry.id}`,
+        category: "slash",
+        title: entry.argsHintKey
+          ? `${entry.command} ${t(entry.argsHintKey)}`
+          : entry.command,
+        subtitle: t(entry.descriptionKey),
+        keywords: [entry.command, entry.id, "slash", "command", "斜杠", "命令"],
+        badge: entry.kind === "template" ? t("快捷模板") : t("命令"),
+        icon: <Terminal className="size-3.5" />,
+        onSelect: () => {
+          if (entry.id === "context") {
+            onOpenNyx();
+            return;
+          }
+          if (entry.id === "runs") {
+            onNavigate({ kind: "runs" });
+            return;
+          }
+          if (entry.id === "settings") {
+            onNavigate({ kind: "settings" });
+            return;
+          }
+          if (activeMode !== "zeus") {
+            onNavigate({ kind: "zeus" });
+          }
+          paletteHandlersRef.current.applySlashCommand(entry, "complete");
+        },
+      });
+    }
+
+    return items;
+  }, [
+    activeMode,
+    canHandoff,
+    composerAttachments.length,
+    draft.length,
+    handleClearComposer,
+    handingOff,
+    headThreadId,
+    isFocusedHistorical,
+    isThreadBusyForHandoff,
+    locale,
+    onNavigate,
+    onOpenNyx,
+    onToggleTheme,
+    openProjectRail,
+    pastedTexts.length,
+    projectRailSlug,
+    projects,
+    t,
+    theme,
+    threadId,
+    threads,
+    toggleLocale,
+  ]);
+
+  const shortcutKbdLabel =
+    sendShortcut === "enter" ? "↵" : isMac ? "⌘↵" : "Ctrl↵";
+  const sendShortcutTitle =
+    sendShortcut === "enter"
+      ? t("Enter 发送（Shift+Enter 换行）")
+      : isMac
+        ? t("⌘+Enter 发送（Enter 换行）")
+        : t("Ctrl+Enter 发送（Enter 换行）");
+  const composerPlaceholder = isActiveTurnRunning
+    ? activeTurn?.supports_steer
+      ? t("Zeus 运行中：直接补充信息将即时注入当前回合，或点击排队等待本轮结束…")
+      : t("Zeus 运行中：提交将安全中断当前回合后立即续跑，或点击排队等待本轮结束…")
+    : t("对 Zeus 下达意图、@项目 委派，或 /recall 检索记忆…");
+
   const composerBox = (
-    <div
-      id="zeus-composer"
-      className={cn(
-        "relative w-full min-w-0 max-w-[var(--chat-content-max-width)] overflow-hidden rounded-2xl border border-input bg-card shadow-composer transition-colors focus-within:border-ring/70 focus-within:ring-2 focus-within:ring-ring/15",
+    <div className="relative w-full min-w-0 max-w-[var(--chat-content-max-width)]">
+      {slashSuggestions.length > 0 && (
+        <div
+          id="zeus-slash-menu"
+          role="listbox"
+          aria-label={t("斜杠命令")}
+          className="absolute bottom-full left-3 z-30 mb-2 flex w-96 max-w-[calc(100%-1.5rem)] flex-col gap-0.5 rounded-xl border border-border bg-popover p-1 shadow-popover"
+        >
+          {slashSuggestions.map((entry, idx) => {
+            const isSelected = idx === safeSlashIndex;
+            return (
+              <button
+                key={entry.id}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                data-slash-command={entry.command}
+                onMouseEnter={() => setSlashActiveIndex(idx)}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  applySlashCommand(entry, "execute");
+                }}
+                className={cn(
+                  "flex cursor-pointer items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
+                  isSelected
+                    ? "bg-accent text-accent-foreground"
+                    : "text-popover-foreground hover:bg-accent/70",
+                )}
+              >
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono font-semibold">{entry.command}</span>
+                    {entry.argsHintKey && (
+                      <span className="font-mono text-3xs text-muted-foreground">
+                        {t(entry.argsHintKey)}
+                      </span>
+                    )}
+                  </div>
+                  <span className="truncate text-3xs text-muted-foreground">
+                    {t(entry.descriptionKey)}
+                  </span>
+                </div>
+                <span className="shrink-0 rounded-md border border-border/70 bg-secondary/70 px-1.5 py-0.5 text-3xs text-muted-foreground">
+                  {entry.kind === "template" ? t("快捷模板") : t("命令")}
+                </span>
+              </button>
+            );
+          })}
+        </div>
       )}
-    >
+
       {mentionSuggestions.length > 0 && (
         <div
           id="zeus-mention-menu"
           role="listbox"
           aria-label={t("项目")}
-          className="absolute bottom-full left-3 z-20 mb-2 flex w-64 flex-col gap-0.5 rounded-xl border border-border bg-popover p-1 shadow-popover"
+          className="absolute bottom-full left-3 z-30 mb-2 flex w-64 flex-col gap-0.5 rounded-xl border border-border bg-popover p-1 shadow-popover"
         >
           {mentionSuggestions.map((proj) => (
             <button
@@ -1031,52 +2692,465 @@ export function ZeusShell({
         </div>
       )}
 
+      <div
+        id="zeus-composer"
+        data-dragging={isDraggingImages ? "true" : undefined}
+        onPaste={handleComposerPaste}
+        onDragEnter={handleComposerDragEnter}
+        onDragOver={handleComposerDragOver}
+        onDragLeave={handleComposerDragLeave}
+        onDrop={handleComposerDrop}
+        className={cn(
+          "relative w-full min-w-0 overflow-hidden rounded-2xl border border-input bg-card shadow-composer transition-colors focus-within:border-ring/70 focus-within:ring-2 focus-within:ring-ring/15",
+          isDraggingImages && "border-primary bg-primary/[0.04] ring-2 ring-primary/30",
+        )}
+      >
+      <input
+        ref={fileInputRef}
+        id="zeus-composer-file-input"
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const selected = Array.from(e.currentTarget.files ?? []);
+          if (selected.length > 0) {
+            enqueueImageFiles(selected);
+          }
+          e.currentTarget.value = "";
+        }}
+      />
+
+      {isDraggingImages && (
+        <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center rounded-2xl bg-background/75 backdrop-blur-[1px]">
+          <div className="inline-flex items-center gap-2 rounded-full border border-primary/40 bg-card px-3.5 py-1.5 text-xs font-medium text-primary shadow-sm">
+            <ImagePlus className="size-3.5" />
+            <span>{t("松开鼠标以添加图片")}</span>
+          </div>
+        </div>
+      )}
+
+      {(composerAttachments.length > 0 ||
+        pastedTexts.length > 0 ||
+        attachmentNotice ||
+        unicodeNotice) && (
+        <div
+          id="zeus-composer-attachments"
+          className="flex flex-col gap-2 border-b border-border/50 px-3 pt-2.5 pb-2"
+        >
+          {composerAttachments.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              {composerAttachments.map((item) => {
+                const isReady = item.status === "ready" && Boolean(item.attachment);
+                const isError = item.status === "error";
+                const isUploading = item.status === "uploading";
+                return (
+                  <div
+                    key={item.localId}
+                    data-composer-attachment={item.attachment?.attachment_id ?? item.localId}
+                    data-attachment-status={item.status}
+                    title={isError ? `${item.name} — ${item.error ?? t("上传图片失败")}` : item.name}
+                    className={cn(
+                      "group relative flex size-14 shrink-0 items-center justify-center overflow-hidden rounded-xl border bg-secondary/50 transition-colors",
+                      isError
+                        ? "border-error/70 ring-1 ring-error/30"
+                        : "border-border/80 hover:border-ring/60",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      disabled={!isReady}
+                      aria-label={`${t("查看图片")}: ${item.name}`}
+                      onClick={() => {
+                        if (item.attachment) {
+                          setLightboxAttachment({
+                            url: item.attachment.url,
+                            name: item.attachment.name,
+                            mimeType: item.attachment.mime_type,
+                            sizeBytes: item.attachment.size_bytes,
+                          });
+                        }
+                      }}
+                      className={cn(
+                        "h-full w-full overflow-hidden p-0 focus:outline-none",
+                        isReady ? "cursor-zoom-in" : "cursor-default",
+                      )}
+                    >
+                      <img
+                        src={item.attachment?.url ?? item.previewUrl}
+                        alt={item.name}
+                        className={cn(
+                          "h-full w-full object-cover transition-opacity",
+                          isUploading && "opacity-55",
+                          isError && "opacity-45",
+                        )}
+                      />
+                    </button>
+
+                    {isUploading && (
+                      <div
+                        className="pointer-events-none absolute inset-0 flex items-center justify-center bg-background/45"
+                        aria-label={t("正在上传图片…")}
+                      >
+                        <Loader2 className="size-4 animate-spin text-foreground" />
+                      </div>
+                    )}
+
+                    {isError && (
+                      <div className="absolute inset-0 flex items-center justify-center bg-background/60">
+                        <button
+                          type="button"
+                          data-retry-attachment={item.localId}
+                          title={item.error ? `${t("重新上传")} (${item.error})` : t("重新上传")}
+                          aria-label={t("重新上传")}
+                          onClick={() => retryComposerAttachment(item.localId)}
+                          className="inline-flex size-7 cursor-pointer items-center justify-center rounded-full border border-error/50 bg-card text-error shadow-xs transition-colors hover:bg-error-surface"
+                        >
+                          <RefreshCw className="size-3.5" />
+                        </button>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      data-remove-attachment={item.localId}
+                      aria-label={t("移除图片")}
+                      title={t("移除图片")}
+                      onClick={() => removeComposerAttachment(item.localId)}
+                      className="absolute top-0.5 right-0.5 inline-flex size-4.5 cursor-pointer items-center justify-center rounded-full bg-background/85 text-foreground shadow-xs ring-1 ring-border/70 transition-colors hover:bg-destructive hover:text-destructive-foreground"
+                    >
+                      <X className="size-2.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {pastedTexts.length > 0 && (
+            <div
+              id="zeus-composer-pasted-texts"
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              {pastedTexts.map((item) => (
+                <div
+                  key={item.id}
+                  data-pasted-text-capsule={item.id}
+                  data-pasted-text-name={item.name}
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-border/80 bg-secondary/60 px-2.5 py-1 text-2xs text-foreground transition-colors hover:border-ring/60"
+                >
+                  <button
+                    type="button"
+                    data-preview-pasted-text={item.id}
+                    onClick={() => {
+                      setPreviewCopied(false);
+                      setPreviewPastedText(item);
+                    }}
+                    title={t("查看粘贴文本")}
+                    className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 text-left focus:outline-none"
+                  >
+                    <FileText className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                    <span className="truncate font-mono font-medium">{item.name}</span>
+                    <span className="shrink-0 font-mono text-3xs text-muted-foreground">
+                      {formatPastedByteSize(item.byteSize)} ·{" "}
+                      {t("{chars} 字符 · {lines} 行", {
+                        chars: item.charCount.toLocaleString(),
+                        lines: item.lineCount.toLocaleString(),
+                      })}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-remove-pasted-text={item.id}
+                    aria-label={`${t("移除粘贴文本")}: ${item.name}`}
+                    title={t("移除粘贴文本")}
+                    onClick={() => removePastedText(item.id)}
+                    className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-destructive hover:text-destructive-foreground active:scale-[0.95]"
+                  >
+                    <X className="size-2.5" aria-hidden="true" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {unicodeNotice && (
+            <div
+              id="zeus-composer-unicode-notice"
+              data-notice-kind="unicode"
+              role="status"
+              className="flex items-center justify-between gap-2 rounded-lg border border-warning/35 bg-warning-surface px-2.5 py-1 text-2xs text-warning-foreground"
+            >
+              <div className="flex min-w-0 items-center gap-1.5">
+                <ShieldAlert className="size-3 shrink-0" aria-hidden="true" />
+                <span className="truncate">{unicodeNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUnicodeNotice(null)}
+                aria-label={t("关闭提示")}
+                className="shrink-0 cursor-pointer rounded p-0.5 hover:bg-background/30"
+              >
+                <X className="size-3" />
+              </button>
+            </div>
+          )}
+
+          {attachmentNotice && (
+            <div
+              id="zeus-composer-attachment-notice"
+              role="status"
+              className="flex items-center justify-between gap-2 rounded-lg border border-error/30 bg-error-surface/80 px-2.5 py-1 text-2xs text-error-foreground"
+            >
+              <div className="flex min-w-0 items-center gap-1.5">
+                <AlertCircle className="size-3 shrink-0" />
+                <span className="truncate">{attachmentNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAttachmentNotice(null)}
+                aria-label={t("关闭预览")}
+                className="shrink-0 cursor-pointer rounded p-0.5 hover:bg-background/30"
+              >
+                <X className="size-3" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       <textarea
         ref={composerRef}
         id="zeus-composer-input"
         className="block max-h-44 min-h-[60px] w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-sm leading-relaxed text-foreground outline-none placeholder:text-muted-foreground"
         rows={isEmptyState ? 3 : 2}
-        placeholder={t("对 Zeus 下达意图、@项目 委派，或 /recall 检索记忆…")}
+        placeholder={composerPlaceholder}
         value={draft}
-        onChange={(e) => setDraft(e.currentTarget.value)}
+        onCompositionStart={() => setIsComposing(true)}
+        onCompositionEnd={() => setIsComposing(false)}
+        onChange={(e) => {
+          const nextValue = e.currentTarget.value;
+          historyCursorRef.current = null;
+          setSlashDismissedQuery(null);
+          draftRef.current = nextValue;
+          setDraft(nextValue);
+        }}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && (e.metaKey || e.ctrlKey || !e.shiftKey)) {
-            if (mentionSuggestions.length > 0 && !e.metaKey && !e.ctrlKey) {
+          if (e.nativeEvent.isComposing || isComposing || e.keyCode === 229) return;
+
+          if (slashSuggestions.length > 0) {
+            if (e.key === "ArrowDown" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+              e.preventDefault();
+              setSlashActiveIndex((idx) => (idx + 1) % slashSuggestions.length);
+              return;
+            }
+            if (e.key === "ArrowUp" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+              e.preventDefault();
+              setSlashActiveIndex(
+                (idx) => (idx - 1 + slashSuggestions.length) % slashSuggestions.length,
+              );
+              return;
+            }
+            if (
+              (e.key === "Tab" || e.key === "Enter") &&
+              !e.shiftKey &&
+              !e.metaKey &&
+              !e.ctrlKey &&
+              !e.altKey
+            ) {
+              e.preventDefault();
+              applySlashCommand(
+                slashSuggestions[safeSlashIndex],
+                e.key === "Tab" ? "complete" : "execute",
+              );
+              return;
+            }
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setSlashDismissedQuery(slashQuery);
+              return;
+            }
+          }
+
+          if (
+            (e.key === "ArrowUp" || e.key === "ArrowDown") &&
+            e.shiftKey &&
+            !e.metaKey &&
+            !e.ctrlKey &&
+            !e.altKey
+          ) {
+            if (navigateTimelineMessages(e.key === "ArrowUp" ? "prev" : "next")) {
+              e.preventDefault();
+            }
+            return;
+          }
+
+          if (
+            e.key === "ArrowUp" &&
+            !e.shiftKey &&
+            !e.metaKey &&
+            !e.ctrlKey &&
+            !e.altKey
+          ) {
+            if (sentUserHistory.length === 0) return;
+            const el = e.currentTarget;
+            if (el.selectionStart !== el.selectionEnd) return;
+            if (el.value.length > 0 && !isCaretOnFirstLine(el)) return;
+            if (historyCursorRef.current === 0) return;
+            e.preventDefault();
+            if (historyCursorRef.current === null) {
+              draftBeforeHistoryRef.current = draft;
+              historyCursorRef.current = sentUserHistory.length - 1;
+            } else {
+              historyCursorRef.current -= 1;
+            }
+            setDraft(sentUserHistory[historyCursorRef.current]);
+            return;
+          }
+
+          if (
+            e.key === "ArrowDown" &&
+            !e.shiftKey &&
+            !e.metaKey &&
+            !e.ctrlKey &&
+            !e.altKey
+          ) {
+            if (historyCursorRef.current === null) return;
+            const el = e.currentTarget;
+            if (el.selectionStart !== el.selectionEnd) return;
+            if (el.value.length > 0 && !isCaretOnLastLine(el)) return;
+            e.preventDefault();
+            if (historyCursorRef.current < sentUserHistory.length - 1) {
+              historyCursorRef.current += 1;
+              setDraft(sentUserHistory[historyCursorRef.current]);
+            } else {
+              historyCursorRef.current = null;
+              setDraft(draftBeforeHistoryRef.current);
+            }
+            return;
+          }
+
+          if (e.key === "Escape") {
+            if (historyCursorRef.current !== null) {
+              e.preventDefault();
+              historyCursorRef.current = null;
+              setDraft(draftBeforeHistoryRef.current);
+            }
+            return;
+          }
+
+          if (e.key === "Enter") {
+            if (
+              mentionSuggestions.length > 0 &&
+              !e.metaKey &&
+              !e.ctrlKey &&
+              !e.altKey &&
+              !e.shiftKey
+            ) {
               e.preventDefault();
               insertProjectMention(mentionSuggestions[0].slug);
               return;
             }
-            if (e.metaKey || e.ctrlKey) {
+            if (e.altKey && isActiveTurnRunning && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
               e.preventDefault();
-              void submitMessage(draft);
+              void submitMessage(draft, "queue");
+              return;
+            }
+            const shouldSubmit =
+              sendShortcut === "enter"
+                ? !e.shiftKey && !e.altKey
+                : (e.metaKey || e.ctrlKey) && !e.altKey;
+            if (shouldSubmit) {
+              e.preventDefault();
+              void submitMessage(draft, isActiveTurnRunning ? "steer" : "send");
             }
           }
         }}
       />
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <ModelSwitcherPopover onOpenSettings={() => onNavigate({ kind: "settings" })} />
-          <span className="hidden font-mono text-2xs text-muted-foreground/80 sm:inline">
-            @project · /recall
+          <button
+            type="button"
+            id="zeus-composer-attach-btn"
+            title={t("附加图片（或直接 Ctrl+V 粘贴截图）")}
+            aria-label={t("附加图片（或直接 Ctrl+V 粘贴截图）")}
+            disabled={composerAttachments.length >= MAX_COMPOSER_ATTACHMENTS}
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border border-transparent text-muted-foreground transition-colors hover:border-border/70 hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <ImagePlus className="size-3.5" />
+          </button>
+          <span className="hidden font-mono text-2xs text-muted-foreground/75 md:inline">
+            @project · /recall · Ctrl+V
           </span>
         </div>
 
-        <Button
-          type="button"
-          id="zeus-composer-send"
-          variant="default"
-          size="sm"
-          disabled={isTurnRunning || !draft.trim()}
-          onClick={() => void submitMessage(draft)}
-          className="gap-1.5"
-        >
-          <ArrowUp className="size-3.5" />
-          <span>{t("发送")}</span>
-          <Kbd className="border-primary-foreground/25 bg-primary-foreground/15 text-primary-foreground">
-            ⌘↵
-          </Kbd>
-        </Button>
+        <div className="flex items-center gap-1.5">
+          {isActiveTurnRunning && (
+            <>
+              <Button
+                type="button"
+                id="zeus-composer-stop"
+                variant="outline"
+                size="sm"
+                title={t("中断当前正在运行的回合")}
+                disabled={cancelling || Boolean(activeTurn?.cancel_requested)}
+                onClick={() => void handleCancelTurn()}
+                className="gap-1.5 text-muted-foreground hover:text-foreground"
+              >
+                <Square className="size-3 fill-current" />
+                <span>
+                  {cancelling || activeTurn?.cancel_requested ? t("停止中…") : t("停止")}
+                </span>
+              </Button>
+              <Button
+                type="button"
+                id="zeus-composer-queue"
+                variant="outline"
+                size="sm"
+                title={t("等待本轮结束后自动发送（Alt+Enter）")}
+                disabled={!canSubmitComposer}
+                onClick={() => void submitMessage(draft, "queue")}
+                className="gap-1.5"
+              >
+                <Clock className="size-3.5" />
+                <span>{t("排队")}</span>
+              </Button>
+            </>
+          )}
+
+          <Button
+            type="button"
+            id="zeus-composer-send"
+            variant="default"
+            size="sm"
+            title={
+              isActiveTurnRunning
+                ? activeTurn?.supports_steer
+                  ? t("原生即时注入当前回合")
+                  : t("安全中断当前回合后立即续跑")
+                : sendShortcutTitle
+            }
+            disabled={!canSubmitComposer}
+            onClick={() => void submitMessage(draft, isActiveTurnRunning ? "steer" : "send")}
+            className="gap-1.5"
+          >
+            <ArrowUp className="size-3.5" />
+            <span>
+              {isActiveTurnRunning
+                ? activeTurn?.supports_steer
+                  ? t("插话")
+                  : t("中断续发")
+                : t("发送")}
+            </span>
+            <Kbd className="border-primary-foreground/25 bg-primary-foreground/15 text-primary-foreground">
+              {shortcutKbdLabel}
+            </Kbd>
+          </Button>
+        </div>
+      </div>
       </div>
     </div>
   );
@@ -1178,26 +3252,29 @@ export function ZeusShell({
               <button
                 type="button"
                 id="zeus-nav-inbox"
-                data-pending={pendingCount > 0 ? "true" : "false"}
+                data-pending={effectivePendingCount > 0 ? "true" : "false"}
                 className={cn(
                   "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
-                  pendingCount > 0
+                  effectivePendingCount > 0
                     ? "bg-warning-surface font-medium text-warning-foreground hover:opacity-90"
                     : "text-sidebar-foreground hover:bg-sidebar-row-hover",
                 )}
                 onClick={() => {
                   dismissPeekOnSelect();
-                  if (activeMode !== "zeus") onNavigate({ kind: "zeus" });
-                  setPeekOpen((prev) => !prev);
+                  if (dockPendingEscalations.length > 0) {
+                    focusEscalationDock();
+                  } else if (activeMode !== "zeus") {
+                    onNavigate({ kind: "zeus" });
+                  }
                 }}
               >
                 <span className="inline-flex items-center gap-2">
                   <Inbox className="size-3.5 shrink-0 text-primary/85" />
                   <span>{t("待我拍板")}</span>
                 </span>
-                {pendingCount > 0 && (
+                {effectivePendingCount > 0 && (
                   <UiBadge size="sm" variant="warning">
-                    {pendingCount}
+                    {effectivePendingCount}
                   </UiBadge>
                 )}
               </button>
@@ -1222,7 +3299,6 @@ export function ZeusShell({
                   <StickyNote className="size-3.5 shrink-0 text-primary" />
                   <span className="truncate">{t("记忆与上下文")}</span>
                 </span>
-                <Kbd>⌘K</Kbd>
               </button>
 
               {/* 4. All Runs / L2 Ariadne */}
@@ -1248,68 +3324,24 @@ export function ZeusShell({
             </nav>
 
             {/* Projects */}
-            <section className="flex flex-col gap-1">
-              <div className="px-2.5 text-3xs font-semibold uppercase tracking-wider text-sidebar-muted-foreground">
-                {t("项目")}
-              </div>
-              {projects.length === 0 ? (
-                <p className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">
-                  {t("暂无注册项目")}
-                </p>
-              ) : (
-                <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
-                  {projects.map((proj) => (
-                    <li
-                      key={proj.project_id}
-                      className="group flex items-center gap-1 rounded-lg transition-colors hover:bg-sidebar-row-hover"
-                    >
-                      <button
-                        type="button"
-                        data-project-slug={proj.slug}
-                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left text-xs text-sidebar-foreground"
-                        onClick={() => {
-                          dismissPeekOnSelect();
-                          insertProjectMention(proj.slug);
-                        }}
-                        title={`@${proj.slug}`}
-                      >
-                        <StatusDot tone={projectTone(proj)} />
-                        <FolderGit2 className="size-3.5 shrink-0 text-primary/80" />
-                        <span className="truncate font-medium">{proj.name}</span>
-                        {(proj.message_count ?? 0) > 0 && (
-                          <span className="ml-auto shrink-0 font-mono text-3xs text-sidebar-muted-foreground">
-                            {Math.ceil((proj.message_count ?? 0) / 2)}
-                          </span>
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        data-open-project-rail={proj.slug}
-                        className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground opacity-60 transition-opacity hover:bg-sidebar-row-selected hover:text-sidebar-foreground group-hover:opacity-100"
-                        title={t("打开同项目历史问答")}
-                        aria-label={`${proj.name} ${t("打开同项目历史问答")}`}
-                        onClick={() => {
-                          dismissPeekOnSelect();
-                          if (activeMode !== "zeus") onNavigate({ kind: "zeus" });
-                          openProjectRail(proj.slug, { autoPulled: false });
-                        }}
-                      >
-                        <PanelRightOpen className="size-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        className="mr-1 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground opacity-60 transition-opacity hover:bg-sidebar-row-selected hover:text-sidebar-foreground group-hover:opacity-100"
-                        title={t("查看项目运行")}
-                        aria-label={`${proj.name} ${t("查看项目运行")}`}
-                        onClick={() => onNavigate({ kind: "runs", projectSlug: proj.slug })}
-                      >
-                        <ArrowUpRight className="size-3.5" />
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
+            <ProjectSidebarSection
+              projects={projects}
+              onMentionProject={(slug) => {
+                dismissPeekOnSelect();
+                insertProjectMention(slug);
+              }}
+              onOpenProjectRail={(slug) => {
+                dismissPeekOnSelect();
+                if (activeMode !== "zeus") onNavigate({ kind: "zeus" });
+                openProjectRail(slug, { autoPulled: false });
+              }}
+              onOpenProjectRuns={(slug) => {
+                dismissPeekOnSelect();
+                onNavigate({ kind: "runs", projectSlug: slug });
+              }}
+              onProjectUpdated={mergeProjectIntoSnapshot}
+              onInteractionActiveChange={handleProjectInteractionActiveChange}
+            />
 
             {/* Collapsible Auto-Titled Chapter Archive */}
             <section className="flex flex-col gap-1">
@@ -1492,121 +3524,51 @@ export function ZeusShell({
 
                 <Separator orientation="vertical" className="mx-1 hidden sm:block" />
 
-                {/* Live Attention Capsule & Peek Popover */}
-                <Popover open={peekOpen} onOpenChange={setPeekOpen}>
-                  <PopoverTrigger
-                    render={
-                      <Button
-                        type="button"
-                        id="zeus-live-capsule"
-                        variant={pendingCount > 0 ? "outline" : "ghost"}
-                        size="compact"
-                        data-pending={pendingCount > 0 ? "true" : "false"}
-                        aria-expanded={peekOpen}
-                        aria-haspopup="dialog"
-                        className={cn(
-                          "gap-1.5 text-xs font-medium tabular-nums",
-                          pendingCount > 0
-                            ? "border-warning/40 bg-warning-surface text-warning-foreground hover:bg-warning-surface"
-                            : "text-muted-foreground hover:text-foreground",
-                        )}
-                      />
+                {/* Live Attention Capsule — minimalist status badge focusing Composer Dock */}
+                <Button
+                  type="button"
+                  id="zeus-live-capsule"
+                  variant={effectivePendingCount > 0 ? "outline" : "ghost"}
+                  size="compact"
+                  data-pending={effectivePendingCount > 0 ? "true" : "false"}
+                  aria-expanded={dockPendingEscalations.length > 0 ? dockExpanded : undefined}
+                  aria-controls={
+                    dockPendingEscalations.length > 0 ? "zeus-escalation-dock" : undefined
+                  }
+                  title={
+                    dockPendingEscalations.length > 0
+                      ? t("点击展开输入框上方的裁决台")
+                      : undefined
+                  }
+                  onClick={() => {
+                    if (dockPendingEscalations.length > 0) {
+                      focusEscalationDock();
                     }
-                  >
-                    <StatusDot
-                      tone={pendingCount > 0 ? "warn" : runningCount > 0 ? "live" : "muted"}
-                      pulse={runningCount > 0}
-                    />
-                    <span className="truncate">
-                      {t("{running} 项推进中 · {pending} 项待裁决", {
-                        running: runningCount,
-                        pending: pendingCount,
-                      })}
-                    </span>
-                  </PopoverTrigger>
-
-                  <PopoverPopup
-                    id="zeus-peek-popover"
-                    align="start"
-                    side="bottom"
-                    sideOffset={8}
-                    role="dialog"
-                    aria-label={t("快速裁决收件箱")}
-                    className="w-[min(560px,calc(100vw-2rem))] overflow-hidden p-0"
-                  >
-                    <header className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
-                      <div className="flex items-center gap-2">
-                        <Inbox className="size-3.5 text-muted-foreground" />
-                        <PopoverTitle className="text-xs font-semibold">
-                          {t("快速裁决收件箱")}
-                        </PopoverTitle>
-                        {pendingCount > 0 && (
-                          <UiBadge size="sm" variant="warning">
-                            {pendingCount}
-                          </UiBadge>
-                        )}
-                      </div>
-                      <PopoverClose
-                        render={
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            aria-label={t("关闭")}
-                          />
-                        }
-                      >
-                        <X className="size-3.5" />
-                      </PopoverClose>
-                    </header>
-
-                    <div className="max-h-[65dvh] overflow-y-auto p-3.5">
-                      {pendingEscalations.length === 0 ? (
-                        <p className="py-6 text-center text-xs text-muted-foreground">
-                          {t("当前没有待拍板的强上报。")}
-                        </p>
-                      ) : (
-                        <div className="flex flex-col gap-3">
-                          {pendingEscalations.map((esc) => (
-                            <div key={esc.escalation_id} className="flex flex-col gap-1.5">
-                              <EscalationRulingCard
-                                escalation={esc}
-                                compact
-                                onResolved={() => {
-                                  handleEscalationResolved();
-                                  if (pendingEscalations.length <= 1) setPeekOpen(false);
-                                }}
-                                onConflictRefresh={handleEscalationResolved}
-                                onNavigateRun={(runId, view) => {
-                                  setPeekOpen(false);
-                                  handleNavigateRun(runId, view);
-                                }}
-                                onOpenNyxDoc={(ref) => {
-                                  setPeekOpen(false);
-                                  handleOpenNyxRef(ref);
-                                }}
-                              />
-                              {esc.zeus_thread_id && esc.zeus_thread_id !== targetThreadId && (
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="xs"
-                                  className="self-end text-primary hover:underline"
-                                  onClick={() => {
-                                    setPeekOpen(false);
-                                    onNavigate({ kind: "zeus", threadId: esc.zeus_thread_id });
-                                  }}
-                                >
-                                  {t("前往对应对话")} →
-                                </Button>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </PopoverPopup>
-                </Popover>
+                  }}
+                  className={cn(
+                    "gap-1.5 text-xs font-medium tabular-nums",
+                    effectivePendingCount > 0
+                      ? "border-warning/40 bg-warning-surface text-warning-foreground hover:bg-warning-surface"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <StatusDot
+                    tone={
+                      effectivePendingCount > 0
+                        ? "warn"
+                        : runningCount > 0
+                          ? "live"
+                          : "muted"
+                    }
+                    pulse={runningCount > 0}
+                  />
+                  <span className="truncate">
+                    {t("{running} 项推进中 · {pending} 项待裁决", {
+                      running: runningCount,
+                      pending: effectivePendingCount,
+                    })}
+                  </span>
+                </Button>
               </>
             )}
 
@@ -1630,13 +3592,29 @@ export function ZeusShell({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            {canExportMarkdown && (
+              <Button
+                type="button"
+                id="zeus-export-markdown-btn"
+                variant="ghost"
+                size="compact"
+                onClick={handleExportMarkdown}
+                className="gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+                aria-label={t("导出 Markdown")}
+                title={t("导出当前章节为 Markdown 文件")}
+              >
+                <Download className="size-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">{t("导出 Markdown")}</span>
+              </Button>
+            )}
+
             {canHandoff && (
               <Button
                 type="button"
                 id="zeus-handoff-btn"
                 variant="ghost"
                 size="compact"
-                disabled={handingOff || isTurnRunning}
+                disabled={handingOff || isThreadBusyForHandoff}
                 onClick={() => void handleHandoffChapter()}
                 className="gap-1.5 text-xs text-muted-foreground hover:text-foreground"
                 title={t("整理当前阶段写入 handoff.md，并在连续流中轻装继续")}
@@ -1647,6 +3625,39 @@ export function ZeusShell({
                 </span>
               </Button>
             )}
+
+            <Button
+              type="button"
+              id="zeus-command-palette-trigger"
+              variant="outline"
+              size="compact"
+              aria-label={t("打开全局命令面板")}
+              title={t("打开全局命令面板 ({mod}+K)", { mod: modKeyLabel })}
+              onClick={() => {
+                setShortcutsOpen(false);
+                setCommandPaletteOpen(true);
+              }}
+              className="gap-1.5 border-border/80 bg-card/70 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              <Search className="size-3.5 text-primary/85" />
+              <span className="hidden md:inline">{t("命令面板")}</span>
+              <Kbd>{isMac ? "⌘K" : "Ctrl+K"}</Kbd>
+            </Button>
+
+            <Button
+              type="button"
+              id="zeus-shortcuts-trigger"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={t("打开快捷键速查表")}
+              title={t("快捷键速查表 (?)")}
+              onClick={() => {
+                setCommandPaletteOpen(false);
+                setShortcutsOpen(true);
+              }}
+            >
+              <Keyboard className="size-3.5 text-muted-foreground" />
+            </Button>
 
             <Button
               type="button"
@@ -1690,77 +3701,27 @@ export function ZeusShell({
             />
           </main>
         ) : (
-          /* ── Continuous Zeus Surface (Empty Hero or Timeline) + Optional Right Project Q&A Rail ── */
+          /* ── Continuous Zeus Surface (Single Mounted Main + Stable Composer Host) + Optional Right Project Q&A Rail ── */
           <div className="flex min-h-0 flex-1 overflow-hidden">
-          {isEmptyState ? (
-          /* ── Claude-Inspired Calm Centered Empty State (Hero tightly paired with Composer) ── */
-          <main className="flex min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-10 sm:px-6">
-            <div className="flex w-full max-w-[var(--chat-content-max-width)] flex-col items-center">
-              <div className="mb-7 flex flex-col items-center text-center">
-                <div className="mb-3 flex items-center gap-3">
-                  <OlympusMark size={34} className="shrink-0" />
-                  <h2 className="font-display text-3xl font-normal tracking-tight text-foreground sm:text-[2.125rem]">
-                    {t("今天要推进什么？")}
-                  </h2>
-                </div>
-                <p className="max-w-lg text-balance text-sm leading-relaxed text-muted-foreground">
-                  {t(
-                    "Zeus 作为你的常驻工程中枢持续在线：直接对话、@项目 委派给 Hermes，或 /recall 检索记忆便签。",
-                  )}
-                </p>
-              </div>
-
-              {composerBox}
-
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="text-muted-foreground hover:text-foreground"
-                  onClick={() => onNavigate({ kind: "context" })}
-                >
-                  <StickyNote className="size-3.5 text-primary" />
-                  <span>{t("打开记忆便签")}</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="text-muted-foreground hover:text-foreground"
-                  onClick={() => onNavigate({ kind: "runs" })}
-                >
-                  <Layers className="size-3.5 text-primary" />
-                  <span>{t("查看全部运行")}</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="text-muted-foreground hover:text-foreground"
-                  onClick={() => onNavigate({ kind: "settings" })}
-                >
-                  <Settings className="size-3.5 text-primary" />
-                  <span>{t("字体与模型设置")}</span>
-                </Button>
-              </div>
-
-              {(detailError || sendError) && (
-                <div
-                  className="mt-4 flex w-full items-start gap-2 rounded-xl border border-error/30 bg-error-surface px-3.5 py-2.5 text-xs text-error-foreground"
-                  role="alert"
-                >
-                  <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
-                  <span>{sendError || detailError}</span>
-                </div>
-              )}
-            </div>
-          </main>
-          ) : (
-          /* ── Continuous Zeus Conversation Timeline ── */
-          <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <main
+            data-zeus-layout={isEmptyState ? "empty" : "timeline"}
+            className={cn(
+              "flex min-h-0 min-w-0 flex-1 flex-col",
+              isEmptyState
+                ? "items-center justify-center overflow-y-auto px-4 py-10 sm:px-6"
+                : "overflow-hidden",
+            )}
+          >
+            {!isEmptyState && (
+            /* ── Continuous Zeus Conversation Timeline ── */
+            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
             <div
+              ref={timelineScrollRef}
               id="zeus-timeline"
+              onScroll={handleTimelineScroll}
+              onWheel={cancelScrollingToEnd}
+              onTouchMove={cancelScrollingToEnd}
+              onPointerDown={cancelScrollingToEnd}
               className="flex-1 overflow-y-auto px-4 pt-6 pb-8 sm:px-6"
             >
               <div className="mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col gap-5">
@@ -1853,6 +3814,9 @@ export function ZeusShell({
                         )}
 
                       {items.map((item) => {
+                        const chapterHasEscalations = items.some(
+                          (entry) => entry.kind === "escalation",
+                        );
                         if (item.kind === "message") {
                           const msg = item.data;
                           const isUser = msg.role === "user";
@@ -1865,31 +3829,82 @@ export function ZeusShell({
                                 key={msg.message_id}
                                 data-message-id={msg.message_id}
                                 data-role="user"
-                                className="flex flex-col items-end gap-1"
+                                data-highlighted={isHighlighted ? "true" : undefined}
+                                className="group/msg flex flex-col items-end gap-1"
                               >
-                                {msg.project_slug && (
-                                  <button
-                                    type="button"
-                                    data-msg-project-pill={msg.project_slug}
-                                    onClick={() =>
-                                      openProjectRail(msg.project_slug!, { autoPulled: false })
-                                    }
-                                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-card px-2 py-0.5 font-mono text-3xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
-                                    title={t("在右侧查看该项目历史问答")}
-                                  >
-                                    <FolderGit2 className="size-2.5 text-primary/80" />
-                                    <span>#{msg.project_slug}</span>
-                                  </button>
-                                )}
+                                <div className="flex items-center gap-1.5">
+                                  {msg.content.trim() && (
+                                    <MessageCopyButton
+                                      messageId={msg.message_id}
+                                      text={msg.content}
+                                    />
+                                  )}
+                                  {msg.project_slug && (
+                                    <button
+                                      type="button"
+                                      data-msg-project-pill={msg.project_slug}
+                                      onClick={() =>
+                                        openProjectRail(msg.project_slug!, { autoPulled: false })
+                                      }
+                                      className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-card px-2 py-0.5 font-mono text-3xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                                      title={t("在右侧查看该项目历史问答")}
+                                    >
+                                      <FolderGit2 className="size-2.5 text-primary/80" />
+                                      <span>#{msg.project_slug}</span>
+                                    </button>
+                                  )}
+                                </div>
                                 <div
                                   className={cn(
-                                    "max-w-[82%] rounded-2xl border border-border/60 bg-message px-4 py-2.5 text-sm leading-relaxed text-message-foreground transition-shadow",
-                                    isHighlighted && "ring-2 ring-primary/60",
+                                    "max-w-[82%] rounded-2xl border border-border/60 bg-message px-4 py-2.5 text-sm leading-relaxed text-message-foreground transition-all",
+                                    isHighlighted && "bg-primary/[0.08] ring-2 ring-primary/65",
                                   )}
                                 >
-                                  <div className="whitespace-pre-wrap break-words">
-                                    {msg.content}
-                                  </div>
+                                  {(msg.attachments?.length ?? 0) > 0 && (
+                                    <div
+                                      data-zeus-message-attachments={msg.message_id}
+                                      className={cn(
+                                        "flex flex-wrap gap-2",
+                                        msg.content.trim() && "mb-2",
+                                      )}
+                                    >
+                                      {msg.attachments!.map((att) => (
+                                        <button
+                                          key={att.attachment_id}
+                                          type="button"
+                                          data-message-attachment={att.attachment_id}
+                                          title={`${att.name} (${formatAttachmentBytes(att.size_bytes)})`}
+                                          aria-label={`${t("查看图片")}: ${att.name}`}
+                                          onClick={() =>
+                                            setLightboxAttachment({
+                                              url: att.url,
+                                              name: att.name,
+                                              mimeType: att.mime_type,
+                                              sizeBytes: att.size_bytes,
+                                            })
+                                          }
+                                          className="group relative cursor-zoom-in overflow-hidden rounded-xl border border-border/70 bg-background/60 transition-transform hover:scale-[1.01] focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                        >
+                                          <img
+                                            src={att.url}
+                                            alt={att.name}
+                                            loading="lazy"
+                                            className={cn(
+                                              "block object-cover",
+                                              msg.attachments!.length === 1
+                                                ? "max-h-52 max-w-[260px]"
+                                                : "size-24 sm:size-28",
+                                            )}
+                                          />
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                  {msg.content.trim() && (
+                                    <div className="whitespace-pre-wrap break-words">
+                                      {msg.content}
+                                    </div>
+                                  )}
                                 </div>
                               </article>
                             );
@@ -1900,15 +3915,20 @@ export function ZeusShell({
                               ? msg.metadata.model.trim()
                               : null;
                           const isHighlighted = highlightedMessageId === msg.message_id;
+                          const renderedAssistantMarkdown = cleanEscalationDumpFromMessage(
+                            msg.content,
+                            chapterHasEscalations,
+                          );
 
                           return (
                             <article
                               key={msg.message_id}
                               data-message-id={msg.message_id}
                               data-role={msg.role}
+                              data-highlighted={isHighlighted ? "true" : undefined}
                               className={cn(
-                                "flex min-w-0 flex-col gap-2 rounded-xl transition-shadow",
-                                isHighlighted && "p-2 ring-2 ring-primary/50",
+                                "group/msg -mx-2 flex min-w-0 flex-col gap-2 rounded-xl px-2 py-1.5 transition-all",
+                                isHighlighted && "bg-primary/[0.07] ring-2 ring-primary/55",
                               )}
                             >
                               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -1935,10 +3955,18 @@ export function ZeusShell({
                                     {modelMeta}
                                   </span>
                                 )}
+                                {renderedAssistantMarkdown.trim() && (
+                                  <div className="ml-auto">
+                                    <MessageCopyButton
+                                      messageId={msg.message_id}
+                                      text={renderedAssistantMarkdown}
+                                    />
+                                  </div>
+                                )}
                               </div>
 
                               <div className="zeus-assistant-text min-w-0 pl-6 text-sm leading-relaxed break-words text-foreground">
-                                <MarkdownContent content={msg.content} />
+                                <MarkdownContent content={renderedAssistantMarkdown} />
                               </div>
 
                               {msg.tool_calls && msg.tool_calls.length > 0 && (
@@ -1950,11 +3978,9 @@ export function ZeusShell({
                                       {t("工具调用（{count}）", { count: msg.tool_calls.length })}
                                     </span>
                                   </summary>
-                                  <ul className="m-0 flex list-none flex-col gap-1 border-t border-border/70 px-3 py-2 font-mono text-2xs text-muted-foreground">
+                                  <ul className="m-0 flex list-none flex-col gap-1.5 border-t border-border/70 px-2.5 py-2">
                                     {msg.tool_calls.map((call, idx) => (
-                                      <li key={idx} className="truncate">
-                                        {summarizeToolCall(call)}
-                                      </li>
+                                      <ToolCallDisclosure key={idx} call={call} index={idx} />
                                     ))}
                                   </ul>
                                 </details>
@@ -2089,6 +4115,21 @@ export function ZeusShell({
                           const del = item.data;
                           const tone = delegationTone(del.status);
                           const primaryRunId = del.dispatched_run_ids?.[0] ?? null;
+                          const progress = del.four_agent_progress ?? null;
+                          const progressPhaseLabel = progress
+                            ? progress.active_phase === "decompose"
+                              ? t("队长拆解")
+                              : progress.active_phase === "investigate"
+                                ? t("三专长并行")
+                                : progress.active_phase === "debate"
+                                  ? t("同伴互审辩论")
+                                  : progress.active_phase === "synthesize"
+                                    ? t("队长提炼分歧")
+                                    : t("待拍板定稿")
+                            : "";
+                          const completedRoleCount = progress?.roles_completed?.length ?? 0;
+                          const runningRoleCount = progress?.roles_running?.length ?? 0;
+                          const pendingDecisionCount = progress?.pending_decision_count ?? 0;
                           return (
                             <div
                               key={del.delegation_id}
@@ -2131,6 +4172,36 @@ export function ZeusShell({
                                 <div className="truncate text-xs text-muted-foreground">
                                   {del.summary || del.objective}
                                 </div>
+                                {progress && (
+                                  <div
+                                    className="zeus-four-agent-progress mt-0.5 flex flex-wrap items-center gap-2 rounded-md border border-border/75 bg-secondary/40 px-2 py-1 text-2xs text-foreground"
+                                    data-four-agent-progress="true"
+                                    data-phase={progress.active_phase}
+                                    data-run-id={progress.run_id}
+                                  >
+                                    <span className="font-medium text-foreground">
+                                      {t("四角色对齐")} · {progressPhaseLabel}
+                                    </span>
+                                    <span className="font-mono text-muted-foreground tabular-nums">
+                                      {t("{completed}/4 完成", { completed: completedRoleCount })}
+                                      {runningRoleCount > 0
+                                        ? ` · ${t("{running} 进行中", { running: runningRoleCount })}`
+                                        : ""}
+                                    </span>
+                                    {pendingDecisionCount > 0 && (
+                                      <UiBadge variant="warning" size="sm" className="tabular-nums">
+                                        {t("{count} 项待拍板", { count: pendingDecisionCount })}
+                                      </UiBadge>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="zeus-four-agent-debate-link ml-auto inline-flex cursor-pointer items-center gap-0.5 font-medium text-primary hover:underline"
+                                      onClick={() => handleNavigateRun(progress.run_id, "design")}
+                                    >
+                                      <span>{t("查看辩论 →")}</span>
+                                    </button>
+                                  </div>
+                                )}
                               </div>
 
                               {primaryRunId && (
@@ -2161,6 +4232,66 @@ export function ZeusShell({
                           );
                         }
 
+                        const isActionableEsc =
+                          item.data.scope === "user_inbox" &&
+                          item.data.status === "awaiting_user";
+
+                        if (isActionableEsc) {
+                          const escDisplay = resolveEscalationDisplay(
+                            item.data.question_summary,
+                            item.data.raw_error,
+                          );
+                          const isFocusedInDock =
+                            dockExpanded &&
+                            activeDockEscalation?.escalation_id === item.data.escalation_id;
+                          return (
+                            <div
+                              key={item.data.escalation_id}
+                              className={cn(
+                                "esc-timeline-anchor ml-0 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-1.5 rounded-xl border px-3.5 py-2.5 text-xs transition-colors sm:ml-6 sm:flex sm:items-center sm:justify-between",
+                                isFocusedInDock
+                                  ? "border-warning/45 bg-warning-surface/45"
+                                  : "border-border bg-card/90 hover:border-warning/40",
+                              )}
+                              data-escalation-id={item.data.escalation_id}
+                              data-status={item.data.status}
+                              data-dock-active={isFocusedInDock ? "true" : "false"}
+                            >
+                              <div className="flex min-w-0 items-center gap-1.5 sm:shrink-0">
+                                <UiBadge variant="warning" size="sm" className="shrink-0">
+                                  <Scale className="size-3" aria-hidden="true" />
+                                  <span>{t("待裁决")}</span>
+                                </UiBadge>
+                                {item.data.project_slug && (
+                                  <UiBadge variant="secondary" size="sm" className="shrink-0 font-mono">
+                                    {item.data.project_slug}
+                                  </UiBadge>
+                                )}
+                              </div>
+                              <span className="col-span-2 min-w-0 break-words [overflow-wrap:anywhere] font-medium leading-relaxed text-foreground sm:order-2 sm:col-span-1 sm:flex-1">
+                                <InlineCodeText text={escDisplay.headline} />
+                              </span>
+                              <div className="col-start-2 row-start-1 shrink-0 sm:order-3">
+                                {isFocusedInDock ? (
+                                  <span className="text-2xs font-medium text-warning-foreground">
+                                    {t("已在下方裁决台展开")}
+                                  </span>
+                                ) : (
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="xs"
+                                    className="esc-anchor-open"
+                                    onClick={() => focusEscalationDock(item.data.escalation_id)}
+                                  >
+                                    {t("在下方裁决台处理")}
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        }
+
                         return (
                           <div key={item.data.escalation_id} className="ml-0 sm:ml-6">
                             <EscalationRulingCard
@@ -2169,6 +4300,7 @@ export function ZeusShell({
                               onConflictRefresh={handleEscalationResolved}
                               onNavigateRun={handleNavigateRun}
                               onOpenNyxDoc={handleOpenNyxRef}
+                              onDiscussInChat={handleDiscussEscalationInChat}
                             />
                           </div>
                         );
@@ -2179,12 +4311,27 @@ export function ZeusShell({
 
                 {isTurnRunning && (
                   <div
+                    id="zeus-running-status"
                     className="ml-6 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-card/80 px-3.5 py-2.5 text-xs text-muted-foreground"
                     role="status"
                   >
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2">
                       <StatusDot tone="live" pulse />
-                      <span>{t("Zeus 正在思考并调用控制工具…")}</span>
+                      <span>
+                        {activeTurn?.cancel_requested
+                          ? t("正在安全中断当前回合…")
+                          : t("Zeus 正在思考并调用控制工具…")}
+                      </span>
+                      {isActiveTurnRunning && !activeTurn?.cancel_requested && (
+                        <span className="inline-flex items-center rounded-full border border-border/70 bg-secondary/60 px-2 py-0.5 font-mono text-3xs text-muted-foreground">
+                          {activeTurn?.supports_steer ? t("即时注入") : t("可中断续发")}
+                        </span>
+                      )}
+                      {(activeTurn?.steer_count ?? 0) > 0 && (
+                        <span className="inline-flex items-center rounded-full border border-primary/30 bg-primary/[0.06] px-2 py-0.5 font-mono text-3xs text-primary">
+                          {t("已插话 {count} 次", { count: activeTurn?.steer_count ?? 0 })}
+                        </span>
+                      )}
                     </div>
                     {activeTurn?.resolved_project_slug && (
                       <button
@@ -2206,6 +4353,91 @@ export function ZeusShell({
                     )}
                   </div>
                 )}
+
+                {queuedForThread.length > 0 && (
+                  <div
+                    id="zeus-queued-list"
+                    className="flex flex-col items-end gap-2"
+                    aria-label={t("排队待发")}
+                  >
+                    {queuedForThread.map((item) => (
+                      <div
+                        key={item.queue_id}
+                        data-queued-id={item.queue_id}
+                        data-queued-mode={item.mode}
+                        className="zeus-queued-bubble max-w-[82%] rounded-2xl rounded-br-sm border border-dashed border-border bg-secondary/50 px-3.5 py-2.5 text-sm text-foreground/90"
+                      >
+                        <div className="mb-1 flex items-center justify-end gap-1.5">
+                          <span
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-3xs",
+                              item.mode === "steer"
+                                ? "border border-primary/35 bg-primary/10 text-primary"
+                                : "border border-border/80 bg-background/70 text-muted-foreground",
+                            )}
+                          >
+                            <Clock className="size-2.5" />
+                            <span>
+                              {item.mode === "steer" ? t("中断续发") : t("排队待发")}
+                            </span>
+                          </span>
+                        </div>
+                        {(item.attachments?.length ?? 0) > 0 && (
+                          <div className={cn("flex flex-wrap gap-1.5", item.message.trim() && "mb-1.5")}>
+                            {item.attachments!.map((att) => (
+                              <button
+                                key={att.attachment_id}
+                                type="button"
+                                onClick={() =>
+                                  setLightboxAttachment({
+                                    url: att.url,
+                                    name: att.name,
+                                    mimeType: att.mime_type,
+                                    sizeBytes: att.size_bytes,
+                                  })
+                                }
+                                className="cursor-zoom-in overflow-hidden rounded-lg border border-border/70 bg-background/60"
+                              >
+                                <img
+                                  src={att.url}
+                                  alt={att.name}
+                                  loading="lazy"
+                                  className="size-16 object-cover"
+                                />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        {item.message.trim() && (
+                          <p className="whitespace-pre-wrap break-words leading-relaxed">
+                            {item.message}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {activeTurn?.status === "cancelled" &&
+                  !isActiveTurnRunning &&
+                  queuedForThread.length === 0 && (
+                    <div
+                      id="zeus-cancelled-banner"
+                      className="ml-6 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-secondary/45 px-3.5 py-2.5 text-xs text-muted-foreground"
+                      role="status"
+                    >
+                      <span>{t("当前回合已中断")}</span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={handleRetryFailedTurn}
+                      >
+                        <RotateCcw className="size-3" />
+                        <span>{t("重试")}</span>
+                      </Button>
+                    </div>
+                  )}
 
                 {activeTurn?.status === "failed" && (
                   <div
@@ -2235,10 +4467,76 @@ export function ZeusShell({
               </div>
             </div>
 
-            {/* Bottom Docked Composer */}
-            <div className="shrink-0 bg-background/95 px-4 pt-2 pb-4 backdrop-blur-xs sm:px-6">
-              <div className="mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col gap-2">
-                {sendError && (
+            {showScrollToEnd && slashSuggestions.length === 0 && mentionSuggestions.length === 0 && (
+              <button
+                type="button"
+                id="zeus-scroll-to-end"
+                data-scroll-to-end="true"
+                aria-label={t("回到底部")}
+                title={t("回到底部")}
+                onClick={() => scrollToTimelineEnd("smooth")}
+                className="absolute bottom-3 left-1/2 z-20 inline-flex -translate-x-1/2 cursor-pointer items-center gap-1.5 rounded-full border border-border/90 bg-card/95 px-3 py-1.5 text-xs font-medium text-foreground shadow-popover backdrop-blur-xs transition-[transform,background-color] duration-150 ease-[var(--ease-drawer)] hover:bg-accent active:scale-[0.97]"
+              >
+                <ArrowDown className="size-3.5 text-primary" aria-hidden="true" />
+                <span>{t("回到底部")}</span>
+              </button>
+            )}
+            </div>
+            )}
+
+            {isEmptyState && (
+              /* ── Claude-Inspired Calm Centered Empty Hero ── */
+              <div className="mb-7 flex w-full max-w-[var(--chat-content-max-width)] flex-col items-center text-center">
+                <div className="mb-3 flex items-center gap-3">
+                  <OlympusMark size={34} className="shrink-0" />
+                  <h2 className="font-display text-3xl font-normal tracking-tight text-foreground sm:text-[2.125rem]">
+                    {t("今天要推进什么？")}
+                  </h2>
+                </div>
+                <p className="max-w-lg text-balance text-sm leading-relaxed text-muted-foreground">
+                  {t(
+                    "Zeus 作为你的常驻工程中枢持续在线：直接对话、@项目 委派给 Hermes，或 /recall 检索记忆便签。",
+                  )}
+                </p>
+              </div>
+            )}
+
+            {/* Stable Escalation Tray + Composer Host (never unmounts across detailLoading/isEmptyState) */}
+            <div
+              key="zeus-composer-host"
+              className={cn(
+                "w-full shrink-0",
+                isEmptyState
+                  ? "max-w-[var(--chat-content-max-width)]"
+                  : "bg-background/95 px-4 pt-2 pb-4 backdrop-blur-xs sm:px-6",
+              )}
+            >
+              <div
+                className={cn(
+                  "mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col",
+                  isEmptyState ? "items-center gap-2.5" : "gap-2",
+                )}
+              >
+                {dockPendingEscalations.length > 0 && (
+                  <div ref={dockContainerRef} className="w-full">
+                    <ComposerEscalationDock
+                      escalations={dockPendingEscalations}
+                      activeEscalationId={activeDockEscalation?.escalation_id ?? null}
+                      currentThreadId={targetThreadId}
+                      expanded={dockExpanded}
+                      highlighted={dockHighlighted}
+                      onToggleExpanded={setDockExpandedOverride}
+                      onSelectEscalationId={setActiveDockEscalationId}
+                      onResolved={handleEscalationResolved}
+                      onConflictRefresh={handleEscalationResolved}
+                      onNavigateRun={handleNavigateRun}
+                      onOpenNyxDoc={handleOpenNyxRef}
+                      onJumpToThread={(tid) => onNavigate({ kind: "zeus", threadId: tid })}
+                      onDiscussInChat={handleDiscussEscalationInChat}
+                    />
+                  </div>
+                )}
+                {!isEmptyState && sendError && (
                   <div
                     className="flex items-start gap-2 rounded-xl border border-error/30 bg-error-surface px-3 py-2 text-xs text-error-foreground"
                     role="alert"
@@ -2250,8 +4548,54 @@ export function ZeusShell({
                 {composerBox}
               </div>
             </div>
+
+            {isEmptyState && (
+              <div className="flex w-full max-w-[var(--chat-content-max-width)] flex-col items-center">
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="text-muted-foreground hover:text-foreground"
+                    onClick={() => onNavigate({ kind: "context" })}
+                  >
+                    <StickyNote className="size-3.5 text-primary" />
+                    <span>{t("打开记忆便签")}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="text-muted-foreground hover:text-foreground"
+                    onClick={() => onNavigate({ kind: "runs" })}
+                  >
+                    <Layers className="size-3.5 text-primary" />
+                    <span>{t("查看全部运行")}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="text-muted-foreground hover:text-foreground"
+                    onClick={() => onNavigate({ kind: "settings" })}
+                  >
+                    <Settings className="size-3.5 text-primary" />
+                    <span>{t("字体与模型设置")}</span>
+                  </Button>
+                </div>
+
+                {(detailError || sendError) && (
+                  <div
+                    className="mt-4 flex w-full items-start gap-2 rounded-xl border border-error/30 bg-error-surface px-3.5 py-2.5 text-xs text-error-foreground"
+                    role="alert"
+                  >
+                    <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                    <span>{sendError || detailError}</span>
+                  </div>
+                )}
+              </div>
+            )}
           </main>
-          )}
 
           {projectRailSlug && (
             <ProjectContextRail
@@ -2272,6 +4616,144 @@ export function ZeusShell({
           </div>
         )}
       </div>
+
+      {previewPastedText && (
+        <div
+          id="zeus-pasted-text-preview"
+          role="dialog"
+          aria-modal="true"
+          aria-label={previewPastedText.name}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+          onClick={() => setPreviewPastedText(null)}
+        >
+          <div
+            className="relative flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-border/70 px-4 py-2.5 text-xs">
+              <div className="flex min-w-0 items-center gap-2">
+                <FileText className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                <span className="truncate font-mono font-medium text-foreground">
+                  {previewPastedText.name}
+                </span>
+                <span className="shrink-0 font-mono text-3xs text-muted-foreground">
+                  {formatPastedByteSize(previewPastedText.byteSize)} ·{" "}
+                  {t("{chars} 字符 · {lines} 行", {
+                    chars: previewPastedText.charCount.toLocaleString(),
+                    lines: previewPastedText.lineCount.toLocaleString(),
+                  })}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(previewPastedText.content);
+                    if (ok) {
+                      setPreviewCopied(true);
+                      window.setTimeout(() => setPreviewCopied(false), 1600);
+                    }
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border px-2 py-1 text-2xs font-medium text-foreground transition-colors hover:bg-accent active:scale-[0.97]"
+                >
+                  {previewCopied ? (
+                    <>
+                      <Check className="size-3 text-success-foreground" aria-hidden="true" />
+                      <span>{t("已复制")}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="size-3" aria-hidden="true" />
+                      <span>{t("复制全部")}</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  aria-label={t("关闭预览")}
+                  onClick={() => setPreviewPastedText(null)}
+                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <X className="size-3.5" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 overflow-auto bg-background/70 p-4">
+              <pre className="m-0 whitespace-pre-wrap break-all font-mono text-xs leading-relaxed text-foreground">
+                {previewPastedText.content.length > PASTED_TEXT_PREVIEW_CHAR_LIMIT
+                  ? `${previewPastedText.content.slice(0, PASTED_TEXT_PREVIEW_CHAR_LIMIT)}\n…`
+                  : previewPastedText.content}
+              </pre>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {lightboxAttachment && (
+        <div
+          id="zeus-image-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightboxAttachment.name}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+          onClick={() => setLightboxAttachment(null)}
+        >
+          <div
+            className="relative flex max-h-[92vh] max-w-[92vw] flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-4 border-b border-border/70 px-4 py-2.5 text-xs">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="truncate font-medium text-foreground">
+                  {lightboxAttachment.name}
+                </span>
+                {lightboxAttachment.sizeBytes ? (
+                  <span className="shrink-0 font-mono text-3xs text-muted-foreground">
+                    {formatAttachmentBytes(lightboxAttachment.sizeBytes)}
+                  </span>
+                ) : null}
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <a
+                  href={lightboxAttachment.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-2xs font-medium text-foreground transition-colors hover:bg-accent"
+                >
+                  <ExternalLink className="size-3" />
+                  <span>{t("在新标签页打开原图")}</span>
+                </a>
+                <button
+                  type="button"
+                  aria-label={t("关闭预览")}
+                  onClick={() => setLightboxAttachment(null)}
+                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <X className="size-3.5" />
+                </button>
+              </div>
+            </div>
+            <div className="flex items-center justify-center overflow-auto bg-background/80 p-4">
+              <img
+                src={lightboxAttachment.url}
+                alt={lightboxAttachment.name}
+                className="max-h-[78vh] max-w-[86vw] rounded-lg object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        commands={commandPaletteCommands}
+      />
+
+      <ShortcutsDialog
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+        onOpenSettings={() => onNavigate({ kind: "settings" })}
+      />
     </div>
   );
 }

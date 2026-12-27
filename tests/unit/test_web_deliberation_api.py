@@ -111,6 +111,76 @@ def _option_payload(
 def _scripted_responder(spec_seed: c.GoalSpec) -> pb.MockResponder:
     def _respond(msgs: Sequence[pb.ChatMessage], *_args: Any, **_kw: Any) -> pb.LLMResponse:
         text = "\n".join(m.content for m in msgs)
+        if "Step 1 (Decomposition)" in text:
+            return pb.LLMResponse(
+                content=json.dumps(
+                    {
+                        "problem_framing": "Align modular item catalog API contract.",
+                        "key_tensions": ["Pagination contract"],
+                        "mandates": [
+                            {"role": "researcher", "mission": "Check repo contracts"},
+                            {"role": "logician", "mission": "Verify pagination invariants"},
+                            {"role": "contrarian", "mission": "Flag scope creep"},
+                        ],
+                    }
+                )
+            )
+        if "Peer Review & Internal Debate" in text:
+            role = (
+                "researcher"
+                if "from_role='researcher'" in text
+                else "logician"
+                if "from_role='logician'" in text
+                else "contrarian"
+            )
+            peer = "logician" if role != "logician" else "researcher"
+            return pb.LLMResponse(
+                content=json.dumps(
+                    {
+                        "messages": [
+                            {
+                                "message_id": f"m-{role}",
+                                "from_role": role,
+                                "to_role": peer,
+                                "stance": "verify",
+                                "claim": "Pagination contract verified.",
+                                "reasoning": "Matches GET /api/items.",
+                                "suggested_resolution": "Keep paginated GET /api/items.",
+                            }
+                        ]
+                    }
+                )
+            )
+        if "Step 4 (Final Synthesis)" in text:
+            return pb.LLMResponse(
+                content=json.dumps(
+                    {
+                        "executive_summary": "Converged on modular item catalog GoalSpec.",
+                        "resolved_conflicts": [],
+                        "adopted_insights": ["Verified GET /api/items seam"],
+                        "spec": spec_seed.model_dump(mode="json"),
+                    }
+                )
+            )
+        if "SpecialistReport" in text:
+            role = (
+                "researcher"
+                if "role='researcher'" in text
+                else "logician"
+                if "role='logician'" in text
+                else "contrarian"
+            )
+            return pb.LLMResponse(
+                content=json.dumps(
+                    {
+                        "role": role,
+                        "headline": f"{role} summary",
+                        "findings": [],
+                        "proposed_requirements": [],
+                        "blind_spots_flagged": [],
+                    }
+                )
+            )
         if "Requirements Alignment Architect" in text:
             updated = spec_seed.model_copy(
                 update={
@@ -491,6 +561,65 @@ def test_stage2_blocking_dissent_repair_add_option_and_sse_full_loop(tmp_path: P
         assert sse.status_code == 200
         assert "deliberation.round_started" in sse.text
         assert "deliberation.direction_selected" in sse.text
+
+
+@pytest.mark.parametrize("needs_clarification", [False, True])
+def test_full_review_executes_before_spec_approval(
+    tmp_path: Path, needs_clarification: bool
+) -> None:
+    from tests.unit.test_four_agent_deliberation import _four_agent_responder
+
+    responder = _four_agent_responder(blocking_ambiguity=needs_clarification)
+    with _make_client(tmp_path, responder) as (store, client):
+        # A valid structured GoalSpec is exactly the input that used to bypass both nodes.
+        raw = _confirmed_spec().model_dump_json()
+        body = {"raw_input": raw, "workflow_name": "full_sdlc_tdd_review", "sync": True}
+        started = client.post("/api/runs", json=body)
+        assert started.status_code == 200, started.text
+        rid = started.json()["run_id"]
+        if needs_clarification:
+            projection = client.get(f"/api/runs/{rid}").json()["projection"]
+            assert projection["workflow"]["paused"]["node"] == "align"
+            assert not any(
+                ev.event_type == "deliberation.agent_started" for ev in store.list_events(rid)
+            )
+            clarified = client.post(
+                f"/api/runs/{rid}/command",
+                json={
+                    "action": "clarify",
+                    "answers": {"A1": "移动端优先图文笔记社区"},
+                    "sync": True,
+                },
+            )
+            assert clarified.status_code == 200, clarified.text
+
+        proj = client.get(f"/api/runs/{rid}").json()["projection"]
+        assert proj["workflow"]["paused"]["node"] == "gate_spec"
+        assert proj["workflow"]["node_statuses"]["critic"] == "completed"
+        assert proj["spec_approved"] is False
+        assert proj["design"] is None and proj["plan"] is None
+        assert proj["raw_input"] == raw
+        events = store.list_events(rid)
+        assert [ev.payload["node"] for ev in events if ev.event_type == "graph.node_started"] == [
+            "align", "critic", "gate_spec"
+        ]
+        turns = [ev for ev in events if ev.event_type == "deliberation.agent_completed"]
+        assert len(turns) == 8
+        assert {ev.payload["role"] for ev in turns} == {
+            "captain", "researcher", "logician", "contrarian"
+        }
+        review = proj["deliberation"]["stage1"]["four_agent"]
+        assert review["active_phase"] == "ready"
+        assert len(review["rounds"][0]["reports"]) == 3
+        assert len(review["rounds"][0]["debate_messages"]) == 3
+
+        # Normal delivery keeps its old intake route, with no extra model calls.
+        regular = client.post("/api/runs", json={**body, "workflow_name": "full_sdlc_tdd"})
+        assert regular.status_code == 200, regular.text
+        normal_events = store.list_events(regular.json()["run_id"])
+        assert [
+            ev.payload["node"] for ev in normal_events if ev.event_type == "graph.node_started"
+        ] == ["intake", "gate_spec"]
 
 
 def test_supervisor_approve_spec_routes_into_stage2_deliberation(tmp_path: Path) -> None:
@@ -978,3 +1107,395 @@ def test_stage1_web_projection_preserves_colliding_note_ids_and_independent_disp
         assert stage1_after_qa["unresolved_blocking_ids"] == []
         confirmed = RunControl(store).confirm_spec(run_id=rid, approver="offline-test")
         assert confirmed.status == c.SpecStatus.CONFIRMED
+
+
+def test_stage1_four_agent_projection_round_failed_and_corrupted_json(tmp_path: Path) -> None:
+    from olympus.web.projection import build_run_projection
+
+    store = RunStore(tmp_path / "olympus.db")
+    rid = store.create_run(title="four-agent-proj", workflow_name="deliberative_blueprint")
+    store.save_spec(rid, _confirmed_spec(), actor="align")
+    store.set_run_status(rid, c.RunStatus.AWAITING_HUMAN, actor="align", stage="align")
+
+    # 1. Corrupted deliberation-align.json degrades gracefully without crashing projection
+    bad_file = tmp_path / "runs" / rid / "deliberation-align.json"
+    bad_file.parent.mkdir(parents=True, exist_ok=True)
+    bad_file.write_text("{broken json", encoding="utf-8")
+    corrupted_proj = build_run_projection(
+        store, run_id=rid, workspace_root=tmp_path, artifacts_root=tmp_path / "runs"
+    )
+    assert corrupted_proj["deliberation"] is not None
+    assert corrupted_proj["deliberation"]["stage1"]["choices"] == []
+    assert corrupted_proj["deliberation"]["stage1"]["four_agent"] is None
+    bad_file.unlink()
+
+    # 2. Mid-round running event hides spec_gate and sets active_phase != ready
+    store.set_run_status(rid, c.RunStatus.ALIGNING, actor="align:captain", stage="align")
+    store.append_event(
+        run_id=rid,
+        stage="align",
+        event_type="deliberation.round_started",
+        actor="align:captain",
+        payload={"stage": "align_deliberation", "round_index": 0, "mode": "four_agent"},
+    )
+    store.append_event(
+        run_id=rid,
+        stage="align",
+        event_type="deliberation.agent_completed",
+        actor="align:captain:decompose",
+        payload={
+            "stage": "align_deliberation",
+            "round_index": 0,
+            "turn_id": "fa_cap_1",
+            "phase": "decompose",
+            "role": "captain",
+            "status": "completed",
+            "plan": {
+                "problem_framing": "实时拆解核心张力",
+                "key_tensions": ["加好友是否需同意"],
+                "mandates": [],
+            },
+        },
+    )
+    store.append_event(
+        run_id=rid,
+        stage="align",
+        event_type="deliberation.agent_completed",
+        actor="align:researcher:investigate",
+        payload={
+            "stage": "align_deliberation",
+            "round_index": 0,
+            "turn_id": "fa_res_1",
+            "phase": "investigate",
+            "role": "researcher",
+            "status": "completed",
+            "report": {
+                "role": "researcher",
+                "headline": "主流程四页闭环",
+                "findings": [
+                    {"finding_id": "F1", "title": "四类页面", "detail": "登录、联系人、会话、聊天"}
+                ],
+                "proposed_requirements": [],
+                "blind_spots_flagged": [],
+            },
+        },
+    )
+    store.append_event(
+        run_id=rid,
+        stage="align",
+        event_type="deliberation.agent_completed",
+        actor="align:researcher:debate",
+        payload={
+            "stage": "align_deliberation",
+            "round_index": 0,
+            "turn_id": "fa_res_2",
+            "phase": "debate",
+            "role": "researcher",
+            "status": "completed",
+            "debate_messages": [
+                {
+                    "message_id": "D1",
+                    "from_role": "researcher",
+                    "to_role": "logician",
+                    "stance": "challenge",
+                    "claim": "拉群人数口径说岔了",
+                    "reasoning": "一边写至少两人一边写一人",
+                    "suggested_resolution": "统一为至少两人",
+                }
+            ],
+        },
+    )
+    store.append_event(
+        run_id=rid,
+        stage="align",
+        event_type="deliberation.agent_started",
+        actor="align:logician:investigate",
+        payload={
+            "stage": "align_deliberation",
+            "round_index": 0,
+            "turn_id": "fa_log_1",
+            "phase": "investigate",
+            "role": "logician",
+        },
+    )
+    in_flight = build_run_projection(
+        store, run_id=rid, workspace_root=tmp_path, artifacts_root=tmp_path / "runs"
+    )
+    fa_live = in_flight["deliberation"]["stage1"]["four_agent"]
+    assert fa_live["active_phase"] == "investigate"
+    assert len(fa_live["rounds"]) == 1
+    assert fa_live["rounds"][0]["plan"]["problem_framing"] == "实时拆解核心张力"
+    assert fa_live["rounds"][0]["reports"][0]["headline"] == "主流程四页闭环"
+    assert fa_live["rounds"][0]["debate_messages"][0]["claim"] == "拉群人数口径说岔了"
+    assert in_flight["hitl_banner"] is None
+
+    # 3. round_failed terminal event unlocks active_phase -> "ready" and restores spec_gate
+    store.append_event(
+        run_id=rid,
+        stage="align",
+        event_type="deliberation.round_failed",
+        actor="align:captain",
+        payload={
+            "stage": "align_deliberation",
+            "round_index": 0,
+            "mode": "four_agent",
+            "error": "upstream outage",
+        },
+    )
+    store.set_run_status(rid, c.RunStatus.AWAITING_HUMAN, actor="align:captain", stage="align")
+    recovered = build_run_projection(
+        store, run_id=rid, workspace_root=tmp_path, artifacts_root=tmp_path / "runs"
+    )
+    fa = recovered["deliberation"]["stage1"]["four_agent"]
+    assert fa["active_phase"] == "ready"
+    assert any(t["turn_id"] == "fa_log_1" and t["status"] == "failed" for t in fa["agent_runs"])
+    assert fa["rounds"] == []
+    assert recovered["hitl_banner"]["kind"] == "spec_gate"
+
+
+def test_stage1_four_agent_http_api_ruling_override_and_reentry_mutex(tmp_path: Path) -> None:
+    from tests.unit.test_four_agent_deliberation import _four_agent_responder, _seed_spec
+
+    from olympus.core.store import ConcurrencyConflictError
+    from olympus.stages.align import AlignStage
+
+    base = _four_agent_responder(with_pending_decision=True)
+    entered = threading.Event()
+    release = threading.Event()
+    block_ruling = {"enabled": False}
+
+    def gated_responder(
+        msgs: Sequence[pb.ChatMessage], tools: Sequence[pb.ToolSpec]
+    ) -> pb.LLMResponse:
+        if (
+            block_ruling["enabled"]
+            and msgs
+            and "applying authoritative HUMAN rulings" in msgs[0].content
+        ):
+            entered.set()
+            assert release.wait(timeout=10.0)
+        return base(msgs, tools)
+
+    with _make_backend(tmp_path, gated_responder) as (store, supervisor, client):
+        rid = store.create_run(title="做一个小红书", workflow_name="deliberative_blueprint")
+        _seed_spec(store, rid, "做一个小红书")
+        stage = AlignStage(
+            store=store,
+            provider=pb.MockLLMProvider(responder=base),
+            workspace_root=tmp_path,
+            trace_dir=tmp_path / "runs",
+        )
+        r0_spec = stage.run_four_agent_deliberation(
+            run_id=rid, raw_goal="做一个小红书", workspace_mode="greenfield"
+        )
+
+        # Invalid ruling ID -> HTTP 400 and status/revision stay untouched
+        before = store.get_run(rid)
+        bad = client.post(
+            f"/api/runs/{rid}/command",
+            json={
+                "action": "ask_and_repair",
+                "stage": "align_deliberation",
+                "target_id": "human_rulings",
+                "message": json.dumps({"rulings": {"HD-999": {"answer": "无效"}}}),
+            },
+        )
+        assert bad.status_code == 400
+        assert store.get_run(rid)["status"] == c.RunStatus.AWAITING_HUMAN
+        assert store.get_run(rid)["state_revision"] == before["state_revision"]
+
+        # Concurrent execute_ask_and_repair on the same run_id is rejected via per-run mutex
+        block_ruling["enabled"] = True
+        results: list[object] = []
+
+        def first_ruling() -> None:
+            try:
+                results.append(
+                    supervisor.execute_ask_and_repair(
+                        rid,
+                        stage="align_deliberation",
+                        target_id="human_rulings",
+                        message=json.dumps(
+                            {
+                                "round_index": 0,
+                                "spec_hash": r0_spec.content_hash,
+                                "rulings": {
+                                    "HD-1": {
+                                        "option_id": "opt-b",
+                                        "answer": "按页分页加载（每页20条）",
+                                    }
+                                },
+                            },
+                            ensure_ascii=False,
+                        ),
+                        actor="human",
+                        expected_revision=None,
+                    )
+                )
+            except Exception as exc:  # pragma: no cover - asserted below
+                results.append(exc)
+
+        t1 = threading.Thread(target=first_ruling)
+        t1.start()
+        try:
+            assert entered.wait(timeout=10.0)
+            with pytest.raises(ConcurrencyConflictError):
+                supervisor.execute_ask_and_repair(
+                    rid,
+                    stage="align_deliberation",
+                    target_id=None,
+                    message="并发重入追问",
+                    actor="human",
+                    expected_revision=None,
+                )
+        finally:
+            release.set()
+            block_ruling["enabled"] = False
+            t1.join(timeout=10.0)
+        assert len(results) == 1 and isinstance(results[0], dict)
+
+        # Projection reflects completed human ruling + cleared blocker
+        proj = client.get(f"/api/runs/{rid}").json()["projection"]
+        fa = proj["deliberation"]["stage1"]["four_agent"]
+        assert fa["active_phase"] == "ready"
+        assert fa["rounds"][0]["pending_decisions"][0]["chosen_option_id"] == "opt-b"
+        assert proj["spec"]["open_ambiguities"][0]["answer"] == "按页分页加载（每页20条）"
+
+
+def test_four_agent_resume_node_routes_to_critic_despite_pre_critic_minority_note(
+    tmp_path: Path,
+) -> None:
+    """Answered ambiguities must enter 4-agent critic even with a stale blocking note."""
+    from olympus.graph.loader import load_workflow
+
+    base_wf = load_workflow("deliberative_blueprint")
+    four_agent_nodes = [
+        node.model_copy(
+            update={"params": {**node.params, "four_agent": True}}
+        )
+        if node.type == "critic_parallel"
+        else node
+        for node in base_wf.nodes
+    ]
+    wf = base_wf.model_copy(update={"nodes": four_agent_nodes})
+
+    store = RunStore(tmp_path / "olympus.db")
+    supervisor = RunSupervisor(
+        store=store,
+        workspace_root=tmp_path,
+        artifacts_root=tmp_path / "runs",
+    )
+    rid = store.create_run(title="赛车小游戏", workflow_name="deliberative_blueprint")
+    spec = c.GoalSpec(
+        spec_id="SPEC-RACE-1",
+        version=2,
+        goal="做一款页面赛车小游戏。",
+        deliverable_kind=c.DeliverableKind.WEB_APP,
+        requirements=[
+            c.RequirementItem(
+                id="REQ-1",
+                description="玩家可控制赛车在赛道上躲避障碍并计分。",
+                acceptance_criteria=["WHEN 玩家按下方向键 THE SYSTEM SHALL 移动赛车并更新分数"],
+            )
+        ],
+        open_ambiguities=[
+            c.AmbiguityItem(
+                id="AMB-1",
+                question="视角形式？",
+                impact="决定画面渲染方式",
+                options=["2D 俯视", "伪 3D 追逐"],
+                default_assumption="2D 俯视",
+                blocking=True,
+                answer="伪 3D 追逐",
+            )
+        ],
+        minority_notes=[
+            c.CritiqueNote(
+                id="NOTE-1",
+                perspective="product",
+                severity=c.CritiqueSeverity.BLOCKING,
+                summary="残留的前置阻断笔记不应导致跳过四角色多体讨论",
+                evidence_refs=["Raw user goal"],
+                resolved=False,
+            )
+        ],
+        status=c.SpecStatus.AWAITING_HUMAN,
+    )
+    store.save_spec(rid, spec, actor="zeus")
+    store.set_run_status(rid, c.RunStatus.AWAITING_HUMAN, actor="supervisor", stage="graph")
+
+    snap = store.get_run(rid)
+    assert supervisor.resume_node(wf, snap) == "critic"
+
+    # Unanswered blocking ambiguity must stay at gate_spec (do not prematurely run critic).
+    unanswered = spec.model_copy(
+        update={
+            "open_ambiguities": [spec.open_ambiguities[0].model_copy(update={"answer": None})]
+        }
+    )
+    store.save_spec(rid, unanswered, actor="align")
+    assert supervisor.resume_node(wf, store.get_run(rid)) == "gate_spec"
+
+
+def test_corrupted_stage1_summary_surfaces_error_and_fails_closed_in_resume_node(
+    tmp_path: Path,
+) -> None:
+    """Corrupted deliberation-align.json must surface in projection and fail closed on resume."""
+    from olympus.graph.loader import load_workflow
+    from olympus.web.projection import build_run_projection
+
+    base_wf = load_workflow("deliberative_blueprint")
+    four_agent_nodes = [
+        node.model_copy(update={"params": {**node.params, "four_agent": True}})
+        if node.type == "critic_parallel"
+        else node
+        for node in base_wf.nodes
+    ]
+    wf = base_wf.model_copy(update={"nodes": four_agent_nodes})
+
+    store = RunStore(tmp_path / "olympus.db")
+    artifacts_root = tmp_path / "runs"
+    supervisor = RunSupervisor(
+        store=store,
+        workspace_root=tmp_path,
+        artifacts_root=artifacts_root,
+    )
+    rid = store.create_run(title="损坏摘要校验", workflow_name="deliberative_blueprint")
+    spec = c.GoalSpec(
+        spec_id="SPEC-CORRUPT-1",
+        version=1,
+        goal="测试摘要损坏的 fail-closed 行为。",
+        deliverable_kind=c.DeliverableKind.WEB_APP,
+        requirements=[
+            c.RequirementItem(
+                id="REQ-1",
+                description="摘要损坏时不得静默跳过四角色评审。",
+                acceptance_criteria=["WHEN 摘要损坏 THE SYSTEM SHALL 显式报错并暴露告警"],
+            )
+        ],
+        open_ambiguities=[],
+        status=c.SpecStatus.AWAITING_HUMAN,
+    )
+    store.save_spec(rid, spec, actor="align")
+    store.set_run_status(rid, c.RunStatus.AWAITING_HUMAN, actor="supervisor", stage="graph")
+
+    align_file = artifacts_root / rid / "deliberation-align.json"
+    align_file.parent.mkdir(parents=True, exist_ok=True)
+    align_file.write_text("{corrupted-json", encoding="utf-8")
+
+    # 1. Read-only projection stays 200-resilient but surfaces explicit corruption_error.
+    proj = build_run_projection(store, tmp_path, rid, artifacts_root=artifacts_root)
+    s1 = proj["deliberation"]["stage1"]
+    assert s1["corruption_error"] is not None
+    assert "deliberation-align.json" in s1["corruption_error"]
+
+    # 2. Supervisor resume_node fails closed instead of silently skipping critic to gate_spec.
+    with pytest.raises(ValueError, match="Corrupted deliberation-align.json"):
+        supervisor.resume_node(wf, store.get_run(rid))
+
+    # 3. Valid legacy summary without four_agent still routes into 4-agent critic.
+    align_file.write_text(
+        c.DeliberationSummary(stage="align_deliberation").model_dump_json(),
+        encoding="utf-8",
+    )
+    assert supervisor.resume_node(wf, store.get_run(rid)) == "critic"

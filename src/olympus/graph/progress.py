@@ -174,6 +174,26 @@ def _is_superseded_legacy_cursor(
     return False
 
 
+def _plan_precedes_workflow_promotion(
+    events: Sequence[RunEvent],
+    current_workflow: str,
+) -> bool:
+    """Return True when the run was promoted into ``current_workflow`` after its latest plan."""
+    promoted_after_plan = False
+    for event in events:
+        if event.event_type == "plan.saved":
+            promoted_after_plan = False
+        elif event.event_type == "run.workflow_promoted":
+            to_wf = event.payload.get("to_workflow")
+            from_wf = event.payload.get("from_workflow")
+            promoted_after_plan = (
+                isinstance(to_wf, str)
+                and to_wf == current_workflow
+                and from_wf != current_workflow
+            )
+    return promoted_after_plan
+
+
 def resolve_resume_node(
     definition: WorkflowDefinition,
     snap: Mapping[str, Any],
@@ -216,13 +236,16 @@ def resolve_resume_node(
         and is_plan_bound_to_upstream(store, run_id, snap)
     ):
         plan_design = snap.get("design") if snap["plan"].design_id is not None else None
-        if "validate_plan" in names and validate_plan_topology(
+        if ("validate_plan" in names or "plan" in names) and validate_plan_topology(
             snap["plan"],
             snap.get("spec"),
             design=plan_design,
             topology=definition.topology,
         ):
-            return "validate_plan"
+            if "plan" in names and _plan_precedes_workflow_promotion(events, definition.name):
+                return "plan"
+            if "validate_plan" in names:
+                return "validate_plan"
         if definition.stop_after == "execute" and "execute" in names:
             return "execute"
         # Re-enter the terminal gate so the graph records its final routed/END events.

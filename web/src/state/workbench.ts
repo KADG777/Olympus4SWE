@@ -140,7 +140,7 @@ export interface DialogConfig {
   defaultValue: string;
   placeholder?: string;
   requireNonEmpty: boolean;
-  onConfirm: (text: string) => Promise<void>;
+  onConfirm: (text: string) => Promise<unknown>;
 }
 
 export type AttemptDetail =
@@ -1356,14 +1356,14 @@ export class Workbench {
   }
 
   /** Post a command bound to the revision on screen; a 409 applies the fresh projection. */
-  async sendCommand(body: CommandBody, successMessage: string, runId = this.state.runId): Promise<void> {
+  async sendCommand(body: CommandBody, successMessage: string, runId = this.state.runId): Promise<boolean> {
     const s = this.state;
-    if (!runId || runId !== s.runId || s.projection?.run_id !== runId) return;
+    if (!runId || runId !== s.runId || s.projection?.run_id !== runId) return false;
     const result = await executeRunCommand(runId, s.projection.state_revision, body);
-    if (this.state.runId !== runId) return;
+    if (this.state.runId !== runId) return false;
     if (result.kind === "network_error" || result.kind === "rejected") {
       this.toast(result.message);
-      return;
+      return false;
     }
     if (result.kind === "conflict") {
       if (result.projection) {
@@ -1371,11 +1371,12 @@ export class Workbench {
         this.refreshRuns().catch(() => undefined);
       }
       this.toast(result.message);
-      return;
+      return false;
     }
     this.applyProjection(result.projection);
     this.refreshRuns().catch(() => undefined);
     this.toast(successMessage);
+    return true;
   }
 
   recoveryPending(): boolean {
@@ -1404,8 +1405,8 @@ export class Workbench {
     );
   }
 
-  promoteToExecute(): Promise<void> {
-    return this.sendCommand(
+  async promoteToExecute(): Promise<void> {
+    await this.sendCommand(
       { action: "promote_to_execute", workflow_name: "full_sdlc_tdd" },
       tr("已升级为 full_sdlc_tdd，启动沙盒代码执行"),
     );
@@ -1415,8 +1416,8 @@ export class Workbench {
     return this.sendRecoveryCommand({ action: "retry_workflow" }, tr("已请求从断点继续执行"));
   }
 
-  requestRevision(feedback: string): Promise<void> {
-    return this.sendCommand(
+  async requestRevision(feedback: string): Promise<void> {
+    await this.sendCommand(
       { action: "request_revision", feedback: feedback.trim() },
       tr("已提交修订请求，工作流从需求对齐阶段重新启动"),
     );
@@ -1424,10 +1425,10 @@ export class Workbench {
 
   async askAndRepair(
     stage: DeliberationStageKind, targetId: string | null, message: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const cleaned = message.trim();
-    if (!cleaned) return;
-    await this.sendCommand(
+    if (!cleaned) return false;
+    return this.sendCommand(
       { action: "ask_and_repair", stage, target_id: targetId || null, message: cleaned },
       tr("已提交局部定向修复，等待刷新讨论结果"),
     );

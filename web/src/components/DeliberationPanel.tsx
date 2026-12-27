@@ -13,7 +13,7 @@ export function DeliberationPanel({ workbench, state }: { workbench: Workbench; 
   const stage1 = deliberation?.stage1 ?? null;
   const stage2 = deliberation?.stage2 ?? null;
   if (!projection || (!stage1 && !stage2)) return null;
-  const runAction = async (fn: () => Promise<void>) => {
+  const runAction = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     try { await fn(); } finally { setBusy(false); }
   };
@@ -21,8 +21,10 @@ export function DeliberationPanel({ workbench, state }: { workbench: Workbench; 
     <div className="delib-shell" id="deliberation-panel" aria-label={t("多体讨论工作台")}>
       {stage1 ? (
         <Stage1DeliberationPanel
+          runId={projection.run_id}
           stage1={stage1}
           spec={projection.spec}
+          specApproved={Boolean(projection.spec_approved)}
           hasStage2={Boolean(stage2)}
           busy={busy}
           runAction={runAction}

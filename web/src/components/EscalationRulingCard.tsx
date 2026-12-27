@@ -10,9 +10,11 @@ import {
   ChevronRight,
   FileText,
   GitBranch,
+  MessageSquare,
   PenLine,
   Scale,
   ShieldAlert,
+  Sparkles,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -22,22 +24,33 @@ import {
   resolveEscalation,
   type EscalationResolveResponse,
   type EscalationView,
+  type FourAgentSpecPreview,
+  type PostApproveAction,
   type SymmetricOptionView,
 } from "../api/zeusClient";
 import { useT } from "../i18n";
 import { cn } from "../lib/cn";
+import {
+  getDistinctOptionSummary,
+  isPlaceholderFailureCost,
+  resolveEscalationDisplay,
+} from "../lib/escalationDisplay";
 import { isView, type View } from "../lib/labels";
+import { FourAgentSpecPreviewCard } from "./FourAgentSpecPreviewCard";
+import { InlineCodeText } from "./InlineCodeText";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 
 export interface EscalationRulingCardProps {
   escalation: EscalationView;
   compact?: boolean;
+  embedded?: boolean;
   onResolved: (escalation: EscalationView, result?: EscalationResolveResponse) => void;
   onConflictRefresh: () => void;
   onNavigateRun: (runId: string, view?: View) => void;
   onOpenNyxDoc: (ref: string) => void;
   onJumpToThread?: (threadId: string) => void;
+  onDiscussInChat?: (escalation: EscalationView) => void;
 }
 
 function generateRequestId(): string {
@@ -49,9 +62,14 @@ function generateRequestId(): string {
 
 function parseRunRef(ref: string): { runId: string; view: View } | null {
   const trimmed = ref.trim();
-  const pathMatch = /^\/?runs\/([^/#?]+)(?:\/([a-z_]+))?(?:#([a-z_]+))?$/i.exec(trimmed);
+  const pathMatch =
+    /^\/?runs\/([^/#?]+)(?:\/([a-z_]+))?(?:\?([^#]*))?(?:#([a-z_]+))?$/i.exec(trimmed);
   if (pathMatch) {
-    const rawView = pathMatch[2] || pathMatch[3] || "topology";
+    const queryTab = pathMatch[3]
+      ? new URLSearchParams(pathMatch[3]).get("tab")?.trim().toLowerCase()
+      : null;
+    const rawView =
+      pathMatch[2] || pathMatch[4] || (queryTab === "spec" ? "design" : "topology");
     return {
       runId: decodeURIComponent(pathMatch[1]),
       view: isView(rawView) ? rawView : "topology",
@@ -64,6 +82,29 @@ function parseRunRef(ref: string): { runId: string; view: View } | null {
       runId: shortMatch[1],
       view: isView(rawView) ? rawView : "topology",
     };
+  }
+  return null;
+}
+
+function buildInitialForkRulings(
+  preview: FourAgentSpecPreview | null | undefined,
+): Record<string, string> {
+  const initial: Record<string, string> = {};
+  for (const fork of preview?.decision_forks ?? []) {
+    if (fork.chosen_option_id && fork.chosen_option_id.trim()) {
+      initial[fork.decision_id] = fork.chosen_option_id.trim();
+    }
+  }
+  return initial;
+}
+
+function toPostApproveAction(optionId: string | null): PostApproveAction | null {
+  if (
+    optionId === "handoff_hermes" ||
+    optionId === "promote_design" ||
+    optionId === "revise_only"
+  ) {
+    return optionId;
   }
   return null;
 }
@@ -112,24 +153,34 @@ function extractChosenLabel(escalation: EscalationView): string {
 export function EscalationRulingCard({
   escalation,
   compact = false,
+  embedded = false,
   onResolved,
   onConflictRefresh,
   onNavigateRun,
   onOpenNyxDoc,
   onJumpToThread,
+  onDiscussInChat,
 }: EscalationRulingCardProps) {
   const t = useT();
   const options: SymmetricOptionView[] = escalation.options || [];
+  const specPreview = escalation.spec_preview ?? null;
+  const isFourAgentSpecRuling =
+    escalation.pause_kind === "four_agent_spec_ruling" && Boolean(specPreview);
+  const canHandoffToHermes = specPreview ? specPreview.can_handoff_to_hermes !== false : true;
   const isActionable =
     escalation.scope === "user_inbox" && escalation.status === "awaiting_user";
 
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
+  const [forkRulings, setForkRulings] = useState<Record<string, string>>(() =>
+    buildInitialForkRulings(escalation.spec_preview),
+  );
   const [rulingMessage, setRulingMessage] = useState("");
   const [saveProfileRule, setSaveProfileRule] = useState(false);
   const [profileRuleText, setProfileRuleText] = useState(
     escalation.profile_rule_suggestion || "",
   );
   const requestIdRef = useRef<{ draftKey: string; requestId: string } | null>(null);
+  const submittingRef = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fencedNotice, setFencedNotice] = useState(escalation.status === "fenced");
@@ -145,37 +196,128 @@ export function EscalationRulingCard({
   const [overriding, setOverriding] = useState(false);
 
   useEffect(() => {
+    setSelectedOptionId(null);
+    setRulingMessage("");
+    setForkRulings(buildInitialForkRulings(escalation.spec_preview));
+    setError(null);
+    requestIdRef.current = null;
+  }, [escalation.escalation_id]);
+
+  useEffect(() => {
     setProfileRuleText(escalation.profile_rule_suggestion || "");
     setFencedNotice(escalation.status === "fenced");
   }, [escalation.escalation_id, escalation.profile_rule_suggestion, escalation.status]);
 
+  useEffect(() => {
+    if (selectedOptionId && !options.some((opt) => opt.option_id === selectedOptionId)) {
+      setSelectedOptionId(null);
+    }
+  }, [options, selectedOptionId]);
+
+  const display = resolveEscalationDisplay(
+    escalation.question_summary,
+    escalation.raw_error,
+  );
+  const recommendedOptionId = escalation.recommended_option_id || null;
   const evidence = escalation.hermes_evidence || [];
   const limitations = escalation.known_limitations || [];
   const groundingRefs = escalation.grounding_refs || [];
   const hasEvidenceBlock =
-    evidence.length > 0 || limitations.length > 0 || Boolean(escalation.residual_risk?.trim());
+    Boolean(display.rawError) ||
+    evidence.length > 0 ||
+    limitations.length > 0 ||
+    Boolean(escalation.residual_risk?.trim());
 
-  const selectedOption = options.find((opt) => opt.option_id === selectedOptionId) || null;
-  const canSubmit =
-    !submitting &&
-    (options.length > 0
-      ? Boolean(selectedOptionId || rulingMessage.trim())
-      : Boolean(rulingMessage.trim()));
+  const initialForkRulings = buildInitialForkRulings(specPreview);
+  const changedForkRulings: Record<string, string> = {};
+  for (const [decisionId, optionId] of Object.entries(forkRulings)) {
+    const cleanDecisionId = decisionId.trim();
+    const cleanOptionId = optionId.trim();
+    if (
+      cleanDecisionId &&
+      cleanOptionId &&
+      initialForkRulings[cleanDecisionId] !== cleanOptionId
+    ) {
+      changedForkRulings[cleanDecisionId] = cleanOptionId;
+    }
+  }
+  const hasForkSelection = Object.keys(changedForkRulings).length > 0;
+  const trimmedNote = rulingMessage.trim();
+  const hasSubstantiveNote = isFourAgentSpecRuling
+    ? Boolean(trimmedNote) && trimmedNote.toLowerCase() !== "approve"
+    : Boolean(trimmedNote);
 
-  async function handleConfirm() {
-    if (!canSubmit) return;
+  const canSubmit = (() => {
+    if (submitting) return false;
+    if (isFourAgentSpecRuling) {
+      if (selectedOptionId === "handoff_hermes" || selectedOptionId === "promote_design") {
+        return canHandoffToHermes;
+      }
+      if (selectedOptionId === "revise_only") {
+        return hasSubstantiveNote || hasForkSelection;
+      }
+      if (selectedOptionId) {
+        return true;
+      }
+      return hasSubstantiveNote;
+    }
+    return options.length > 0
+      ? Boolean(selectedOptionId || trimmedNote)
+      : Boolean(trimmedNote);
+  })();
+
+  async function submitRuling(overrideOptionId?: string | null) {
+    const effectiveOptionId =
+      overrideOptionId !== undefined ? overrideOptionId : selectedOptionId;
+    const effectiveOption =
+      options.find((opt) => opt.option_id === effectiveOptionId) || null;
+    if (submitting || submittingRef.current) return;
+    if (isFourAgentSpecRuling) {
+      if (
+        (effectiveOptionId === "handoff_hermes" || effectiveOptionId === "promote_design") &&
+        !canHandoffToHermes
+      ) {
+        return;
+      }
+      if (
+        effectiveOptionId === "revise_only" &&
+        !hasSubstantiveNote &&
+        !hasForkSelection
+      ) {
+        return;
+      }
+      if (!effectiveOptionId && !hasSubstantiveNote) return;
+    } else {
+      const allowed =
+        options.length > 0
+          ? Boolean(effectiveOptionId || trimmedNote)
+          : Boolean(trimmedNote);
+      if (!allowed) return;
+    }
+
+    submittingRef.current = true;
     setSubmitting(true);
     setError(null);
-    const effectiveMessage =
-      rulingMessage.trim() ||
-      (selectedOption ? `${selectedOption.option_id}: ${selectedOption.label}` : "");
+    const effectiveMessage = isFourAgentSpecRuling
+      ? trimmedNote
+      : trimmedNote ||
+        (effectiveOption ? `${effectiveOption.option_id}: ${effectiveOption.label}` : "");
     const effectiveRuleText = saveProfileRule ? profileRuleText.trim() || null : null;
+    const postApproveAction = isFourAgentSpecRuling
+      ? toPostApproveAction(effectiveOptionId)
+      : null;
+    const approveGate =
+      isFourAgentSpecRuling && postApproveAction !== null
+        ? postApproveAction !== "revise_only"
+        : undefined;
     const draftKey = JSON.stringify([
       escalation.escalation_id,
-      selectedOptionId ?? "",
+      effectiveOptionId ?? "",
       effectiveMessage,
       saveProfileRule,
       effectiveRuleText ?? "",
+      isFourAgentSpecRuling ? changedForkRulings : null,
+      postApproveAction ?? "",
     ]);
     if (!requestIdRef.current || requestIdRef.current.draftKey !== draftKey) {
       requestIdRef.current = { draftKey, requestId: generateRequestId() };
@@ -184,8 +326,15 @@ export function EscalationRulingCard({
     try {
       const result = await resolveEscalation(escalation.escalation_id, {
         ruling_request_id: rulingRequestId,
-        selected_option_id: selectedOptionId,
+        selected_option_id: effectiveOptionId,
         ruling_message: effectiveMessage,
+        ...(isFourAgentSpecRuling
+          ? {
+              fork_rulings: changedForkRulings,
+              post_approve_action: postApproveAction,
+              approve_gate: approveGate ?? null,
+            }
+          : {}),
         save_profile_rule: saveProfileRule,
         profile_rule_text: effectiveRuleText,
       });
@@ -201,8 +350,14 @@ export function EscalationRulingCard({
         setError(err instanceof Error ? err.message : t("提交裁决失败"));
       }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
+  }
+
+  async function handleConfirm() {
+    if (!canSubmit) return;
+    await submitRuling();
   }
 
   async function handleOverride() {
@@ -286,12 +441,12 @@ export function EscalationRulingCard({
               <Check className="size-3" />
               <span>{badge.label}</span>
             </UiBadge>
-            <span className="esc-receipt-question text-sm font-medium text-foreground">
-              {escalation.question_summary}
+            <span className="esc-receipt-question min-w-0 break-words [overflow-wrap:anywhere] text-sm font-medium text-foreground">
+              <InlineCodeText text={display.headline} />
             </span>
             {chosen && (
-              <span className="esc-receipt-choice rounded-md border border-border bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
-                {chosen}
+              <span className="esc-receipt-choice max-w-full break-words [overflow-wrap:anywhere] rounded-md border border-border bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
+                <InlineCodeText text={chosen} />
               </span>
             )}
           </div>
@@ -354,7 +509,7 @@ export function EscalationRulingCard({
                       size="xs"
                       variant={active ? "secondary" : "outline"}
                       className={cn(
-                        "esc-override-opt",
+                        "esc-override-opt h-auto min-h-6 max-w-full whitespace-normal py-1 text-left break-words [overflow-wrap:anywhere]",
                         active && "border-primary text-foreground",
                       )}
                       data-selected={active ? "true" : "false"}
@@ -365,7 +520,7 @@ export function EscalationRulingCard({
                         }
                       }}
                     >
-                      {opt.option_id} · {opt.label}
+                      <InlineCodeText text={`${opt.option_id} · ${opt.label}`} />
                     </Button>
                   );
                 })}
@@ -414,87 +569,134 @@ export function EscalationRulingCard({
 
   const gridColsClass =
     options.length === 2
-      ? "sm:grid-cols-2"
-      : options.length >= 3
-        ? "sm:grid-cols-3"
-        : "grid-cols-1";
+      ? "@[500px]:grid-cols-2"
+      : options.length === 4
+        ? "@[520px]:grid-cols-2"
+        : options.length >= 3
+          ? "@[520px]:grid-cols-2 @[720px]:grid-cols-3"
+          : "";
+  const detailCount =
+    (display.rawError ? 1 : 0) +
+    evidence.length +
+    limitations.length +
+    (escalation.residual_risk ? 1 : 0);
 
   return (
     <section
       className={cn(
-        "esc-card flex flex-col gap-3.5 rounded-xl border border-border bg-card shadow-2xs",
-        compact ? "p-3.5" : "p-4",
+        "esc-card @container flex min-w-0 flex-col gap-3",
+        embedded
+          ? "p-3.5 sm:px-4 sm:py-3.5"
+          : cn("rounded-xl border border-border bg-card shadow-2xs", compact ? "p-3.5" : "p-4"),
       )}
       data-escalation-id={escalation.escalation_id}
       data-status={escalation.status}
       data-risk-tier={escalation.risk_tier}
-      aria-label={escalation.question_summary}
+      aria-label={display.headline}
     >
-      <header className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <UiBadge variant="warning" size="default">
-            <Scale className="size-3" />
-            <span>
-              {t("Hermes → Zeus 强上报")} · {escalation.status}
-            </span>
-          </UiBadge>
-          {escalation.project_slug && (
-            <UiBadge variant="secondary" size="default" className="font-mono">
-              {escalation.project_slug}
+      {!embedded && (
+        <header className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <UiBadge variant="warning" size="default">
+              <Scale className="size-3" />
+              <span>
+                {t("Hermes → Zeus 强上报")} · {escalation.status}
+              </span>
             </UiBadge>
-          )}
-        </div>
-        <div className="flex items-center gap-2">
-          <span className="font-mono text-2xs text-muted-foreground tabular-nums">
-            {escalation.escalation_id} · {escalation.risk_tier}
-          </span>
-          {onJumpToThread && escalation.zeus_thread_id && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              className="esc-jump-thread"
-              onClick={() => onJumpToThread(escalation.zeus_thread_id)}
-            >
-              <span>{t("前往对应对话")}</span>
-              <ArrowUpRight className="size-3" />
-            </Button>
-          )}
-        </div>
-      </header>
+            {escalation.project_slug && (
+              <UiBadge variant="secondary" size="default" className="font-mono">
+                {escalation.project_slug}
+              </UiBadge>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-2xs text-muted-foreground tabular-nums">
+              {escalation.escalation_id} · {escalation.risk_tier}
+            </span>
+            {onJumpToThread && escalation.zeus_thread_id && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="esc-jump-thread"
+                onClick={() => onJumpToThread(escalation.zeus_thread_id)}
+              >
+                <span>{t("前往对应对话")}</span>
+                <ArrowUpRight className="size-3" />
+              </Button>
+            )}
+          </div>
+        </header>
+      )}
 
-      <h3 className="esc-question text-sm font-semibold leading-snug tracking-tight text-foreground">
-        {escalation.question_summary}
+      <h3 className="esc-question min-w-0 break-words [overflow-wrap:anywhere] text-sm font-semibold leading-relaxed tracking-tight text-foreground">
+        <InlineCodeText text={display.headline} />
       </h3>
+
+      {isFourAgentSpecRuling && specPreview && (
+        <FourAgentSpecPreviewCard
+          preview={specPreview}
+          forkRulings={forkRulings}
+          onSelectForkOption={(decisionId, optionId) =>
+            setForkRulings((prev) => ({ ...prev, [decisionId]: optionId }))
+          }
+          onOpenAriadneDebate={() => onNavigateRun(specPreview.run_id, "design")}
+          disabled={submitting}
+        />
+      )}
 
       {options.length > 0 && (
         <div
-          className={cn("esc-options-grid grid grid-cols-1 gap-2.5", gridColsClass)}
+          className={cn("esc-options-grid grid min-w-0 grid-cols-1 gap-2.5", gridColsClass)}
           role="radiogroup"
-          aria-label={escalation.question_summary}
+          aria-label={display.headline}
         >
           {options.map((opt) => {
             const isSelected = selectedOptionId === opt.option_id;
+            const isRecommended = recommendedOptionId === opt.option_id;
+            const isMutatingFourAgentOption =
+              isFourAgentSpecRuling &&
+              (opt.option_id === "handoff_hermes" || opt.option_id === "promote_design");
+            const isOptionDisabled =
+              submitting || (isMutatingFourAgentOption && !canHandoffToHermes);
+            const distinctSummary = getDistinctOptionSummary(opt.label, opt.summary);
+            const showFailureCost = !isPlaceholderFailureCost(opt.failure_cost);
             return (
               <button
                 key={opt.option_id}
                 type="button"
                 role="radio"
                 aria-checked={isSelected}
+                disabled={isOptionDisabled}
+                aria-disabled={isOptionDisabled ? "true" : undefined}
                 className={cn(
-                  "esc-option-card group flex flex-col justify-between rounded-lg border p-3 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                  isSelected
-                    ? "border-primary bg-primary/[0.04] ring-1 ring-primary"
-                    : "border-border bg-background hover:border-input hover:bg-accent/40",
+                  "esc-option-card group flex min-w-0 flex-col justify-between rounded-lg border p-3 text-left transition-[border-color,background-color,box-shadow,transform] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  isOptionDisabled
+                    ? "cursor-not-allowed border-border/70 bg-muted/35 opacity-55"
+                    : "cursor-pointer active:scale-[0.99]",
+                  !isOptionDisabled &&
+                    (isSelected
+                      ? "border-primary bg-primary/[0.05] ring-1 ring-primary shadow-2xs"
+                      : isRecommended
+                        ? "border-primary/40 bg-primary/[0.02] hover:border-primary/65 hover:bg-primary/[0.045]"
+                        : "border-border bg-background hover:border-input hover:bg-accent/40"),
                 )}
                 data-option-id={opt.option_id}
                 data-baseline={opt.is_do_nothing_baseline ? "true" : "false"}
+                data-recommended={isRecommended ? "true" : "false"}
                 data-selected={isSelected ? "true" : "false"}
-                onClick={() => setSelectedOptionId(opt.option_id)}
+                data-disabled={isOptionDisabled ? "true" : "false"}
+                onClick={() => {
+                  if (isOptionDisabled) return;
+                  setSelectedOptionId(opt.option_id);
+                  if (isMutatingFourAgentOption) {
+                    void submitRuling(opt.option_id);
+                  }
+                }}
               >
-                <div className="flex flex-col gap-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-2">
+                <div className="flex min-w-0 flex-col gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5">
+                    <span className="inline-flex min-w-0 items-center gap-2">
                       <span
                         aria-hidden="true"
                         className={cn(
@@ -507,8 +709,9 @@ export function EscalationRulingCard({
                         {isSelected && <span className="size-1.5 rounded-full bg-primary-foreground" />}
                       </span>
                       <span
+                        title={opt.option_id}
                         className={cn(
-                          "inline-flex h-5 min-w-5 items-center justify-center rounded px-1.5 font-mono text-2xs font-semibold",
+                          "inline-block max-w-full break-all rounded px-1.5 py-0.5 font-mono text-2xs font-semibold leading-tight",
                           isSelected
                             ? "bg-primary text-primary-foreground"
                             : "border border-border bg-secondary text-foreground",
@@ -517,29 +720,45 @@ export function EscalationRulingCard({
                         {opt.option_id}
                       </span>
                     </span>
-                    {opt.is_do_nothing_baseline && (
-                      <UiBadge className="esc-baseline-tag shrink-0" variant="outline" size="sm">
-                        {t("基线")}
-                      </UiBadge>
-                    )}
+                    <span className="inline-flex flex-wrap items-center gap-1 shrink-0">
+                      {isRecommended && (
+                        <UiBadge
+                          className="esc-recommended-tag shrink-0 font-semibold"
+                          variant="info"
+                          size="sm"
+                        >
+                          <Sparkles className="size-2.5 shrink-0" aria-hidden="true" />
+                          <span>{t("建议")}</span>
+                        </UiBadge>
+                      )}
+                      {opt.is_do_nothing_baseline && (
+                        <UiBadge className="esc-baseline-tag shrink-0" variant="outline" size="sm">
+                          {t("基线")}
+                        </UiBadge>
+                      )}
+                    </span>
                   </div>
-                  <strong className="text-xs font-semibold leading-snug text-foreground">
-                    {opt.label}
+                  <strong className="min-w-0 break-words [overflow-wrap:anywhere] text-[13px] font-semibold leading-snug text-foreground">
+                    <InlineCodeText text={opt.label} />
                   </strong>
-                  <p className="text-xs leading-relaxed text-muted-foreground">
-                    {opt.summary}
-                  </p>
+                  {distinctSummary && (
+                    <p className="min-w-0 break-words [overflow-wrap:anywhere] text-xs leading-relaxed text-muted-foreground">
+                      <InlineCodeText text={distinctSummary} />
+                    </p>
+                  )}
                 </div>
 
-                <div className="esc-failure-cost mt-3 flex flex-col gap-1 rounded-md border border-border/60 bg-muted/40 px-2.5 py-2">
-                  <span className="inline-flex items-center gap-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    <AlertTriangle className="size-3 shrink-0 text-warning" />
-                    <span>{t("失败代价")}</span>
-                  </span>
-                  <span className="text-xs leading-snug text-foreground/85">
-                    {opt.failure_cost}
-                  </span>
-                </div>
+                {showFailureCost && (
+                  <div className="esc-failure-cost mt-3 flex min-w-0 flex-col gap-1 rounded-md border border-border/60 bg-muted/40 px-2.5 py-2">
+                    <span className="inline-flex items-center gap-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      <AlertTriangle className="size-3 shrink-0 text-warning" />
+                      <span>{t("失败代价")}</span>
+                    </span>
+                    <span className="min-w-0 break-words [overflow-wrap:anywhere] text-xs leading-snug text-foreground/85">
+                      <InlineCodeText text={opt.failure_cost} />
+                    </span>
+                  </div>
+                )}
               </button>
             );
           })}
@@ -547,12 +766,35 @@ export function EscalationRulingCard({
       )}
 
       {hasEvidenceBlock && (
-        <details className="esc-evidence group rounded-lg border border-border/80 bg-background/70">
-          <summary className="flex cursor-pointer list-none items-center gap-1.5 px-3 py-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
-            <ChevronRight className="size-3.5 transition-transform duration-150 group-open:rotate-90" />
-            <span>{t("证据与局限性")}</span>
+        <details
+          className="esc-evidence group rounded-lg border border-border/80 bg-background/70"
+          data-has-raw-error={display.rawError ? "true" : "false"}
+          data-legacy-folded={display.isLegacyFolded ? "true" : "false"}
+        >
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+            <span className="inline-flex items-center gap-1.5">
+              <ChevronRight className="size-3.5 shrink-0 transition-transform duration-150 group-open:rotate-90" />
+              <span>
+                {display.rawError ? t("查看原始报错与证据") : t("技术细节与证据")}
+              </span>
+            </span>
+            {detailCount > 0 && (
+              <span className="rounded-full bg-secondary/80 px-1.5 py-0.5 font-mono text-3xs tabular-nums text-muted-foreground">
+                {detailCount}
+              </span>
+            )}
           </summary>
           <div className="flex flex-col gap-2.5 border-t border-border/70 px-3 py-2.5 text-xs">
+            {display.rawError && (
+              <div>
+                <div className="mb-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  {t("原始报错")}
+                </div>
+                <pre className="esc-raw-error m-0 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border/70 bg-muted/50 p-2.5 font-mono text-2xs leading-relaxed text-foreground/90">
+                  {display.rawError}
+                </pre>
+              </div>
+            )}
             {evidence.length > 0 && (
               <div>
                 <div className="mb-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -560,7 +802,9 @@ export function EscalationRulingCard({
                 </div>
                 <ul className="m-0 flex flex-col gap-1 pl-4 text-foreground/90">
                   {evidence.map((item, idx) => (
-                    <li key={idx}>{item}</li>
+                    <li key={idx} className="min-w-0 break-words [overflow-wrap:anywhere]">
+                      <InlineCodeText text={item} />
+                    </li>
                   ))}
                 </ul>
               </div>
@@ -572,7 +816,9 @@ export function EscalationRulingCard({
                 </div>
                 <ul className="m-0 flex flex-col gap-1 pl-4 text-foreground/90">
                   {limitations.map((item, idx) => (
-                    <li key={idx}>{item}</li>
+                    <li key={idx} className="min-w-0 break-words [overflow-wrap:anywhere]">
+                      <InlineCodeText text={item} />
+                    </li>
                   ))}
                 </ul>
               </div>
@@ -582,7 +828,9 @@ export function EscalationRulingCard({
                 <div className="mb-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
                   {t("残余风险")}
                 </div>
-                <p className="text-foreground/90">{escalation.residual_risk}</p>
+                <p className="min-w-0 break-words [overflow-wrap:anywhere] text-foreground/90">
+                  <InlineCodeText text={escalation.residual_risk} />
+                </p>
               </div>
             )}
           </div>
@@ -594,7 +842,11 @@ export function EscalationRulingCard({
           type="text"
           className="h-8 w-full rounded-lg border border-border bg-background px-3 text-xs text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
           value={rulingMessage}
-          placeholder={t("补充裁决说明或约束条件…")}
+          placeholder={
+            isFourAgentSpecRuling && selectedOptionId === "revise_only" && !hasForkSelection
+              ? t("请补充修改意见或先选择上方分歧选项…")
+              : t("补充裁决说明或约束条件…")
+          }
           aria-label={t("补充说明（可选）")}
           onChange={(e) => setRulingMessage(e.currentTarget.value)}
         />
@@ -622,6 +874,20 @@ export function EscalationRulingCard({
 
       <footer className="esc-card-foot flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-3">
         <div className="flex flex-wrap items-center gap-1.5">
+          {onDiscussInChat &&
+            escalation.pause_kind !== "four_agent_spec_ruling" &&
+            escalation.pause_kind !== "host_exec_approval" && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="esc-discuss-btn gap-1.5 text-muted-foreground hover:text-foreground"
+                onClick={() => onDiscussInChat(escalation)}
+              >
+                <MessageSquare className="size-3.5" aria-hidden="true" />
+                <span>{t("都不满意，继续聊")}</span>
+              </Button>
+            )}
           {escalation.run_id && (
             <button
               type="button"

@@ -5310,6 +5310,7 @@ class _RepairAwareWorker:
         self._repairs = list(repairs)
         self.turns: list[str] = []
         self.repair_prompts: list[str] = []
+        self.task_prompts: dict[str, str] = {}
 
     def steer(self, guidance: str, *, source: str) -> bool:
         del guidance, source
@@ -5343,6 +5344,7 @@ class _RepairAwareWorker:
                 driver_name=self.name,
             )
         self.turns.append(request.task_id)
+        self.task_prompts[request.task_id] = request.user_prompt
         for rel_path, content in self._files[request.task_id].items():
             target = request.workspace_path / rel_path
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -5716,6 +5718,189 @@ def test_post_dag_verified_blocker_triggers_repair_and_completes(tmp_path: Path)
     assert out["plan"].content_hash == plan.content_hash
 
 
+def _repair_stage(
+    root: Path, store: RunStore, worker: _RepairAwareWorker,
+    verdicts: Sequence[dict[str, Any]],
+) -> OrchestrateStage:
+    return OrchestrateStage(
+        store=store, workspace_root=root, provider=_scripted_reviewer(verdicts),
+        execution_drivers=ExecutionDriversConfig(worker_driver=worker.name),
+        driver_registry=DriverRegistry({worker.name: worker}),
+    )
+
+
+@pytest.mark.parametrize("artifact", ["built", "unrelated", "link", "existing", "forbidden"])
+def test_repair_isolates_rebuilt_dist_and_check_side_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifact: str,
+) -> None:
+    from olympus.harness import codex
+
+    _init_repo(tmp_path)
+    if artifact == "forbidden":
+        monkeypatch.setattr(
+            orchestrate_module, "_spec_forbidden_paths", lambda *_: ("dist/index.html",)
+        )
+    if artifact == "existing":
+        (tmp_path / "dist").mkdir()
+        (tmp_path / "dist/index.html").write_text("original")
+        subprocess.run(["git", "add", "dist/index.html"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", "existing"], cwd=tmp_path, check=True)
+    store, run_id = _confirmed_run(tmp_path, budget_policy=BudgetPolicy(max_concurrent_tasks=1))
+    plan = _two_task_feature_plan(store.get_run(run_id)["spec"])
+    first, second = plan.tasks
+    first.write_scope.append(".gitignore")
+    second.acceptance_checks[0].command = (
+        "test -f extra.py && mkdir -p dist && echo built > dist/index.html && "
+        "if grep -q GUARD feature.py; then echo mutated > feature.py; fi"
+    )
+    plan = plan.model_copy()
+    _approve_plan(store, run_id, plan)
+    fixed = "FLAG = True\nGUARD = True\n"
+    # Keep the real Codex preflight and strict post-flight gate. Replace only CLI execution.
+    def execute(turn: Any, on_handle: Any) -> None:
+        workspace = turn.request.workspace_path
+        if turn.request.task_id == "T1":
+            (workspace / "feature.py").write_text("FLAG = True\n")
+            (workspace / ".gitignore").write_text("dist/\n")
+        elif turn.request.task_id == "T2":
+            (workspace / "extra.py").write_text("EXTRA = True\n")
+        else:
+            (workspace / "feature.py").write_text(fixed)
+            (workspace / "dist").mkdir(exist_ok=True)
+            output = workspace / "dist/index.html"
+            if artifact == "link":
+                output.symlink_to("../feature.py")
+            else:
+                output.write_text("unrelated\n" if artifact == "unrelated" else "built\n")
+        turn.launched = turn.completed = True
+        turn.returncode = 0
+        turn.usage = codex._parse_usage({"input_tokens": 1, "output_tokens": 1})
+
+    monkeypatch.setattr(codex, "_checked_binary", lambda _: Path("offline"))
+    monkeypatch.setattr(codex._CodexTurn, "execute", execute)
+    stage = OrchestrateStage(
+        store=store, workspace_root=tmp_path,
+        provider=_scripted_reviewer([_review_rejection(), _PASSING_VERDICT]),
+        execution_drivers=ExecutionDriversConfig(worker_driver="offline-codex"),
+        driver_registry=DriverRegistry({"offline-codex": codex.CodexDriver()}),
+    )
+    out = stage.run_execution(run_id=run_id, max_repair_rounds=1)
+    overlay = tmp_path / ".olympus" / "runs" / run_id / "accepted_overlay"
+    if artifact != "built":
+        assert out["status"] == RunStatus.AWAITING_HUMAN
+        assert (overlay / "feature.py").read_text() == "FLAG = True\n"
+        rejected = [e for e in store.list_events(run_id)
+                    if e.event_type == "post_dag.repair_rejected"]
+        assert len(rejected) == 1
+        assert "dist/index.html" in rejected[0].payload["reason"]
+        if artifact == "existing":
+            assert (tmp_path / "dist/index.html").read_text() == "original"
+        return
+    assert out["status"] == RunStatus.COMPLETED
+    assert (overlay / "feature.py").read_text() == fixed
+    assert not (overlay / "dist").exists()
+    applied = [e for e in store.list_events(run_id) if e.event_type == "post_dag.repair_applied"]
+    assert applied[0].payload["changed_paths"] == ["feature.py"]
+
+
+def test_repair_reports_last_rejection_without_replacing_original_failure(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    store, run_id = _confirmed_run(tmp_path, budget_policy=BudgetPolicy(max_concurrent_tasks=1))
+    plan = _two_task_feature_plan(store.get_run(run_id)["spec"])
+    _approve_plan(store, run_id, plan)
+    worker = _RepairAwareWorker(
+        {"T1": {"feature.py": "FLAG = True\n"}, "T2": {"extra.py": "EXTRA = True\n"}},
+        repairs=[
+            {"unplanned.py": "BAD = True\n"},
+            {"feature.py": "FLAG = False\n"},
+            {"feature.py": "FLAG = True\nGUARD = True\n"},
+        ],
+    )
+    stage = _repair_stage(tmp_path, store, worker, [_review_rejection(), _PASSING_VERDICT])
+    out = stage.run_execution(run_id=run_id, max_repair_rounds=3)
+    assert out["status"] == RunStatus.COMPLETED
+    first, second, third = worker.repair_prompts
+    assert "unplanned.py" not in first
+    assert "unplanned.py" in second and "outside authorized write_scope" in second
+    assert "assert feature.GUARD" in second
+    assert "unplanned.py" not in third
+    assert "T1/T1-C1" in third and "assert feature.GUARD" in third
+    assert not (tmp_path / ".olympus" / "runs" / run_id / "accepted_overlay/unplanned.py").exists()
+
+
+def test_repair_feedback_on_manual_resume_is_bound_redacted_and_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, run_id = _confirmed_run(tmp_path)
+    stage = _repair_stage(tmp_path, store, _RepairAwareWorker({}), [_PASSING_VERDICT])
+    receipt = {
+        "receipt_id": "previous", "plan_hash": "p1", "spec_hash": "s1", "delivery_version": "v1",
+    }
+    store.append_event(
+        run_id=run_id, stage="verify", event_type="delivery.checks_completed",
+        actor="chronos", payload=receipt,
+    )
+    monkeypatch.setenv("FIXTURE_API_KEY", "sensitive-fixture-value")
+    stage._record_repair_rejection(
+        run_id=run_id, repair_round=1,
+        reason="Diff Gate rejected\nAllowed write_scope: " + "x" * 3000
+        + "\nViolating paths:\n- bad.py\nsensitive-fixture-value\n" + "y" * 3000,
+    )
+    current = {**receipt, "receipt_id": "current"}
+    store.append_event(
+        run_id=run_id, stage="verify", event_type="delivery.checks_completed",
+        actor="chronos", payload=current,
+    )
+    message = stage._prior_repair_feedback(run_id, current)
+    assert "bad.py" in message and len(message) < 2100
+    assert "sensitive-fixture-value" not in message
+    for key in ("plan_hash", "spec_hash", "delivery_version"):
+        assert not stage._prior_repair_feedback(run_id, {**current, key: "changed"})
+    store.append_event(
+        run_id=run_id, stage="orchestrate", event_type="post_dag.repair_applied",
+        actor="chronos", payload={"repair_round": 1},
+    )
+    assert not stage._prior_repair_feedback(run_id, current)
+
+
+@pytest.mark.parametrize("case", ["empty", "missing", "verified", "implemented"])
+def test_integrate_requires_delivery_evidence(tmp_path: Path, case: str) -> None:
+    _init_repo(tmp_path)
+    store, run_id = _confirmed_run(tmp_path, budget_policy=BudgetPolicy(max_concurrent_tasks=1))
+    plan = _two_task_feature_plan(store.get_run(run_id)["spec"])
+    task = plan.tasks[1]
+    task.depends_on = ["T1"]
+    task.kind = TaskKind.INTEGRATE
+    task.max_cycles = 1
+    task.acceptance_checks[0].command = "test -f feature.py"
+    if case == "verified":
+        task.write_scope = ["README.md"]
+        task.deliverables = ["README.md"]
+        task.acceptance_checks[0].command = "grep -q Sample README.md"
+    if case == "missing":
+        task.write_scope.append("tests/")
+        task.deliverables = ["tests/integration.py"]
+    plan = plan.model_copy()
+    _approve_plan(store, run_id, plan)
+    files = {"extra.py": "EXTRA = True\n"} if case in ("implemented", "missing") else {}
+    worker = _RepairAwareWorker({"T1": {"feature.py": "FLAG = True\n"}, "T2": files})
+    stage = _repair_stage(tmp_path, store, worker, [_PASSING_VERDICT])
+    out = stage.run_execution(run_id=run_id)
+    result = out["plan"].tasks[1]
+    if case in ("empty", "missing"):
+        assert result.status == TaskStatus.BLOCKED
+        assert "integration" in result.last_error.lower()
+        assert not any(e.event_type == "task.accepted" and e.payload["task_id"] == "T2"
+                       for e in store.list_events(run_id))
+    else:
+        assert result.status == TaskStatus.ACCEPTED
+        events = [
+            e.event_type for e in store.list_events(run_id) if e.payload.get("task_id") == "T2"
+        ]
+        assert events.index("review.verdict_recorded") < events.index("task.accepted")
+    assert plan.content_hash in worker.task_prompts["T2"]
+
+
 def test_post_dag_repair_exhaustion_awaits_human(tmp_path: Path) -> None:
     _init_repo(tmp_path)
     store, run_id = _confirmed_run(
@@ -5978,3 +6163,64 @@ def test_single_task_web_app_product_failure_repairs_and_completes(
     recorded = [e for e in events if e.event_type == "review.verdict_recorded"]
     assert [e.payload["task_id"] for e in recorded] == ["T1"]
     assert out["plan"].content_hash == plan.content_hash
+
+
+def test_single_task_desktop_in_memory_stub_repairs_to_real_gui_and_completes(
+    tmp_path: Path,
+) -> None:
+    from olympus.core.contracts import DeliverableKind
+
+    _init_repo(tmp_path)
+    store = RunStore(tmp_path / ".olympus" / "desktop-product.db")
+    run_id = store.create_run(
+        title="Desktop product", mode=RunMode.EXECUTION,
+        budget_policy=BudgetPolicy(max_concurrent_tasks=1),
+    )
+    spec = GoalSpec(
+        spec_id="spec-desktop-product",
+        goal="Ship an interactive desktop office client",
+        requirements=[{
+            "id": "R1", "description": "Launch a visible desktop GUI window",
+            "acceptance_criteria": ["Desktop entrypoint launches a real GUI window"],
+        }],
+        deliverable_kind=DeliverableKind.DESKTOP,
+    )
+    store.save_spec(run_id, spec)
+    AlignStage(store=store, provider=MockLLMProvider(), workspace_root=tmp_path).confirm_spec(
+        run_id=run_id, approver="zeus"
+    )
+    plan = TaskPlan.model_validate({
+        "plan_id": "plan-desktop-single", "spec_id": spec.spec_id, "spec_hash": spec.content_hash,
+        "tasks": [{
+            "task_id": "T1", "title": "Desktop client",
+            "objective": "Ship a runnable desktop GUI client",
+            "requirement_refs": ["R1"], "write_scope": ["desktop_client.py"],
+            "acceptance_checks": [{
+                "id": "T1-REV", "kind": CheckKind.INDEPENDENT_REVIEW.value,
+                "description": "Cold review",
+            }],
+        }],
+    })
+    _approve_plan(store, run_id, plan)
+    review_prompts: list[str] = []
+    worker = _RepairAwareWorker(
+        {"T1": {"desktop_client.py": 'def render(): return {"screen": "login", "lines": []}\n'}},
+        repairs=[{"desktop_client.py": "import tkinter as tk\nroot = tk.Tk()\nroot.mainloop()\n"}],
+    )
+    stage = OrchestrateStage(
+        store=store, workspace_root=tmp_path,
+        provider=_scripted_reviewer([_PASSING_VERDICT], review_prompts),
+        execution_drivers=ExecutionDriversConfig(worker_driver="repair-aware"),
+        driver_registry=DriverRegistry({"repair-aware": worker}),
+    )
+
+    out = stage.run_execution(run_id=run_id)
+
+    assert out["status"] == RunStatus.COMPLETED, out
+    assert worker.turns == ["T1", "hephaestus:repair-1"]
+    assert "desktop" in worker.repair_prompts[0].lower()
+    product_events = [
+        e.payload for e in store.list_events(run_id) if e.event_type == "product.verified"
+    ]
+    assert [payload["passed"] for payload in product_events] == [False, True]
+    assert len(review_prompts) == 1

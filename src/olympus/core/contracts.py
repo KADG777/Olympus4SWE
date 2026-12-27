@@ -325,6 +325,112 @@ class CodeConflictItem(StrictModel):
         return self
 
 
+FourAgentRole = Literal["captain", "researcher", "logician", "contrarian"]
+FourAgentPhase = Literal["decompose", "investigate", "debate", "synthesize"]
+DebateStance = Literal["challenge", "verify", "refine", "agree"]
+
+
+class AgentMandate(StrictModel):
+    role: Literal["researcher", "logician", "contrarian"]
+    mission: str = Field(min_length=1)
+    focus_questions: list[str] = Field(default_factory=list)
+
+
+class CaptainPlan(StrictModel):
+    problem_framing: str = Field(min_length=1)
+    key_tensions: list[str] = Field(default_factory=list)
+    mandates: list[AgentMandate] = Field(default_factory=list)
+
+
+class SpecialistFinding(StrictModel):
+    finding_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    detail: str = Field(min_length=1)
+    evidence_refs: list[str] = Field(default_factory=list)
+
+
+class SpecialistReport(StrictModel):
+    role: Literal["researcher", "logician", "contrarian"]
+    headline: str = Field(min_length=1)
+    findings: list[SpecialistFinding] = Field(default_factory=list)
+    proposed_requirements: list[str] = Field(default_factory=list)
+    blind_spots_flagged: list[str] = Field(default_factory=list)
+
+
+class PeerDebateMessage(StrictModel):
+    message_id: str = Field(min_length=1)
+    from_role: Literal["researcher", "logician", "contrarian"]
+    to_role: Literal["researcher", "logician", "contrarian", "all"]
+    stance: DebateStance
+    claim: str = Field(min_length=1)
+    reasoning: str = Field(min_length=1)
+    suggested_resolution: str = ""
+
+
+class ResolvedConflict(StrictModel):
+    conflict_id: str = Field(min_length=1)
+    topic: str = Field(min_length=1)
+    parties: list[FourAgentRole] = Field(default_factory=list)
+    resolution: str = Field(min_length=1)
+    rationale: str = ""
+    overridden_by_human: bool = False
+
+
+class HumanDecisionOption(StrictModel):
+    option_id: str = Field(min_length=1)
+    label: str = Field(min_length=1)
+    summary: str = ""
+    supported_by: list[FourAgentRole] = Field(default_factory=list)
+    recommended: bool = False
+
+
+class HumanDecisionFork(StrictModel):
+    decision_id: str = Field(min_length=1)
+    topic: str = Field(min_length=1)
+    why_human_must_decide: str = ""
+    parties: list[FourAgentRole] = Field(default_factory=list)
+    options: list[HumanDecisionOption] = Field(default_factory=list)
+    blocking: bool = True
+    chosen_option_id: str | None = None
+    chosen_answer: str | None = None
+
+
+class AgentTurnMetric(StrictModel):
+    turn_id: str = Field(min_length=1)
+    phase: FourAgentPhase
+    role: FourAgentRole
+    status: Literal["running", "completed", "failed"] = "completed"
+    model: str | None = None
+    summary: str = ""
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    cached_tokens: int = Field(default=0, ge=0)
+    duration_ms: int = Field(default=0, ge=0)
+    started_at: str | None = None
+    completed_at: str | None = None
+
+
+class FourAgentRound(StrictModel):
+    round_index: int = Field(default=0, ge=0)
+    trigger: Literal["initial", "human_followup"] = "initial"
+    user_followup: str = ""
+    shared_prefix_chars: int = Field(default=0, ge=0)
+    plan: CaptainPlan
+    reports: list[SpecialistReport] = Field(default_factory=list)
+    debate_messages: list[PeerDebateMessage] = Field(default_factory=list)
+    executive_summary: str = Field(min_length=1)
+    resolved_conflicts: list[ResolvedConflict] = Field(default_factory=list)
+    pending_decisions: list[HumanDecisionFork] = Field(default_factory=list)
+    adopted_insights: list[str] = Field(default_factory=list)
+    spec_version: int = Field(default=1, ge=1)
+
+
+class FourAgentDeliberation(StrictModel):
+    active_phase: FourAgentPhase | Literal["ready"] = "ready"
+    rounds: list[FourAgentRound] = Field(default_factory=list)
+    agent_runs: list[AgentTurnMetric] = Field(default_factory=list)
+
+
 class DeliberationSummary(StrictModel):
     stage: Literal["align_deliberation", "design_deliberation", "design_spec"]
     choices: list[DeliberationChoice] = Field(default_factory=list)
@@ -332,6 +438,7 @@ class DeliberationSummary(StrictModel):
     blocking_notes: list[CritiqueNote] = Field(default_factory=list)
     merged_notes: list[CritiqueNote] = Field(default_factory=list)
     suppressed_duplicates: int = Field(default=0, ge=0)
+    four_agent: FourAgentDeliberation | None = None
 
     @property
     def unresolved_blocking_ids(self) -> list[str]:
@@ -1890,6 +1997,16 @@ class ZeusThread(StrictModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
 
+class ZeusAttachment(StrictModel):
+    """Validated image attachment persisted under $OLYMPUS_HOME/attachments/."""
+
+    attachment_id: str = Field(min_length=1)
+    name: str = Field(default="image", min_length=1)
+    mime_type: Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
+    size_bytes: int = Field(ge=1)
+    url: str = Field(min_length=1)
+
+
 class ZeusMessage(StrictModel):
     """One persisted turn in a global Zeus conversation thread."""
 
@@ -1901,6 +2018,7 @@ class ZeusMessage(StrictModel):
     content: str
     project_id: str | None = None
     project_slug: str | None = None
+    attachments: list[ZeusAttachment] = Field(default_factory=list)
     delegations: list[DelegationRecord] = Field(default_factory=list)
     tool_trace: list[dict[str, Any]] = Field(default_factory=list)
     token_usage: dict[str, int] = Field(default_factory=dict)
@@ -1953,6 +2071,18 @@ class ProjectProvisionResult(StrictModel):
     created_initial_commit: bool = False
     created_context_file: bool = False
     already_registered: bool = False
+
+
+class ProjectRenameResult(StrictModel):
+    """Outcome summary for deterministic project rename."""
+
+    project: ProjectRecord
+    previous_name: str
+    changed: bool
+    added_old_name_alias: bool = False
+    synced_workspace_db: bool = False
+    workspace_sync_error: str | None = None
+    updated_context_heading: bool = False
 
 
 WorkerRole = Literal["builder", "explorer", "verifier", "ops"]
@@ -2063,6 +2193,9 @@ class WorkerRecord(StrictModel):
     diff_patch_path: str | None = None
     final_summary: str = ""
     error_message: str = ""
+    task_prompt: str = ""
+    last_action: str = ""
+    last_activity_at: datetime | None = None
     promoted: bool = False
     promotion_receipt: PromotionReceipt | None = None
     acceptance_spec_hash: str | None = None

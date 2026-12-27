@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from olympus.core.contracts import ProjectRecord, RunMode, RunStatus
 from olympus.core.global_store import GlobalStore
 from olympus.core.store import RunStore
-from olympus.providers.types import LLMResponse, MockLLMProvider, ToolCall, UsageStats
+from olympus.providers.types import (
+    ChatMessage,
+    LLMResponse,
+    MockLLMProvider,
+    ToolCall,
+    ToolSpec,
+    UsageStats,
+)
 from olympus.session.hermes import resolve_hermes_context_snippets
 from olympus.session.zeus import (
     ZEUS_TOOL_NAMES,
@@ -467,76 +476,81 @@ def test_update_global_context_persists_profile_prev_and_flows_to_hermes(tmp_pat
     assert "Alpha core" in project_ctx
 
 
-def test_run_general_task_uses_isolated_scratch_and_blocks_project_hijack(tmp_path: Path) -> None:
+def test_run_general_task_uses_isolated_scratch_and_blocks_project_hijack() -> None:
     scratch_calls: list[tuple[str, str, Path, Path]] = []
-    service, home, projects_root, _provider = _setup_service(
-        tmp_path,
-        responses=[],
-        scratch_calls=scratch_calls,
-    )
-    proj = service.provisioner.create_project(
-        name="Billing API", slug="billing-api", parent_dir=projects_root
-    ).project
+    # Keep project path short so the 200-char tool_trace summary never truncates
+    # the delegate_to_project guidance under xdist's longer popen-gwN tmp_path.
+    with tempfile.TemporaryDirectory(prefix="oz_") as short_dir:
+        service, home, projects_root, _provider = _setup_service(
+            Path(short_dir),
+            responses=[],
+            scratch_calls=scratch_calls,
+        )
+        proj = service.provisioner.create_project(
+            name="Billing API", slug="billing-api", parent_dir=projects_root
+        ).project
 
-    # 1) Legitimate project-unaffiliated chore succeeds in $OLYMPUS_HOME/scratch/<id>/
-    service.provider = MockLLMProvider(
-        responses=[
-            _resp(
-                tool_calls=(
-                    ToolCall(
-                        id="tc1",
-                        name="run_general_task",
-                        arguments={
-                            "prompt": "Write a standalone Python script to convert CSV to JSON.",
-                            "title": "CSV to JSON helper",
-                        },
-                    ),
-                )
-            ),
-            _resp("Started isolated scratch task."),
-        ]
-    )
-    turn_ok = service.send_message("Convert some CSV files to JSON with a quick script.")
-    assert len(turn_ok.delegations) == 1
-    assert turn_ok.delegations[0].kind == "general_scratch"
-    assert turn_ok.delegations[0].project_id is None
-    assert len(scratch_calls) == 1
-    del_id, _prompt, ws_dir, st_dir = scratch_calls[0]
-    assert ws_dir == (home / "scratch" / del_id / "workspace").resolve()
-    assert st_dir == (home / "scratch" / del_id / "state").resolve()
-    assert not ws_dir.is_relative_to(Path(proj.root_path))
+        # 1) Legitimate project-unaffiliated chore succeeds in $OLYMPUS_HOME/scratch/<id>/
+        service.provider = MockLLMProvider(
+            responses=[
+                _resp(
+                    tool_calls=(
+                        ToolCall(
+                            id="tc1",
+                            name="run_general_task",
+                            arguments={
+                                "prompt": (
+                                "Write a standalone Python script to convert CSV to JSON."
+                            ),
+                                "title": "CSV to JSON helper",
+                            },
+                        ),
+                    )
+                ),
+                _resp("Started isolated scratch task."),
+            ]
+        )
+        turn_ok = service.send_message("Convert some CSV files to JSON with a quick script.")
+        assert len(turn_ok.delegations) == 1
+        assert turn_ok.delegations[0].kind == "general_scratch"
+        assert turn_ok.delegations[0].project_id is None
+        assert len(scratch_calls) == 1
+        del_id, _prompt, ws_dir, st_dir = scratch_calls[0]
+        assert ws_dir == (home / "scratch" / del_id / "workspace").resolve()
+        assert st_dir == (home / "scratch" / del_id / "state").resolve()
+        assert not ws_dir.is_relative_to(Path(proj.root_path))
 
-    # 2) Anti-hijack blocks both slug + repo intent and direct root_path references
-    service.provider = MockLLMProvider(
-        responses=[
-            _resp(
-                tool_calls=(
-                    ToolCall(
-                        id="tc2",
-                        name="run_general_task",
-                        arguments={
-                            "prompt": "Fix the null pointer bug in billing-api tests",
-                        },
-                    ),
-                    ToolCall(
-                        id="tc3",
-                        name="run_general_task",
-                        arguments={
-                            "prompt": f"Inspect files inside {proj.root_path} and patch them",
-                        },
-                    ),
-                )
-            ),
-            _resp("Blocked both hijacks."),
-        ]
-    )
-    turn_blocked = service.send_message("Try hijacking billing-api via scratch.")
-    assert turn_blocked.delegations == []
-    assert turn_blocked.assistant_message.tool_trace[0]["ok"] is False
-    assert "anti-hijack" in turn_blocked.assistant_message.tool_trace[0]["summary"].lower()
-    assert turn_blocked.assistant_message.tool_trace[1]["ok"] is False
-    assert "delegate_to_project" in turn_blocked.assistant_message.tool_trace[1]["summary"]
-    assert len(scratch_calls) == 1
+        # 2) Anti-hijack blocks both slug + repo intent and direct root_path references
+        service.provider = MockLLMProvider(
+            responses=[
+                _resp(
+                    tool_calls=(
+                        ToolCall(
+                            id="tc2",
+                            name="run_general_task",
+                            arguments={
+                                "prompt": "Fix the null pointer bug in billing-api tests",
+                            },
+                        ),
+                        ToolCall(
+                            id="tc3",
+                            name="run_general_task",
+                            arguments={
+                                "prompt": f"Inspect files inside {proj.root_path} and patch them",
+                            },
+                        ),
+                    )
+                ),
+                _resp("Blocked both hijacks."),
+            ]
+        )
+        turn_blocked = service.send_message("Try hijacking billing-api via scratch.")
+        assert turn_blocked.delegations == []
+        assert turn_blocked.assistant_message.tool_trace[0]["ok"] is False
+        assert "anti-hijack" in turn_blocked.assistant_message.tool_trace[0]["summary"].lower()
+        assert turn_blocked.assistant_message.tool_trace[1]["ok"] is False
+        assert "delegate_to_project" in turn_blocked.assistant_message.tool_trace[1]["summary"]
+        assert len(scratch_calls) == 1
 
 
 def test_handoff_writes_prev_increments_generation_and_preserves_full_history(
@@ -987,3 +1001,250 @@ def test_two_stage_voice_project_routing_and_idle_auto_distill(tmp_path: Path) -
     assert t_glob.user_message.project_slug is None
     assert t_glob.assistant_message.project_slug is None
     assert global_events[-1] == (None, "tool_bind_global")
+
+
+def test_zeus_manage_project_rename_tool_execution(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+
+    provider = MockLLMProvider(
+        responses=[
+            _resp(
+                tool_calls=(
+                    ToolCall(
+                        id="tc_ren_1",
+                        name="manage_project",
+                        arguments={
+                            "action": "rename",
+                            "project_ref": "rednode",
+                            "name": "RedNode Control",
+                        },
+                    ),
+                )
+            ),
+            _resp("Renamed rednode to RedNode Control."),
+            _resp(
+                tool_calls=(
+                    ToolCall(
+                        id="tc_ren_2",
+                        name="manage_project",
+                        arguments={
+                            "action": "rename",
+                            "project_ref": "rednode",
+                            "name": "RedNode Ops",
+                            "keep_old_alias": False,
+                        },
+                    ),
+                )
+            ),
+            _resp("Renamed again without keeping alias."),
+            _resp(
+                tool_calls=(
+                    ToolCall(
+                        id="tc_ren_bad",
+                        name="manage_project",
+                        arguments={
+                            "action": "rename",
+                            "project_ref": "rednode",
+                            "name": "Invalid\nName",
+                        },
+                    ),
+                )
+            ),
+            _resp("Rejected invalid name."),
+        ]
+    )
+    svc = ZeusService(
+        provider=provider,
+        config=ZeusConfig(olympus_home=home, allowed_roots=(projects_root,), record_only=True),
+    )
+    created = svc.provisioner.create_project(name="RedNode", slug="rednode", init_git=False)
+
+    # Tool surface remains bounded to 11 tools with rename wired into manage_project
+    assert len(ZEUS_TOOL_NAMES) == 11
+
+    turn1 = svc.send_message("Rename rednode to RedNode Control")
+    assert turn1.assistant_message.content == "Renamed rednode to RedNode Control."
+    sent_tools = provider.recorded_requests[0][1]
+    assert sent_tools is not None
+    tool_specs = {spec.name: spec for spec in sent_tools}
+    assert len(tool_specs) == 11
+    manage_spec = tool_specs["manage_project"]
+    assert "rename" in manage_spec.parameters["properties"]["action"]["enum"]
+    assert "keep_old_alias" in manage_spec.parameters["properties"]
+    tool_msgs_1 = [
+        json.loads(m.content)
+        for m in provider.recorded_requests[1][0]
+        if m.role == "tool" and m.tool_call_id == "tc_ren_1"
+    ]
+    assert len(tool_msgs_1) == 1
+    res1 = tool_msgs_1[0]
+    assert res1["ok"] is True
+    assert res1["action"] == "rename"
+    assert res1["previous_name"] == "RedNode"
+    assert res1["changed"] is True
+    assert res1["added_old_name_alias"] is True
+    assert res1["synced_workspace_db"] is True
+    assert res1["workspace_sync_error"] is None
+    assert res1["updated_context_heading"] is True
+    assert res1["project"]["slug"] == "rednode"
+    assert res1["project"]["name"] == "RedNode Control"
+    assert res1["project"]["root_path"] == created.project.root_path
+    assert res1["project"]["aliases"] == ["RedNode"]
+
+    svc.send_message("Rename to RedNode Ops without alias", thread_id=turn1.thread.thread_id)
+    updated = svc.store.get_project("rednode")
+    assert updated.name == "RedNode Ops"
+    assert updated.aliases == ["RedNode"]
+
+    svc.send_message("Try invalid newline name", thread_id=turn1.thread.thread_id)
+    tool_msgs_bad = [
+        json.loads(m.content)
+        for m in provider.recorded_requests[-1][0]
+        if m.role == "tool" and m.tool_call_id == "tc_ren_bad"
+    ]
+    assert tool_msgs_bad[0]["ok"] is False
+    assert "control" in tool_msgs_bad[0]["error"].lower()
+
+
+def test_zeus_default_safety_cap_and_stall_guard_pivot_then_halt(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+
+    cfg = ZeusConfig(olympus_home=home, allowed_roots=(projects_root,), record_only=True)
+    assert cfg.max_steps >= 120
+
+    # 1. Repeated identical call -> pivot prompt after step 3 -> clean stall synthesis on step 5.
+    seen_tools_call: list[int] = []
+    seen_prompts_call: list[list[str]] = []
+
+    def repeat_call_responder(
+        messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]
+    ) -> LLMResponse:
+        seen_tools_call.append(len(tools))
+        seen_prompts_call.append([m.content for m in messages if m.role == "user"])
+        if len(tools) == 0:
+            return _resp("Stalled repeating list_projects; summarized current projects.")
+        return _resp(
+            tool_calls=(
+                ToolCall(id=f"tc-{len(seen_tools_call)}", name="list_projects", arguments={}),
+            )
+        )
+
+    svc = ZeusService(
+        provider=MockLLMProvider(responder=repeat_call_responder),
+        config=cfg,
+    )
+    turn = svc.send_message("List projects")
+    assert turn.steps_taken == 5
+    assert turn.stop_reason == "stalled:repeated_call"
+    assert "Stalled repeating list_projects" in turn.assistant_message.content
+    assert seen_tools_call[4] == 0
+    assert any("PIVOT REQUIRED" in p for p in seen_prompts_call[3])
+    assert any("STALL STOP" in p for p in seen_prompts_call[4])
+    assert not any("Tool step limit" in p for p in seen_prompts_call[4])
+
+    # 2. Repeated identical JSON error signature -> pivot -> clean stall synthesis.
+    seen_tools_err: list[int] = []
+    seen_prompts_err: list[list[str]] = []
+
+    def repeat_err_responder(
+        messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]
+    ) -> LLMResponse:
+        idx = len(seen_tools_err)
+        seen_tools_err.append(len(tools))
+        seen_prompts_err.append([m.content for m in messages if m.role == "user"])
+        if len(tools) == 0:
+            return _resp("Unable to locate project ghost after retries.")
+        return _resp(
+            tool_calls=(
+                ToolCall(
+                    id=f"err-{idx}",
+                    name="get_project_status",
+                    arguments={"project_ref": "ghost", "include_runs": idx % 2 == 0},
+                ),
+            )
+        )
+
+    svc_err = ZeusService(
+        provider=MockLLMProvider(responder=repeat_err_responder),
+        config=cfg,
+    )
+    err_turn = svc_err.send_message("Check ghost project")
+    assert err_turn.steps_taken == 5
+    assert err_turn.stop_reason == "stalled:repeated_error"
+    assert "ghost" in err_turn.assistant_message.content
+    assert seen_tools_err[4] == 0
+    assert any("PIVOT REQUIRED" in p for p in seen_prompts_err[3])
+    assert any("STALL STOP" in p for p in seen_prompts_err[4])
+
+
+def test_zeus_managed_hermes_delegation_exceeds_old_20_step_cap(tmp_path: Path) -> None:
+    """Managed Hermes invoked by Zeus must not be truncated at the old hardcoded max_steps=20."""
+    home = tmp_path / "olympus-home"
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    proj_dir = projects_root / "blacknote"
+    proj_dir.mkdir()
+    for idx in range(24):
+        (proj_dir / f"note_{idx:02d}.md").write_text(f"note payload {idx}\n", encoding="utf-8")
+
+    hermes_step = 0
+    zeus_step = 0
+
+    def responder(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LLMResponse:
+        nonlocal hermes_step, zeus_step
+        del messages
+        tool_names = {t.name for t in tools}
+        if "delegate_to_project" in tool_names:
+            zeus_step += 1
+            if zeus_step == 1:
+                return _resp(
+                    tool_calls=(
+                        ToolCall(
+                            id="z-del-1",
+                            name="delegate_to_project",
+                            arguments={
+                                "project_ref": "blacknote",
+                                "objective": "Read all 24 notes",
+                            },
+                        ),
+                    )
+                )
+            return _resp("Delegation finished cleanly.")
+
+        # Inside Zeus-managed Hermes: read 24 distinct files (exceeding old 20-step cap).
+        assert len(tools) > 0
+        if hermes_step < 24:
+            target = str(proj_dir / f"note_{hermes_step:02d}.md")
+            hermes_step += 1
+            return _resp(
+                tool_calls=(
+                    ToolCall(
+                        id=f"h-rd-{hermes_step}",
+                        name="read_file",
+                        arguments={"path": target},
+                    ),
+                )
+            )
+        return _resp("Completed reading all 24 notes.")
+
+    svc = ZeusService(
+        provider=MockLLMProvider(responder=responder),
+        config=ZeusConfig(
+            olympus_home=home,
+            allowed_roots=(projects_root,),
+            record_only=False,
+            wait=True,
+        ),
+    )
+    svc.provisioner.register_project(root_path=proj_dir, name="BlackNote", slug="blacknote")
+
+    turn = svc.send_message("Inspect all 24 notes in blacknote")
+    assert hermes_step == 24
+    assert turn.stop_reason == "completed"
+    assert len(turn.delegations) == 1
+    assert turn.delegations[0].status == "completed"
+    assert "24 notes" in turn.delegations[0].summary

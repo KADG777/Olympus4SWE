@@ -143,7 +143,7 @@ def test_hermes_store_workspace_scoped_threads_and_messages(tmp_path: Path) -> N
         store.reset_hermes_thread("hermes-missing")
 
 
-def test_investigate_manifest_is_read_only_and_catalog_exposes_all_10_workflows() -> None:
+def test_investigate_manifest_is_read_only_and_catalog_exposes_all_workflows() -> None:
     investigate = load_workflow("investigate")
     assert investigate.autonomy == "read_only"
 
@@ -153,8 +153,10 @@ def test_investigate_manifest_is_read_only_and_catalog_exposes_all_10_workflows(
     summary = {entry["name"]: entry for entry in ordered_summary}
     assert set(summary) == {
         "full_sdlc_tdd",
+        "full_sdlc_tdd_review",
         "product_blueprint",
         "deliberative_blueprint",
+        "spec_deliberate",
         "repo_fast_patch",
         "investigate",
         "pstack_bugfix",
@@ -177,6 +179,9 @@ def test_investigate_manifest_is_read_only_and_catalog_exposes_all_10_workflows(
     assert summary["deliberative_blueprint"]["dispatch_mode"] == "collaborative"
     assert summary["deliberative_blueprint"]["cost_tier"] == "very_high"
     assert summary["full_sdlc_tdd"]["dispatch_mode"] == "collaborative"
+    assert summary["full_sdlc_tdd_review"]["dispatch_mode"] == "collaborative"
+    assert summary["full_sdlc_tdd_review"]["mutates_workspace"] is True
+    assert summary["full_sdlc_tdd_review"]["cost_tier"] == "very_high"
     assert summary["pstack_bugfix"]["dispatch_mode"] == "autonomous"
     assert summary["pstack_bugfix"]["default_scope_enforcement"] == "advisory"
     assert summary["repo_fast_patch"]["default_scope_enforcement"] == "strict"
@@ -537,6 +542,8 @@ def test_session_runner_auto_workflow_clarify_then_dispatch(
 def test_cli_hermes_commands_and_session_hillclimb_option(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Local driver preferences must not bypass the scripted provider in this offline test.
+    monkeypatch.setenv("OLYMPUS_HOME", str(tmp_path / "home"))
     ws = _sample_workspace(tmp_path)
     state_dir = tmp_path / "state"
     runner = CliRunner()
@@ -2417,3 +2424,257 @@ def test_run_store_idempotent_legacy_zeus_tables_migration(tmp_path: Path) -> No
     finally:
         check_conn.close()
     assert store.db_path == store_again.db_path
+
+
+def test_hermes_preamble_renders_full_anti_patterns_and_compact_description(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "olympus.db")
+    ws = tmp_path / "repo"
+    ws.mkdir()
+
+    provider = ScriptedProvider(
+        [LLMResponse(content="OK", usage=UsageStats(input_tokens=10, output_tokens=5))]
+    )
+    hermes = HermesService(
+        store=store,
+        provider=provider,
+        config=HermesConfig(workspace_root=ws, include_deprecated_workflows=False),
+    )
+    hermes.send_message("Help me design a new AI community MVP")
+
+    sys_prompt = provider.calls[0]["messages"][0].content
+    catalog = load_workflow_catalog()
+    summary = summarize_workflow_catalog(catalog, include_deprecated=False)
+
+    # Every workflow's full applicable_scenarios and anti_patterns must appear without truncation.
+    for wf in summary:
+        for scenario in wf["applicable_scenarios"]:
+            assert scenario in sys_prompt, f"Truncated scenario on {wf['name']}: {scenario}"
+        for anti in wf["anti_patterns"]:
+            assert anti in sys_prompt, f"Truncated anti_pattern on {wf['name']}: {anti}"
+
+    # Specifically verify the 3rd/4th greenfield anti_patterns that were previously truncated.
+    assert "ambiguous greenfield product design" in sys_prompt
+    assert "greenfield feature design without an existing defect to reproduce" in sys_prompt
+    assert (
+        "vague greenfield product idea requiring upfront GoalSpec and DesignSpec approval gates"
+        in sys_prompt
+    )
+
+    # Compact description is present alongside routing_cue and bounded per entry.
+    desc_lines = [line for line in sys_prompt.splitlines() if line.startswith("  desc: ")]
+    cue_lines = [line for line in sys_prompt.splitlines() if line.startswith("  cue: ")]
+    assert len(desc_lines) == len(summary)
+    assert len(cue_lines) == len(summary)
+    for line in desc_lines:
+        assert len(line.removeprefix("  desc: ")) <= 160
+
+    # Bilingual greenfield and blueprint/arena boundary cues are present.
+    assert "从零新建产品/MVP" in sys_prompt
+    assert "只要方案/蓝图" in sys_prompt
+    assert "多视角论证/方案辩论" in sys_prompt
+    assert "多 worktree" in sys_prompt
+    assert "已有代码库内范围清晰的多文件功能开发或重构" in sys_prompt
+
+
+def test_hermes_dispatch_run_rejects_deprecated_direct_agent_and_hides_in_errors(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "olympus.db")
+    ws = tmp_path / "repo"
+    ws.mkdir()
+
+    provider = ScriptedProvider(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(
+                        id="tc-direct",
+                        name="dispatch_run",
+                        arguments={
+                            "workflow_name": "direct_agent",
+                            "title": "Deprecated direct run",
+                            "raw_input": "Do an ad-hoc task",
+                        },
+                    ),
+                    ToolCall(
+                        id="tc-unknown",
+                        name="dispatch_run",
+                        arguments={
+                            "workflow_name": "nonexistent_workflow",
+                            "title": "Unknown run",
+                            "raw_input": "Do something",
+                        },
+                    ),
+                ),
+                usage=UsageStats(input_tokens=10, output_tokens=10),
+            ),
+            LLMResponse(
+                content="Handled errors.",
+                usage=UsageStats(input_tokens=10, output_tokens=5),
+            ),
+        ]
+    )
+    hermes = HermesService(
+        store=store,
+        provider=provider,
+        config=HermesConfig(workspace_root=ws, include_deprecated_workflows=False),
+    )
+    res, _ = hermes.send_message("Run deprecated workflow")
+
+    assert res.dispatched_runs == []
+    first_sys_prompt = provider.calls[0]["messages"][0].content
+    assert "Last-resort direct agent" not in first_sys_prompt
+    assert "- `direct_agent`" not in first_sys_prompt
+
+    tool_outputs = [
+        m.content for m in provider.calls[1]["messages"] if m.role == "tool"
+    ]
+    assert len(tool_outputs) == 2
+
+    direct_err, unknown_err = tool_outputs
+    assert "deprecated" in direct_err.lower()
+    assert "spawn_worker" not in direct_err
+    assert "Choose a specialized workflow from:" in direct_err
+    assert "direct_agent" not in direct_err.split("from:", 1)[-1]
+
+    assert "unknown workflow 'nonexistent_workflow'" in unknown_err
+    assert "direct_agent" not in unknown_err
+
+
+def test_hermes_default_safety_cap_allows_30_plus_diverse_steps(tmp_path: Path) -> None:
+    from olympus.providers.base import MockLLMProvider
+
+    ws = _sample_workspace(tmp_path)
+    for idx in range(32):
+        (ws / f"mod_{idx:02d}.txt").write_text(f"unique payload {idx}\n", encoding="utf-8")
+
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    thread = store.get_or_create_hermes_thread(workspace_root=ws)
+
+    step_idx = 0
+
+    def responder(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LLMResponse:
+        nonlocal step_idx
+        del messages
+        assert len(tools) > 0
+        if step_idx < 32:
+            target = str(ws / f"mod_{step_idx:02d}.txt")
+            step_idx += 1
+            return LLMResponse(
+                content=f"Reading {target}",
+                tool_calls=(
+                    ToolCall(id=f"tc-{step_idx}", name="read_file", arguments={"path": target}),
+                ),
+                usage=UsageStats(10, 5),
+            )
+        return LLMResponse(
+            content="Read all 32 modules successfully.",
+            usage=UsageStats(20, 10),
+        )
+
+    cfg = HermesConfig(workspace_root=ws)
+    assert cfg.max_steps >= 120
+    svc = HermesService(
+        store=store,
+        provider=MockLLMProvider(responder=responder),
+        config=cfg,
+    )
+    result, _ = svc.send_message("Inspect all 32 modules", thread_id=thread.thread_id)
+    assert result.steps_taken == 33
+    assert result.stop_reason == "completed"
+    assert result.assistant_message.content == "Read all 32 modules successfully."
+
+
+def test_hermes_stall_guard_repeated_call_pivots_then_halts_cleanly(tmp_path: Path) -> None:
+    from olympus.providers.base import MockLLMProvider
+
+    ws = _sample_workspace(tmp_path)
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    thread = store.get_or_create_hermes_thread(workspace_root=ws)
+
+    seen_tools: list[int] = []
+    seen_user_prompts: list[list[str]] = []
+
+    def responder(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LLMResponse:
+        seen_tools.append(len(tools))
+        seen_user_prompts.append([m.content for m in messages if m.role == "user"])
+        if len(tools) == 0:
+            return LLMResponse(
+                content="Stalled after repeating list_workflows; summarized findings.",
+                usage=UsageStats(30, 10),
+            )
+        return LLMResponse(
+            content="Checking workflows again",
+            tool_calls=(
+                ToolCall(id=f"tc-{len(seen_tools)}", name="list_workflows", arguments={}),
+            ),
+            usage=UsageStats(20, 5),
+        )
+
+    svc = HermesService(
+        store=store,
+        provider=MockLLMProvider(responder=responder),
+        config=HermesConfig(workspace_root=ws),
+    )
+    result, _ = svc.send_message("List workflows", thread_id=thread.thread_id)
+
+    # Calls 1..3 repeat -> pivot injected before call 4 -> call 4 still repeats ->
+    # call 5 synthesizes cleanly with tools=().
+    assert result.steps_taken == 5
+    assert result.stop_reason == "stalled:repeated_call"
+    assert result.assistant_message.content == (
+        "Stalled after repeating list_workflows; summarized findings."
+    )
+    assert all(count > 0 for count in seen_tools[:4])
+    assert seen_tools[4] == 0
+    assert any("PIVOT REQUIRED" in text for text in seen_user_prompts[3])
+    assert any("STALL STOP" in text for text in seen_user_prompts[4])
+    assert not any("Tool step limit" in text for text in seen_user_prompts[4])
+
+
+def test_hermes_stall_guard_repeated_error_pivots_then_halts_cleanly(tmp_path: Path) -> None:
+    from olympus.providers.base import MockLLMProvider
+
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    thread = store.get_or_create_hermes_thread(workspace_root=None)
+
+    seen_tools: list[int] = []
+    seen_user_prompts: list[list[str]] = []
+    failing_calls = [
+        ToolCall(id="tc-1", name="read_file", arguments={"path": "a.py"}),
+        ToolCall(id="tc-2", name="read_file", arguments={"path": "b.py"}),
+        ToolCall(id="tc-3", name="glob_files", arguments={"pattern": "*.py"}),
+        ToolCall(id="tc-4", name="grep_files", arguments={"pattern": "main"}),
+    ]
+
+    def responder(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LLMResponse:
+        idx = len(seen_tools)
+        seen_tools.append(len(tools))
+        seen_user_prompts.append([m.content for m in messages if m.role == "user"])
+        if len(tools) == 0:
+            return LLMResponse(
+                content="Cannot inspect files because no workspace directory is bound.",
+                usage=UsageStats(25, 10),
+            )
+        return LLMResponse(
+            content="Trying workspace read",
+            tool_calls=(failing_calls[idx],),
+            usage=UsageStats(15, 5),
+        )
+
+    svc = HermesService(
+        store=store,
+        provider=MockLLMProvider(responder=responder),
+        config=HermesConfig(workspace_root=None),
+    )
+    result, _ = svc.send_message("Inspect files", thread_id=thread.thread_id)
+
+    assert result.steps_taken == 5
+    assert result.stop_reason == "stalled:repeated_error"
+    assert "no workspace directory is bound" in result.assistant_message.content
+    assert seen_tools[4] == 0
+    assert any("PIVOT REQUIRED" in text for text in seen_user_prompts[3])
+    assert any("STALL STOP" in text for text in seen_user_prompts[4])

@@ -265,6 +265,172 @@ def _build_mock_responder(case: DeliberativeEvalCase) -> Any:
         sys_text = messages[0].content if messages else ""
         full_text = "\n".join(m.content for m in messages)
 
+        # 0. Stage 1 Grok-style 4-Agent Deliberation (Steps 1-4)
+        anchors = case.rubric.stage1_blind_spot_anchors
+        anchor_topics = [
+            f"{a.topic} ({a.keywords[0]})" for a in anchors if a.keywords
+        ] or [anchor_keywords_first]
+        if "Step 1 (Decomposition)" in sys_text:
+            return LLMResponse(
+                content=json.dumps(
+                    {
+                        "problem_framing": f"Align {case.title} around {', '.join(anchor_topics)}.",
+                        "key_tensions": anchor_topics[:3],
+                        "mandates": [
+                            {
+                                "role": "researcher",
+                                "mission": f"Ground facts on {first_src} and {second_src}",
+                                "focus_questions": [f"What contracts exist in {first_src}?"],
+                            },
+                            {
+                                "role": "logician",
+                                "mission": f"Verify invariants for {anchor_keywords_first}",
+                                "focus_questions": [f"What edge cases affect {first_src}?"],
+                            },
+                            {
+                                "role": "contrarian",
+                                "mission": "Challenge hidden assumptions and scope creep",
+                                "focus_questions": ["Are any proposed requirements dead features?"],
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                usage=UsageStats(input_tokens=360, output_tokens=160),
+                raw_model="mock-olympus-v1",
+            )
+
+        if "Peer Review & Internal Debate" in sys_text:
+            role = (
+                "researcher"
+                if "from_role='researcher'" in full_text
+                else "logician"
+                if "from_role='logician'" in full_text
+                else "contrarian"
+            )
+            peer = "logician" if role != "logician" else "researcher"
+            return LLMResponse(
+                content=json.dumps(
+                    {
+                        "messages": [
+                            {
+                                "message_id": f"deb-{role}-1",
+                                "from_role": role,
+                                "to_role": peer,
+                                "stance": "refine" if role == "logician" else "verify",
+                                "claim": f"Tighten contract for {', '.join(anchor_topics[:2])}",
+                                "reasoning": f"Observed in {first_src}:1 and {second_src}:1.",
+                                "suggested_resolution": (
+                                    f"Encode {anchor_keywords_first} explicitly in GoalSpec."
+                                ),
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                usage=UsageStats(input_tokens=420, output_tokens=140),
+                raw_model="mock-olympus-v1",
+            )
+
+        if "Step 4 (Final Synthesis)" in sys_text:
+            constraints_text = "; ".join(case.initial_constraints)
+            spec_payload = {
+                "goal": (
+                    case.raw_goal
+                    if case.expected_deliberation_fit == "overkill"
+                    else f"Deliver {case.title} while preserving existing module entrypoints."
+                ),
+                "deliverable_kind": "library",
+                "observable_surfaces": [first_src, second_src],
+                "actors": ["developer", "caller"],
+                "test_seams": [first_src, test_path],
+                "requirements": [
+                    {
+                        "id": "R1",
+                        "actor": "caller",
+                        "description": (
+                            f"Deliver {case.title} addressing {anchor_keywords_first} "
+                            f"with constraints: {constraints_text}"
+                        ),
+                        "ears_criteria": [
+                            {
+                                "id": "AC-1",
+                                "pattern": "event_driven",
+                                "condition": f"a caller invokes {first_src}",
+                                "outcome": (
+                                    f"behavior preserves {constraints_text or 'existing contracts'}"
+                                ),
+                            }
+                        ],
+                    }
+                ],
+                "constraints": list(case.initial_constraints),
+                "out_of_scope": ["unrelated infrastructure rewrites"],
+                "open_ambiguities": [],
+                "minority_notes": [],
+                "status": "awaiting_human",
+            }
+            return LLMResponse(
+                content=json.dumps(
+                    {
+                        "executive_summary": (
+                            f"Converged 4-agent GoalSpec for {case.title} covering "
+                            f"{', '.join(anchor_topics)}."
+                        ),
+                        "resolved_conflicts": [
+                            {
+                                "conflict_id": "CF-1",
+                                "topic": anchor_topics[0],
+                                "parties": ["researcher", "contrarian"],
+                                "resolution": f"Preserve {first_src} contract strictly.",
+                                "rationale": f"Verified against {first_src}:1.",
+                            }
+                        ],
+                        "adopted_insights": [f"Grounded {anchor_topics[0]} in {first_src}:1"],
+                        "spec": spec_payload,
+                    },
+                    ensure_ascii=False,
+                ),
+                usage=UsageStats(input_tokens=560, output_tokens=280),
+                raw_model="mock-olympus-v1",
+            )
+
+        if "SpecialistReport" in full_text:
+            role = (
+                "researcher"
+                if "role='researcher'" in full_text
+                else "logician"
+                if "role='logician'" in full_text
+                else "contrarian"
+            )
+            role_idx = {"researcher": 0, "logician": 1, "contrarian": 2}[role]
+            topic = (
+                anchor_topics[role_idx % len(anchor_topics)]
+                if anchor_topics
+                else anchor_keywords_first
+            )
+            return LLMResponse(
+                content=json.dumps(
+                    {
+                        "role": role,
+                        "headline": f"{role} report on {topic}",
+                        "findings": [
+                            {
+                                "finding_id": f"{role[:3].upper()}-1",
+                                "title": topic,
+                                "detail": f"Check {topic} against {first_src}:1.",
+                                "evidence_refs": [f"{first_src}:1"],
+                            }
+                        ],
+                        "proposed_requirements": [f"Enforce {topic}"],
+                        "blind_spots_flagged": [f"Watch {topic} boundary"],
+                    },
+                    ensure_ascii=False,
+                ),
+                usage=UsageStats(input_tokens=380, output_tokens=150),
+                raw_model="mock-olympus-v1",
+            )
+
         # 1. Stage 1 Align GoalSpec
         is_align = (
             "Requirements Alignment Architect" in sys_text

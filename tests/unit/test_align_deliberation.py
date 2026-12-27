@@ -464,6 +464,26 @@ def test_stage1_deliberation_degrades_gracefully_and_preserves_gate_spec(tmp_pat
     store = RunStore(tmp_path / "olympus.db")
     rid = store.create_run(title="degrade-test", workflow_name="deliberative_blueprint")
     wf = gl.load_workflow("deliberative_blueprint")
+    legacy_nodes = []
+    for node in wf.nodes:
+        if node.name == "align":
+            legacy_nodes.append(
+                node.model_copy(
+                    update={
+                        "params": {
+                            **node.params,
+                            "pause_on_blockers": False,
+                        }
+                    }
+                )
+            )
+        elif node.name == "critic":
+            legacy_nodes.append(
+                node.model_copy(update={"params": {**node.params, "four_agent": False}})
+            )
+        else:
+            legacy_nodes.append(node)
+    wf = wf.model_copy(update={"nodes": legacy_nodes})
     graph = gl.build_graph(wf)
     runtime = gl.WorkflowRuntime(
         store=store,

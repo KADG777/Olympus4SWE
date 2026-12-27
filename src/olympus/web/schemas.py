@@ -29,6 +29,7 @@ from olympus.core.contracts import (
     DissentDisposition,
     DissentDispositionRecord,
     DivergencePoint,
+    FourAgentDeliberation,
     GoalSpec,
     OptionRevision,
     ProviderTimeoutRetry,
@@ -197,6 +198,7 @@ class WorkspaceSummary(StrictModel):
     updated_at: str
     active_oracle_count: int = 0
     pending_ruling_count: int = 0
+    is_archived: bool = False
 
 
 class WorkspaceListResponse(StrictModel):
@@ -990,6 +992,19 @@ class ProductVerificationView(StrictModel):
     screenshot_sha256: str | None = None
 
 
+class DeliveryOutputView(StrictModel):
+    output_dir: str
+    windows_output_dir: str | None = None
+    workspace_root: str
+    same_as_workspace: bool = False
+    file_count: int = 0
+    top_level_entries: list[str] = Field(default_factory=list)
+    deliverable_kind: str | None = None
+    entrypoint: str | None = None
+    launch_command: str | None = None
+    windows_launch_command: str | None = None
+
+
 class DeliveryAcceptance(StrictModel):
     spec_id: str
     spec_version: int
@@ -997,6 +1012,7 @@ class DeliveryAcceptance(StrictModel):
     counts: DeliveryCounts
     criteria: list[DeliveryCriterion]
     product_verification: ProductVerificationView | None = None
+    output: DeliveryOutputView | None = None
 
 
 class PostDagRoundItem(StrictModel):
@@ -1045,6 +1061,8 @@ class DeliberationStage1View(StrictModel):
     interjections: list[DeliberationInterjectionView] = Field(default_factory=list)
     suppressed_duplicates: int = 0
     unresolved_blocking_ids: list[str] = Field(default_factory=list)
+    four_agent: FourAgentDeliberation | None = None
+    corruption_error: str | None = None
 
 
 class DeliberationRoundView(StrictModel):
@@ -1107,6 +1125,38 @@ class DeliberationView(StrictModel):
     stage2: DeliberationStage2View | None = None
 
 
+class HermesWorkerView(StrictModel):
+    worker_id: str
+    thread_id: str
+    title: str
+    role: str
+    status: str
+    workflow_name: str = ""
+    driver_name: str = ""
+    model: str | None = None
+    workspace_isolation: str = "worktree"
+    read_only: bool = False
+    step_count: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    worktree_label: str | None = None
+    worktree_path: str | None = None
+    write_scope: list[str] = Field(default_factory=list)
+    skill_refs: list[str] = Field(default_factory=list)
+    task_prompt: str = ""
+    stop_reason: str | None = None
+    summary: str = ""
+    last_action: str = ""
+    last_activity_at: str | None = None
+    changed_files_count: int = 0
+    changed_files: list[str] = Field(default_factory=list)
+    diff_stat: str = ""
+    promoted: bool = False
+    started_at: str
+    updated_at: str
+    finished_at: str | None = None
+
+
 class RunProjection(StrictModel):
     run_id: str
     title: str
@@ -1144,6 +1194,7 @@ class RunProjection(StrictModel):
     traceability_matrix: list[TraceabilityMatrix]
     delivery_acceptance: DeliveryAcceptance | None = None
     post_dag: PostDagSummary | None = None
+    hermes_workers: list[HermesWorkerView] = Field(default_factory=list)
     events: list[RunEvent]
     latest_event_seq: int
 
@@ -1170,6 +1221,7 @@ class ProviderStatus(StrictModel):
     available: bool = False
     models: list[ModelCatalogItem] = Field(default_factory=list)
     error: str | None = None
+    supports_control_plane: bool = True
 
 
 class ProvidersResponse(StrictModel):
@@ -1273,6 +1325,7 @@ __all__ = [
     "DeliberationStage2View",
     "DeliberationView",
     "DeliveryAcceptance",
+    "DeliveryOutputView",
     "DeleteWorkspaceResponse",
     "DemoPreset",
     "DemosResponse",

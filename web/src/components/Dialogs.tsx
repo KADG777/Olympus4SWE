@@ -8,7 +8,7 @@ import {
 } from "../lib/labels";
 import { isValidSingleFolderSegment, joinDirPath, splitDirPath } from "../lib/paths";
 import {
-  workflowAdvice, workflowConstraint, workflowOptionLabel,
+  REVIEW_WORKFLOW, workflowAdvice, workflowConstraint, workflowOptionLabel,
 } from "../lib/workflowCatalog";
 import { WorkflowAdvice } from "./WorkflowAdvice";
 import type { LibraryOptions } from "./WorkflowLibrary";
@@ -194,13 +194,16 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
   const autoWorkflow = options?.defaultWorkflows?.[`${effectiveScopeMode}:${form.taskType}`] ?? "";
   const demo = demos.find((item) => item.id === form.demoId);
   const defaultWorkflow = demo?.default_workflow || autoWorkflow;
+  const fullReview = (form.workflow || defaultWorkflow) === REVIEW_WORKFLOW;
   const advice = !demo && form.input.trim()
-    ? workflowAdvice(form.input, effectiveScopeMode, form.taskType, defaultWorkflow, workflows) : undefined;
+    ? workflowAdvice(form.input, effectiveScopeMode, form.taskType, defaultWorkflow, workflows, fullReview) : undefined;
   const override = form.workflow || advice?.adaptive || "";
   const effectiveWorkflowName = override || defaultWorkflow;
   const effectiveWorkflow = workflows.find((workflow) => workflow.name === effectiveWorkflowName);
   const constraint = effectiveWorkflow && workflowConstraint(effectiveWorkflow,
     effectiveScopeMode === "spec_only", !!advice?.noEdits);
+  const canReview = fullReview || (effectiveWorkflowName === "full_sdlc_tdd" && !constraint &&
+    workflows.some(workflow => workflow.name === REVIEW_WORKFLOW));
   const pick = (name: string) => set({ workflow: name });
   function browse(compare: boolean) {
     onBrowseWorkflows({
@@ -212,7 +215,8 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
       onPick: pick,
     });
   }
-  const workflowReason = form.workflow ? t("采用手动指定的工作流。") : demo?.default_workflow
+  const workflowReason = fullReview ? t("已启用完整需求评审，评审结束后等待你确认需求。")
+    : form.workflow ? t("采用手动指定的工作流。") : demo?.default_workflow
     ? t("采用 Benchmark 样本指定的工作流。")
     : advice?.adaptive ? t("已按讨论深度选择多体讨论蓝图，可手动改回普通蓝图。")
     : t("按「{scope}」工作区和「{task}」任务类型自动选择。", {
@@ -651,6 +655,24 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
               {t(fileNote.key, fileNote.vars)}
             </span>
           </div>
+          {canReview && (
+            <div className="oracle-review" data-enabled={fullReview}>
+              <label className="dialog-check">
+                <input
+                  type="checkbox"
+                  id="new-run-full-review"
+                  aria-describedby="new-run-review-note"
+                  checked={fullReview}
+                  onChange={event => pick(event.target.checked ? REVIEW_WORKFLOW
+                    : defaultWorkflow === "full_sdlc_tdd" ? "" : "full_sdlc_tdd")}
+                />
+                {t("完整需求评审")}
+              </label>
+              <p className="card-note" id="new-run-review-note">
+                {t("即使已有完整规格，也先对齐需求，再由四个智能体评审。会增加模型用量和等待时间。")}
+              </p>
+            </div>
+          )}
         </section>
 
         <div className="dialog-disclosures">
@@ -681,6 +703,11 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
                     {options ? (
                       <>
                         <option value="auto">{t("auto · 自动选择已配置提供方")}</option>
+                        {driverCatalog.map(driver => (
+                          <option key={driver.id} value={`driver:${driver.id}`}>
+                            {`driver:${driver.id} · ${driver.label || driver.id}`}
+                          </option>
+                        ))}
                         {apiProviders.map((provider) => (
                           <option value={provider.id} key={provider.id}>
                             {`${provider.id} ${

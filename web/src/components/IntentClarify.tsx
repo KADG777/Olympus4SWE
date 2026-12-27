@@ -121,9 +121,15 @@ export function ClarifyPanel({
   const generation = generationOverride ?? state?.clarifyGeneration ?? 0;
   const { pending, submittedNotes, showForm, showNotes, showPanel } =
     clarifyPanelVisibility(projection);
+  const hasNonFourAgentBlocker = pending.some(
+    (amb) => amb.blocking && !amb.id.toUpperCase().startsWith("HD-"),
+  );
   const stage1OwnsChoices =
     projectionOverride === undefined &&
-    Boolean((projection?.deliberation?.stage1?.choices || []).length) &&
+    Boolean(
+      (projection?.deliberation?.stage1?.choices || []).length ||
+      (projection?.deliberation?.stage1?.four_agent && !hasNonFourAgentBlocker),
+    ) &&
     !projection?.deliberation?.stage2;
   const effectiveShowPanel = showPanel && !stage1OwnsChoices;
   // Answers in progress survive live updates until the question set itself changes.

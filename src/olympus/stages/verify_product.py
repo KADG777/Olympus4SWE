@@ -5,16 +5,22 @@ accepted overlay and deletions (rejecting any symlink escape), then booted in an
 allowlisted environment with an isolated ``HOME`` against a brand-new empty data
 directory so no host state or secrets can mask a broken delivery. Web apps must
 serve ``GET /`` with an HTML ``Content-Type`` and real markup, HTTP APIs must
-expose a non-HTML healthy endpoint, the listening socket must belong to the booted
-process tree, and both must survive a clean restart against the same data directory.
+expose a non-HTML healthy endpoint, desktop apps must ship a real launchable GUI
+surface (framework shell + HTML renderer, native GUI window entrypoint, or
+runnable local HTML UI shell — never an in-memory stub), the listening socket
+must belong to the booted process tree, and HTTP-backed surfaces must survive a
+clean restart against the same data directory.
 """
 
 from __future__ import annotations
 
+import ast
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -24,10 +30,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -82,6 +92,139 @@ _ENV_ALLOWLIST: tuple[str, ...] = (
     "SYSTEMROOT",
 )
 _IGNORED_DATA_SUBDIRS = frozenset({"tmp", "home"})
+_MAX_WEB_ASSETS = 30
+_DISCOVERY_IGNORED_DIRS = frozenset({
+    ".git", ".hg", ".svn", ".olympus", ".venv", "venv", "env", "node_modules", "__pycache__",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", "tests", "test", "__tests__", "spec",
+    "specs", "fixtures", "mocks", "__mocks__", "e2e", "playwright-report", "test-results",
+    "target", "coverage", ".gradle",
+})
+_DISCOVERY_MAX_DEPTH = 3
+_DISCOVERY_MAX_FILES = 1_000
+_DISCOVERY_STEM_PRIORITY: dict[str, int] = {
+    "server": 0, "main": 1, "app": 2, "start": 3, "run": 4, "index": 5,
+}
+_LEGACY_ROOT_NODE_ENTRIES = frozenset({"server.js", "app.js", "index.js"})
+_ROOT_NODE_ENTRIES: tuple[str, ...] = (
+    "server.js", "app.js", "index.js", "server.mjs", "app.mjs", "index.mjs",
+    "main.js", "main.mjs", "server.ts", "app.ts", "index.ts", "main.ts",
+    "server.mts", "app.mts", "index.mts", "main.mts",
+)
+_NODE_TS_EXTS = frozenset({".ts", ".mts"})
+_NODE_ENTRY_EXTS = frozenset({".js", ".mjs", ".cjs", ".ts", ".mts"})
+_JS_COMMENT_OR_STRING_RE = re.compile(
+    r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*[\s\S]*?\*/'
+)
+_NODE_SERVER_SIGNAL_RE = re.compile(r"(?:\.\s*listen|\b(?:Bun|Deno)\.serve)\s*\(")
+_NODE_ELECTRON_IMPORT_RE = re.compile(
+    r"""\brequire\s*\(\s*['"]electron['"]\s*\)|\bfrom\s+['"]electron['"]"""
+)
+_NODE_MAIN_GUARD_RE = re.compile(r"\b(?:process\.argv|isMain|require\.main)\b|\.\s*listen\s*\(")
+_PYTHON_SERVER_SIGNAL_RE = re.compile(
+    r"\b(?:HTTPServer|ThreadingHTTPServer|Flask|make_server|serve_forever|uvicorn\.run|app\.run)\b"
+)
+_PYTHON_MAIN_GUARD_RE = re.compile(
+    r"""if\s+__name__\s*==\s*['"]__main__['"]|serve_forever|uvicorn\.run"""
+)
+_DESKTOP_DOC_DIRS = frozenset({
+    "docs", "doc", "documentation", "examples", "example", "demo", "demos",
+    "reports", "site", "storybook-static",
+})
+_DESKTOP_FRONTEND_DIRS = frozenset({
+    "dist", "build", "out", "public", "ui", "web", "frontend", "renderer",
+    "app", "src", "www", "resources", "static",
+})
+_MAX_DESKTOP_SCAN_FILES = 2_000
+_MAX_STATIC_SERVE_BYTES = 5 * 1024 * 1024
+_DESKTOP_HTML_EXTS = frozenset({".html", ".htm"})
+_DESKTOP_JS_EXTS = frozenset({".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"})
+_DESKTOP_FRAMEWORK_START_RE = re.compile(
+    r"\b(?:electron|electron-forge|tauri|wails|neutralino|neu)\b", re.IGNORECASE
+)
+_ELECTRON_SCRIPT_RE = re.compile(r"\belectron\b", re.IGNORECASE)
+_ELECTRON_WINDOW_RE = re.compile(r"\b(?:BrowserWindow|WebContentsView|BrowserView)\b")
+_ELECTRON_LOAD_RE = re.compile(r"\.\s*(?:loadFile|loadURL)\s*\(")
+_ELECTRON_LOAD_FILE_RE = re.compile(r"\.\s*loadFile\s*\(")
+_ELECTRON_LOAD_URL_RE = re.compile(r"\.\s*loadURL\s*\(")
+_JS_STRING_LITERAL_RE = re.compile(
+    r"""^(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|`((?:\\.|[^`\\$]|\$(?!\{))*)`)$"""
+)
+_JS_PATH_JOIN_RE = re.compile(
+    r"^(?:(?:path|node_path)\s*\.\s*)?(?:join|resolve)\s*\((.*)\)$", re.DOTALL
+)
+_JS_DIRNAME_TEMPLATE_RE = re.compile(
+    r"^`\$\{\s*(?:__dirname|import\.meta\.dirname)\s*\}/([^`$]+)`$"
+)
+_JS_IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+_JS_CONST_BINDING_RE = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*")
+_HTTP_URL_RE = re.compile(r"^https?://", re.IGNORECASE)
+_QT_PY_CALLS = frozenset({
+    "QApplication", "QGuiApplication", "QMainWindow", "QWidget", "QDialog",
+    "QQuickView", "QQmlApplicationEngine",
+})
+_QT_PY_BASES = frozenset({"QMainWindow", "QWidget", "QDialog"})
+_PYTHON_GUI_TOOLKITS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "tkinter": (frozenset({"Tk", "Toplevel", "mainloop"}), frozenset({"Tk", "Toplevel", "Frame"})),
+    "customtkinter": (
+        frozenset({"CTk", "CTkToplevel", "mainloop"}),
+        frozenset({"CTk", "CTkToplevel", "CTkFrame"}),
+    ),
+    "PySide6": (_QT_PY_CALLS, _QT_PY_BASES),
+    "PySide2": (_QT_PY_CALLS, _QT_PY_BASES),
+    "PyQt6": (_QT_PY_CALLS, _QT_PY_BASES),
+    "PyQt5": (_QT_PY_CALLS, _QT_PY_BASES),
+    "wx": (
+        frozenset({"App", "Frame", "Dialog", "MainLoop"}),
+        frozenset({"App", "Frame", "Dialog"}),
+    ),
+    "kivy": (frozenset({"App", "Window", "run"}), frozenset({"App", "Widget", "Screen"})),
+    "flet": (frozenset({"app", "run"}), frozenset({"UserControl", "Control"})),
+    "webview": (frozenset({"create_window", "start"}), frozenset()),
+}
+_GTK_PY_CALLS = frozenset({"Application", "Window", "ApplicationWindow", "Builder", "main"})
+_GTK_PY_BASES = frozenset({"Application", "Window", "ApplicationWindow"})
+_RUST_GUI_CRATES_RE = re.compile(r"(?m)^\s*(eframe|egui|iced|slint|gtk4|fltk|druid)\s*=")
+_RUST_GUI_ENTRY_RE = re.compile(
+    r"\b(?:eframe::run_native|run_native|iced::run|iced::application|"
+    r"Application::builder|Application::new|slint::include_modules!)\b"
+)
+_DOTNET_GUI_CSPROJ_RE = re.compile(
+    r"<UseWPF>\s*true\s*</UseWPF>|<UseWindowsForms>\s*true\s*</UseWindowsForms>|"
+    r"<UseMaui>\s*true\s*</UseMaui>|Avalonia",
+    re.IGNORECASE,
+)
+_DOTNET_GUI_ENTRY_RE = re.compile(
+    r"\b(?:Application\.Run|StartWithClassicDesktopLifetime|InitializeComponent|"
+    r"Window|MainWindow|Form)\b"
+)
+_NATIVE_SOURCE_PATTERNS: tuple[tuple[str, str, re.Pattern[str], re.Pattern[str], bool], ...] = (
+    (
+        "jvm",
+        "jvm-gui",
+        re.compile(r"\bimport\s+(?:javax\.swing|javafx\.application|javafx\.stage|org\.eclipse\.swt)\b"),
+        re.compile(r"\b(?:JFrame|JDialog|SwingUtilities|Application\.launch|Stage|Display|Shell)\b"),
+        True,
+    ),
+    (
+        "swift",
+        "swift-gui",
+        re.compile(r"(?m)^\s*import\s+(?:SwiftUI|AppKit)\b"),
+        re.compile(r"\b(?:WindowGroup|NSWindow|NSApplication)\b"),
+        True,
+    ),
+    (
+        "cpp",
+        "cpp-gui",
+        re.compile(
+            r'#\s*include\s*[<"](?:QApplication|QMainWindow|QWidget|QtWidgets|'
+            r'gtk/gtk\.h|gtkmm\.h|windows\.h)[>"]'
+        ),
+        re.compile(
+            r"\b(?:QApplication|QMainWindow|gtk_application_new|CreateWindowEx|CreateWindow)\b"
+        ),
+        False,
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -142,11 +285,1023 @@ class _BootOutcome:
     persistence_detail: str = ""
 
 
-def _read_text(path: Path) -> str:
+@dataclass(frozen=True)
+class _DesktopSurface:
+    framework: str
+    entrypoint_label: str
+    detail: str
+    renderer_html: Path | None = None
+    requires_http_boot: bool = False
+
+
+@dataclass(frozen=True)
+class _DesktopScanResult:
+    surface: _DesktopSurface | None
+    diagnostics: tuple[str, ...] = ()
+
+
+def _strip_c_comments(source: str, *, blank_strings: bool = False) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        quoted = match.group(1)
+        if quoted is None:
+            return " "
+        return '""' if blank_strings else quoted
+
+    return _JS_COMMENT_OR_STRING_RE.sub(_replace, source)
+
+
+def _is_real_html_file(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    body = _read_text(path, max_bytes=8_192)
+    if not body.strip():
+        return False
+    lowered = body[:4_000].lower()
+    return any(marker in lowered for marker in _HTML_MARKERS)
+
+
+def _safe_resolve_under(root: Path, rel_path: str) -> Path | None:
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        return None
+    root_resolved = root.resolve()
+    cursor = root_resolved
+    for part in rel.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            return None
+    resolved = cursor.resolve()
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        return None
+    return resolved
+
+
+def _resolve_confined_path(
+    base_dir: Path,
+    boundary_root: Path,
+    raw_rel: str,
+    *,
+    allow_leading_slash: bool = False,
+) -> Path | None:
+    """Resolve ``raw_rel`` from ``base_dir`` without escaping ``boundary_root`` or symlinks."""
+    cleaned = raw_rel.strip().replace("\\", "/")
+    if not cleaned or "\x00" in cleaned:
+        return None
+    root_resolved = boundary_root.resolve()
+    cursor = base_dir.resolve()
+    if cursor != root_resolved and root_resolved not in cursor.parents:
+        return None
+    if allow_leading_slash:
+        cleaned = cleaned.lstrip("/")
+        if not cleaned:
+            return cursor
+    if cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
+        return None
+    for part in Path(cleaned).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if cursor == root_resolved:
+                return None
+            cursor = cursor.parent
+            continue
+        candidate = cursor / part
+        if candidate.is_symlink():
+            return None
+        cursor = candidate
+    resolved = cursor.resolve()
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        return None
+    return resolved
+
+
+def _is_under_dir(path: Path, parent_dir: Path) -> bool:
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
+        path.relative_to(parent_dir)
+    except ValueError:
+        return False
+    return True
+
+
+def _has_doc_ancestor(path: Path, base_dir: Path) -> bool:
+    try:
+        rel_parts = path.relative_to(base_dir).parts[:-1]
+    except ValueError:
+        return True
+    return any(part.lower() in _DESKTOP_DOC_DIRS for part in rel_parts)
+
+
+def _find_html_in_dir(
+    target_dir: Path, html_files: list[Path], *, allow_doc_subdirs: bool = False
+) -> Path | None:
+    if not target_dir.is_dir() or target_dir.is_symlink():
+        return None
+    for idx_name in ("index.html", "index.htm"):
+        direct = target_dir / idx_name
+        if _is_real_html_file(direct):
+            return direct
+    matches = [
+        h for h in html_files
+        if _is_under_dir(h, target_dir)
+        and (allow_doc_subdirs or not _has_doc_ancestor(h, target_dir))
+    ]
+    return _pick_best_html(matches, target_dir)
+
+
+def _extract_first_call_arg(code: str, start_idx: int) -> str | None:
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    for idx in range(start_idx, len(code)):
+        ch = code[idx]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'", "`"):
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                return code[start_idx:idx].strip() if ch == ")" else None
+            depth -= 1
+        elif ch == "," and depth == 0:
+            return code[start_idx:idx].strip()
+    return None
+
+
+def _split_top_level_args(expr: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    start = 0
+    for idx, ch in enumerate(expr):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'", "`"):
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            parts.append(expr[start:idx].strip())
+            start = idx + 1
+    tail = expr[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _unquote_js_literal(expr: str) -> str | None:
+    match = _JS_STRING_LITERAL_RE.match(expr.strip())
+    if match is None:
+        return None
+    raw = next((g for g in match.groups() if g is not None), None)
+    if raw is None:
+        return None
+    return (
+        raw.replace("\\\\", "\\")
+        .replace("\\/", "/")
+        .replace('\\"', '"')
+        .replace("\\'", "'")
+    )
+
+
+def _extract_js_const_bindings(code: str) -> dict[str, str]:
+    bindings: dict[str, str] = {}
+    for match in _JS_CONST_BINDING_RE.finditer(code):
+        name = match.group(1)
+        idx = match.end()
+        depth = 0
+        quote: str | None = None
+        escaped = False
+        end = len(code)
+        for pos in range(idx, len(code)):
+            ch = code[pos]
+            if quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+                continue
+            if ch in ('"', "'", "`"):
+                quote = ch
+            elif ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                if depth == 0:
+                    end = pos
+                    break
+                depth -= 1
+            elif ch in ";\n" and depth == 0:
+                end = pos
+                break
+        rhs = code[idx:end].strip()
+        if rhs and name not in bindings:
+            bindings[name] = rhs
+    return bindings
+
+
+def _strip_url_suffix(raw: str) -> str:
+    return raw.split("#", 1)[0].split("?", 1)[0].strip()
+
+
+def _resolve_js_path_expr(
+    expr: str,
+    *,
+    script_dir: Path,
+    pkg_dir: Path,
+    ws_root: Path,
+    bindings: dict[str, str],
+    _depth: int = 0,
+) -> tuple[bool, list[Path], str]:
+    cleaned = expr.strip()
+    if not cleaned or _depth > 3:
+        return False, [], ""
+    lit = _unquote_js_literal(cleaned)
+    if lit is not None:
+        rel = _strip_url_suffix(lit)
+        if not rel:
+            return True, [], lit
+        candidates: list[Path] = []
+        for base in (script_dir, pkg_dir):
+            resolved = _resolve_confined_path(base, ws_root, rel)
+            if resolved is not None and resolved not in candidates:
+                candidates.append(resolved)
+        return True, candidates, lit
+    tpl = _JS_DIRNAME_TEMPLATE_RE.match(cleaned)
+    if tpl is not None:
+        rel = _strip_url_suffix(tpl.group(1))
+        resolved = _resolve_confined_path(script_dir, ws_root, rel) if rel else None
+        return True, ([resolved] if resolved is not None else []), rel
+    join_match = _JS_PATH_JOIN_RE.match(cleaned)
+    if join_match is not None:
+        args = _split_top_level_args(join_match.group(1))
+        if not args:
+            return False, [], ""
+        if args[0] in {"__dirname", "import.meta.dirname"}:
+            base_dirs: tuple[Path, ...] = (script_dir,)
+            seg_args = args[1:]
+        elif args[0] in {"process.cwd()", "app.getAppPath()"}:
+            base_dirs = (pkg_dir,)
+            seg_args = args[1:]
+        else:
+            base_dirs = (script_dir, pkg_dir)
+            seg_args = args
+        segments: list[str] = []
+        for arg in seg_args:
+            val = _unquote_js_literal(arg)
+            if val is None:
+                return False, [], ""
+            segments.append(val)
+        joined = _strip_url_suffix("/".join(segments))
+        if not joined:
+            return False, [], ""
+        candidates = []
+        for base in base_dirs:
+            resolved = _resolve_confined_path(base, ws_root, joined)
+            if resolved is not None and resolved not in candidates:
+                candidates.append(resolved)
+        return True, candidates, joined
+    if _JS_IDENT_RE.match(cleaned) and cleaned in bindings:
+        return _resolve_js_path_expr(
+            bindings[cleaned],
+            script_dir=script_dir,
+            pkg_dir=pkg_dir,
+            ws_root=ws_root,
+            bindings=bindings,
+            _depth=_depth + 1,
+        )
+    return False, [], ""
+
+
+def _resolve_electron_renderer(
+    *,
+    pkg_scripts: list[Path],
+    pkg_dir: Path,
+    rel_pkg: str,
+    ws_root: Path,
+    html_files: list[Path],
+) -> tuple[Path | None, bool, bool, list[str]]:
+    """Inspect Electron scripts to resolve actual ``loadFile(...)`` HTML targets."""
+    has_load_file = False
+    has_load_url = False
+    has_dynamic_load_file = False
+    matched_htmls: list[Path] = []
+    missing_targets: list[str] = []
+    for script_path in pkg_scripts:
+        raw = _read_text(script_path)
+        blanked = _strip_c_comments(raw, blank_strings=True)
+        if _ELECTRON_LOAD_URL_RE.search(blanked):
+            has_load_url = True
+        if not _ELECTRON_LOAD_FILE_RE.search(blanked):
+            continue
+        code = _strip_c_comments(raw, blank_strings=False)
+        bindings = _extract_js_const_bindings(code)
+        for match in _ELECTRON_LOAD_FILE_RE.finditer(code):
+            has_load_file = True
+            arg_expr = _extract_first_call_arg(code, match.end())
+            if not arg_expr:
+                has_dynamic_load_file = True
+                continue
+            is_static, candidates, display_target = _resolve_js_path_expr(
+                arg_expr,
+                script_dir=script_path.parent,
+                pkg_dir=pkg_dir,
+                ws_root=ws_root,
+                bindings=bindings,
+            )
+            if not is_static:
+                has_dynamic_load_file = True
+                continue
+            hit = next((cand for cand in candidates if _is_real_html_file(cand)), None)
+            if hit is not None:
+                matched_htmls.append(hit)
+            elif display_target not in missing_targets:
+                missing_targets.append(display_target or arg_expr)
+    if matched_htmls:
+        return _pick_best_html(matched_htmls, pkg_dir), has_load_file, has_load_url, []
+    if missing_targets and not has_dynamic_load_file:
+        joined = ", ".join(repr(t) for t in missing_targets[:3])
+        return (
+            None,
+            has_load_file,
+            has_load_url,
+            [
+                f"Electron package {rel_pkg} calls loadFile({joined}), "
+                "but no real HTML renderer (.html) exists at the declared target"
+            ],
+        )
+    if has_dynamic_load_file:
+        scoped = [
+            h for h in html_files
+            if _is_under_dir(h, pkg_dir) and not _has_doc_ancestor(h, pkg_dir)
+        ]
+        if scoped:
+            return _pick_best_html(scoped, pkg_dir), has_load_file, has_load_url, []
+        rel_pkg_dir = pkg_dir.relative_to(ws_root).as_posix() or "."
+        return (
+            None,
+            has_load_file,
+            has_load_url,
+            [
+                f"Electron package {rel_pkg} calls loadFile() without any real "
+                f"HTML renderer (.html) inside {rel_pkg_dir}"
+            ],
+        )
+    return None, has_load_file, has_load_url, []
+
+
+def _resolve_web_shell_renderer(
+    fw_name: str,
+    cfg_path: Path,
+    cfg_data: dict[str, Any],
+    ws_root: Path,
+    html_files: list[Path],
+) -> tuple[Path | None, bool, str | None]:
+    """Validate that a Tauri/Wails/Neutralino config points to a real HTML renderer."""
+    rel_cfg = cfg_path.relative_to(ws_root).as_posix()
+    cfg_dir = cfg_path.parent
+    if fw_name == "tauri":
+        build = cfg_data.get("build")
+        build_dict = build if isinstance(build, dict) else {}
+        dist_key: str | None = None
+        raw_dist: str | list[str] | None = None
+        for key in ("frontendDist", "distDir"):
+            val = build_dict.get(key)
+            if isinstance(val, str) and val.strip():
+                dist_key, raw_dist = key, val.strip()
+                break
+            if isinstance(val, list):
+                items = [v.strip() for v in val if isinstance(v, str) and v.strip()]
+                if items:
+                    dist_key, raw_dist = key, items
+                    break
+        if dist_key is not None and raw_dist is not None:
+            entries = [raw_dist] if isinstance(raw_dist, str) else list(raw_dist)
+            has_http_dist = False
+            for entry in entries:
+                if _HTTP_URL_RE.match(entry):
+                    has_http_dist = True
+                    continue
+                target = _resolve_confined_path(cfg_dir, ws_root, entry)
+                if target is None:
+                    continue
+                if _is_real_html_file(target):
+                    return target, False, None
+                found = _find_html_in_dir(target, html_files)
+                if found is not None:
+                    return found, False, None
+            if has_http_dist:
+                return None, True, None
+            return (
+                None,
+                False,
+                f"tauri config {rel_cfg} declares build.{dist_key}={raw_dist!r}, "
+                "but no real HTML renderer (.html) exists there",
+            )
+        project_root = (
+            cfg_dir.parent if cfg_dir.name == "src-tauri" and cfg_dir != ws_root else cfg_dir
+        )
+        direct_candidates = [
+            h for h in html_files
+            if h.parent == project_root
+            or (
+                _is_under_dir(h, project_root)
+                and not _has_doc_ancestor(h, project_root)
+                and h.relative_to(project_root).parts[0].lower() in _DESKTOP_FRONTEND_DIRS
+            )
+        ]
+        found = _pick_best_html(direct_candidates, project_root)
+        if found is not None:
+            return found, False, None
+        for dev_key in ("devUrl", "devPath"):
+            dev_val = build_dict.get(dev_key)
+            if isinstance(dev_val, str) and _HTTP_URL_RE.match(dev_val.strip()):
+                return None, True, None
+        return (
+            None,
+            False,
+            f"tauri config {rel_cfg} found without a configured frontendDist/distDir "
+            "or a real HTML renderer (.html) in the Tauri project root",
+        )
+
+    if fw_name == "wails":
+        for key in ("assetdir", "frontend:dir"):
+            raw_val = cfg_data.get(key)
+            if isinstance(raw_val, str) and raw_val.strip():
+                target = _resolve_confined_path(cfg_dir, ws_root, raw_val.strip())
+                if target is not None:
+                    if _is_real_html_file(target):
+                        return target, False, None
+                    if key == "frontend:dir":
+                        dist_found = _find_html_in_dir(target / "dist", html_files)
+                        if dist_found is not None:
+                            return dist_found, False, None
+                    found = _find_html_in_dir(target, html_files)
+                    if found is not None:
+                        return found, False, None
+                return (
+                    None,
+                    False,
+                    f"wails config {rel_cfg} declares {key}={raw_val.strip()!r}, "
+                    "but no real HTML renderer (.html) exists there",
+                )
+        default_fe = cfg_dir / "frontend"
+        for candidate_dir in (default_fe / "dist", default_fe):
+            found = _find_html_in_dir(candidate_dir, html_files)
+            if found is not None:
+                return found, False, None
+        return (
+            None,
+            False,
+            f"wails config {rel_cfg} found without any real HTML renderer (.html) "
+            "under its frontend directory",
+        )
+
+    raw_doc_root = cfg_data.get("documentRoot")
+    raw_url = cfg_data.get("url")
+    if isinstance(raw_url, str) and _HTTP_URL_RE.match(raw_url.strip()):
+        return None, True, None
+    doc_root: Path | None = None
+    if isinstance(raw_doc_root, str) and raw_doc_root.strip():
+        doc_root = _resolve_confined_path(
+            cfg_dir, ws_root, raw_doc_root.strip(), allow_leading_slash=True
+        )
+        if doc_root is None or not doc_root.is_dir():
+            return (
+                None,
+                False,
+                f"neutralino config {rel_cfg} declares documentRoot={raw_doc_root.strip()!r}, "
+                "but that directory does not exist",
+            )
+    if isinstance(raw_url, str) and raw_url.strip():
+        clean_url = _strip_url_suffix(raw_url.strip())
+        if clean_url in ("", "/"):
+            search_dir = doc_root or cfg_dir
+            for idx_name in ("index.html", "index.htm"):
+                direct = search_dir / idx_name
+                if _is_real_html_file(direct):
+                    return direct, False, None
+            if doc_root is not None and doc_root != cfg_dir:
+                found = _find_html_in_dir(doc_root, html_files)
+                if found is not None:
+                    return found, False, None
+        else:
+            bases = (doc_root, cfg_dir) if doc_root is not None else (cfg_dir,)
+            for base in bases:
+                target = _resolve_confined_path(
+                    base, ws_root, clean_url, allow_leading_slash=True
+                )
+                if target is None:
+                    continue
+                if _is_real_html_file(target):
+                    return target, False, None
+                found = _find_html_in_dir(target, html_files)
+                if found is not None:
+                    return found, False, None
+        return (
+            None,
+            False,
+            f"neutralino config {rel_cfg} declares url={raw_url.strip()!r}, "
+            "but no real HTML renderer (.html) exists at the configured target",
+        )
+    search_dir = doc_root if doc_root is not None else (cfg_dir / "resources")
+    found = _find_html_in_dir(search_dir, html_files)
+    if found is not None:
+        return found, False, None
+    return (
+        None,
+        False,
+        f"neutralino config {rel_cfg} found without any real HTML renderer (.html) "
+        "in its configured documentRoot/resources",
+    )
+
+
+def _pick_best_html(candidates: list[Path], preferred_dir: Path | None) -> Path | None:
+    if not candidates:
+        return None
+
+    def _rank(path: Path) -> tuple[int, int, int, str]:
+        in_preferred = 0
+        if preferred_dir is not None:
+            try:
+                path.relative_to(preferred_dir)
+                in_preferred = 0
+            except ValueError:
+                in_preferred = 1
+        is_index = 0 if path.name.lower() == "index.html" else 1
+        return (in_preferred, is_index, len(path.parts), path.as_posix())
+
+    return min(candidates, key=_rank)
+
+
+def _inspect_python_gui_file(path: Path, rel: str) -> tuple[str | None, str | None]:
+    """Verify via AST that ``path`` parses cleanly and constructs a native Python GUI."""
+    source = _read_text(path)
+    if not source.strip():
+        return None, None
+    try:
+        tree = ast.parse(source, filename=rel)
+    except SyntaxError as exc:
+        if any(mod in source for mod in (*_PYTHON_GUI_TOOLKITS, "gi.repository")):
+            return None, f"Python desktop GUI candidate {rel} has a SyntaxError ({exc.msg})"
+        return None, None
+    imported_toolkits: set[str] = set()
+    imported_gtk = False
+    call_names: set[str] = set()
+    base_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".", 1)[0]
+                if root_mod in _PYTHON_GUI_TOOLKITS:
+                    imported_toolkits.add(root_mod)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root_mod = node.module.split(".", 1)[0]
+            if root_mod in _PYTHON_GUI_TOOLKITS:
+                imported_toolkits.add(root_mod)
+            if node.module == "gi.repository" and any(
+                a.name in {"Gtk", "Adw"} for a in node.names
+            ):
+                imported_gtk = True
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                call_names.add(node.func.id)
+            elif isinstance(node.func, ast.Attribute):
+                call_names.add(node.func.attr)
+        elif isinstance(node, ast.ClassDef):
+            for base in node.bases:
+                name = (
+                    base.id if isinstance(base, ast.Name)
+                    else base.attr if isinstance(base, ast.Attribute) else None
+                )
+                if name:
+                    base_names.add(name)
+    for toolkit in sorted(imported_toolkits):
+        expected_calls, expected_bases = _PYTHON_GUI_TOOLKITS[toolkit]
+        if (call_names & expected_calls) or (base_names & expected_bases):
+            return toolkit, None
+    if imported_gtk and ((call_names & _GTK_PY_CALLS) or (base_names & _GTK_PY_BASES)):
+        return "gtk", None
+    return None, None
+
+
+def _is_electron_package(data: dict[str, Any]) -> bool:
+    for dep_key in ("dependencies", "devDependencies", "optionalDependencies"):
+        deps = data.get(dep_key)
+        if isinstance(deps, dict) and "electron" in deps:
+            return True
+    scripts = data.get("scripts")
+    if isinstance(scripts, dict):
+        for val in scripts.values():
+            if isinstance(val, str) and _ELECTRON_SCRIPT_RE.search(val):
+                return True
+    return False
+
+
+def _is_desktop_framework_start_script(workspace: Path) -> bool:
+    package_json = workspace / "package.json"
+    if not package_json.is_file() or package_json.is_symlink():
+        return False
+    start = _package_start_script(package_json)
+    return bool(start and _DESKTOP_FRAMEWORK_START_RE.search(start))
+
+
+def _discover_desktop_surface(workspace: Path) -> _DesktopScanResult:
+    """Deterministically inspect a clean workspace for a real desktop GUI deliverable."""
+    ws_root = workspace.resolve()
+    buckets: dict[str, list[Path]] = {
+        k: [] for k in (
+            "html", "pkg", "tauri", "wails", "neutralino", "js", "py",
+            "cargo", "rs", "jvm", "csproj", "dotnet", "swift", "cpp",
+        )
+    }
+    manifests = {
+        "package.json": "pkg", "tauri.conf.json": "tauri", "wails.json": "wails",
+        "neutralino.config.json": "neutralino", "cargo.toml": "cargo",
+    }
+    exts = {
+        ".py": "py", ".pyw": "py", ".rs": "rs", ".java": "jvm", ".kt": "jvm",
+        ".cs": "dotnet", ".xaml": "dotnet", ".swift": "swift", ".csproj": "csproj",
+        ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp", ".c": "cpp",
+    }
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(ws_root, followlinks=False):
+        current = Path(dirpath)
+        dirnames[:] = sorted(
+            n for n in dirnames
+            if n not in _DISCOVERY_IGNORED_DIRS and not (current / n).is_symlink()
+        )
+        for filename in sorted(filenames):
+            if scanned >= _MAX_DESKTOP_SCAN_FILES:
+                break
+            path = current / filename
+            if path.is_symlink():
+                continue
+            scanned += 1
+            lower, suffix = filename.lower(), path.suffix.lower()
+            if suffix in _DESKTOP_HTML_EXTS and _is_real_html_file(path):
+                buckets["html"].append(path)
+            elif lower in manifests:
+                buckets[manifests[lower]].append(path)
+            if suffix in _DESKTOP_JS_EXTS:
+                buckets["js"].append(path)
+            elif suffix in exts:
+                buckets[exts[suffix]].append(path)
+        if scanned >= _MAX_DESKTOP_SCAN_FILES:
+            break
+
+    html_files, diagnostics = buckets["html"], []
+
+    # 1. Electron desktop apps
+    for pkg_path in buckets["pkg"]:
+        rel_pkg = pkg_path.relative_to(ws_root).as_posix()
+        try:
+            data = json.loads(_read_text(pkg_path))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, dict) or not _is_electron_package(data):
+            continue
+        pkg_dir = pkg_path.parent
+        main_field, main_path = data.get("main"), None
+        if isinstance(main_field, str) and main_field.strip():
+            raw_main = main_field.strip()
+            main_path = next(
+                (c for ext in ("", ".js", ".cjs", ".mjs")
+                 if (c := _safe_resolve_under(pkg_dir, f"{raw_main}{ext}")) and c.is_file()),
+                None,
+            )
+            if main_path is None:
+                diagnostics.append(
+                    f"Electron manifest {rel_pkg} declares main={main_field!r}, "
+                    "but that file does not exist"
+                )
+                continue
+        pkg_scripts = [p for p in buckets["js"] if p == pkg_dir or pkg_dir in p.parents]
+        if main_path is not None and main_path not in pkg_scripts:
+            pkg_scripts.insert(0, main_path)
+        has_window = has_load = False
+        window_script: Path | None = None
+        for script_path in pkg_scripts:
+            stripped = _strip_c_comments(_read_text(script_path), blank_strings=True)
+            if _ELECTRON_WINDOW_RE.search(stripped):
+                has_window, window_script = True, window_script or script_path
+            has_load = has_load or bool(_ELECTRON_LOAD_RE.search(stripped))
+        if not (has_window and has_load):
+            diagnostics.append(
+                f"Electron package {rel_pkg} does not construct a BrowserWindow/WebContentsView "
+                "and load a UI via loadFile()/loadURL()"
+            )
+            continue
+        rel_entry = (main_path or window_script or pkg_path).relative_to(ws_root).as_posix()
+        resolved_html, _has_load_file, has_load_url, elec_diags = _resolve_electron_renderer(
+            pkg_scripts=pkg_scripts,
+            pkg_dir=pkg_dir,
+            rel_pkg=rel_pkg,
+            ws_root=ws_root,
+            html_files=html_files,
+        )
+        if resolved_html is not None:
+            rel_html = resolved_html.relative_to(ws_root).as_posix()
+            return _DesktopScanResult(_DesktopSurface(
+                "electron", f"electron {rel_entry}",
+                f"verified Electron shell at {rel_entry} with renderer {rel_html}", resolved_html,
+            ))
+        if has_load_url:
+            return _DesktopScanResult(
+                _DesktopSurface(
+                    "electron", f"electron {rel_entry}",
+                    f"verified Electron shell at {rel_entry} (loadURL mode)",
+                    requires_http_boot=True,
+                ),
+                diagnostics=tuple(elec_diags),
+            )
+        diagnostics.extend(elec_diags or [
+            f"Electron package {rel_pkg} calls loadFile() without any real HTML renderer (.html)"
+        ])
+
+    # 2. Tauri / Wails / Neutralino web-shell frameworks
+    for fw_name in ("tauri", "wails", "neutralino"):
+        for cfg_path in buckets[fw_name]:
+            rel_cfg = cfg_path.relative_to(ws_root).as_posix()
+            try:
+                cfg_data = json.loads(_read_text(cfg_path))
+            except json.JSONDecodeError:
+                diagnostics.append(f"{fw_name} config {rel_cfg} is not valid JSON")
+                continue
+            if not isinstance(cfg_data, dict):
+                diagnostics.append(f"{fw_name} config {rel_cfg} must be a JSON object")
+                continue
+            best_html, needs_http, shell_diag = _resolve_web_shell_renderer(
+                fw_name, cfg_path, cfg_data, ws_root, html_files
+            )
+            if best_html is not None:
+                rel_html = best_html.relative_to(ws_root).as_posix()
+                return _DesktopScanResult(_DesktopSurface(
+                    fw_name, f"{fw_name} {rel_cfg}",
+                    f"verified {fw_name} shell ({rel_cfg}) with renderer {rel_html}", best_html,
+                ))
+            if needs_http:
+                return _DesktopScanResult(_DesktopSurface(
+                    fw_name, f"{fw_name} {rel_cfg}",
+                    f"verified {fw_name} shell ({rel_cfg}) (HTTP URL mode)",
+                    requires_http_boot=True,
+                ))
+            diagnostics.append(
+                shell_diag
+                or f"{fw_name} config {rel_cfg} found without any real HTML renderer file (.html)"
+            )
+
+    # 3. Native Python desktop GUI (AST-verified)
+    for py_path in buckets["py"]:
+        rel_py = py_path.relative_to(ws_root).as_posix()
+        toolkit, diag = _inspect_python_gui_file(py_path, rel_py)
+        if diag:
+            diagnostics.append(diag)
+        if toolkit is not None:
+            return _DesktopScanResult(_DesktopSurface(
+                f"python:{toolkit}", f"python {rel_py}",
+                f"verified native Python desktop GUI ({toolkit}) at {rel_py}",
+            ))
+
+    # 4. Native Rust, .NET, JVM, Swift, C/C++ desktop GUIs
+    rust_crate = next(
+        (m.group(1) for p in buckets["cargo"]
+         if (m := _RUST_GUI_CRATES_RE.search(_read_text(p))) is not None),
+        None,
+    )
+    if rust_crate is not None:
+        for rs_path in buckets["rs"]:
+            rs_code = _strip_c_comments(_read_text(rs_path), blank_strings=True)
+            if _RUST_GUI_ENTRY_RE.search(rs_code):
+                rel_rs = rs_path.relative_to(ws_root).as_posix()
+                return _DesktopScanResult(_DesktopSurface(
+                    f"rust:{rust_crate}", f"cargo {rel_rs}",
+                    f"verified native Rust desktop GUI ({rust_crate}) at {rel_rs}",
+                ))
+    if any(_DOTNET_GUI_CSPROJ_RE.search(_read_text(p)) for p in buckets["csproj"]):
+        for dn_path in buckets["dotnet"]:
+            if _DOTNET_GUI_ENTRY_RE.search(_strip_c_comments(_read_text(dn_path))):
+                rel_dn = dn_path.relative_to(ws_root).as_posix()
+                return _DesktopScanResult(_DesktopSurface(
+                    "dotnet-gui", f"dotnet {rel_dn}",
+                    f"verified native .NET desktop GUI at {rel_dn}",
+                ))
+    for bucket, fw_label, import_re, entry_re, blank_str in _NATIVE_SOURCE_PATTERNS:
+        for src_path in buckets[bucket]:
+            stripped = _strip_c_comments(_read_text(src_path), blank_strings=blank_str)
+            if import_re.search(stripped) and entry_re.search(stripped):
+                rel_src = src_path.relative_to(ws_root).as_posix()
+                return _DesktopScanResult(_DesktopSurface(
+                    fw_label, f"{bucket} {rel_src}",
+                    f"verified native {fw_label} desktop entrypoint at {rel_src}",
+                ))
+    return _DesktopScanResult(surface=None, diagnostics=tuple(diagnostics))
+
+
+def _probe_static_html_renderer(
+    *, workspace: Path, html_path: Path, screenshot_path: Path
+) -> tuple[str | None, list[str]]:
+    """Serve a desktop HTML renderer read-only over loopback and probe render/pageerror."""
+    ws_root = workspace.resolve()
+    try:
+        resolved_html = html_path.resolve(strict=True)
+        if not stat.S_ISREG(resolved_html.lstat().st_mode):
+            return None, []
+        rel_entry = resolved_html.relative_to(ws_root).as_posix()
+    except (OSError, ValueError):
+        return None, []
+
+    class _ReadOnlyRendererHandler(BaseHTTPRequestHandler):
+        def _reply(self, status: int, body: bytes = b"", ctype: str = "") -> None:
+            self.send_response(status)
+            if ctype:
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            decoded = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path).lstrip("/")
+            target = (
+                _safe_resolve_under(ws_root, decoded)
+                if decoded and "\x00" not in decoded
+                else None
+            )
+            if target is None:
+                return self._reply(404)
+            try:
+                st = target.lstat()
+                if not stat.S_ISREG(st.st_mode):
+                    return self._reply(404)
+                if st.st_size > _MAX_STATIC_SERVE_BYTES:
+                    return self._reply(413)
+                data = target.read_bytes()
+            except OSError:
+                return self._reply(404)
+            suffix = target.suffix.lower()
+            ctype = (
+                "text/html; charset=utf-8" if suffix in _DESKTOP_HTML_EXTS
+                else "application/javascript; charset=utf-8" if suffix in {".js", ".mjs"}
+                else "text/css; charset=utf-8" if suffix == ".css"
+                else (mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+            )
+            self._reply(200, data, ctype)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _ReadOnlyRendererHandler)
+    except OSError:
+        return None, []
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        quoted = urllib.parse.quote(rel_entry, safe="/")
+        return _probe_browser_render(f"http://127.0.0.1:{port}/{quoted}", screenshot_path)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def _read_text(path: Path, *, max_bytes: int = 256 * 1024) -> str:
+    try:
+        with path.open("rb") as handle:
+            return handle.read(max_bytes).decode("utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def _strip_js_comments_and_strings(source: str) -> str:
+    return _JS_COMMENT_OR_STRING_RE.sub(
+        lambda m: '""' if m.group(1) is not None else " ",
+        source,
+    )
+
+
+@functools.lru_cache(maxsize=8)
+def _node_supports_strip_types(node_bin: str) -> bool:
+    """Return True when ``node_bin`` is Node >= 22.6 (supports ``--experimental-strip-types``)."""
+    try:
+        proc = subprocess.run(
+            [node_bin, "-v"], capture_output=True, text=True, timeout=3.0, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    match = re.search(r"v(\d+)\.(\d+)", proc.stdout or "")
+    if match is None:
+        return False
+    return (int(match.group(1)), int(match.group(2))) >= (22, 6)
+
+
+def _node_entrypoint(rel_path: str, *, node: str | None) -> _ServerCommand | None:
+    suffix = Path(rel_path).suffix.lower()
+    if suffix in _NODE_TS_EXTS:
+        if node is not None and _node_supports_strip_types(node):
+            return _ServerCommand(
+                (node, "--experimental-strip-types", rel_path),
+                f"node --experimental-strip-types {rel_path}",
+            )
+        tsx = shutil.which("tsx")
+        if tsx is not None:
+            return _ServerCommand((tsx, rel_path), f"tsx {rel_path}")
+        return None
+    if node is None:
+        return None
+    return _ServerCommand((node, rel_path), f"node {rel_path}")
+
+
+def _nested_python_module(workspace: Path, rel_path: str) -> str | None:
+    rel = Path(rel_path)
+    parts = list(rel.with_suffix("").parts)
+    if (
+        len(parts) >= 2
+        and parts[0] == "src"
+        and (workspace / "src" / parts[1] / "__init__.py").is_file()
+    ):
+        return ".".join(parts[1:])
+    if len(parts) >= 2 and (workspace / parts[0] / "__init__.py").is_file():
+        return ".".join(parts)
+    return None
+
+
+def _discover_nested_server_command(workspace: Path, *, node: str | None) -> _ServerCommand | None:
+    """Discover a nested Node/TS or Python server entrypoint outside test/ignored directories."""
+    ws_root = workspace.resolve()
+    candidates: list[tuple[int, int, int, str, _ServerCommand]] = []
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(ws_root, followlinks=False):
+        current = Path(dirpath)
+        rel_dir = current.relative_to(ws_root)
+        depth = 0 if rel_dir == Path(".") else len(rel_dir.parts)
+        if depth >= _DISCOVERY_MAX_DEPTH:
+            dirnames[:] = []
+        else:
+            dirnames[:] = sorted(
+                n for n in dirnames
+                if n not in _DISCOVERY_IGNORED_DIRS and not (current / n).is_symlink()
+            )
+        if depth == 0:
+            continue
+        for filename in sorted(filenames):
+            if scanned >= _DISCOVERY_MAX_FILES:
+                break
+            path = current / filename
+            if path.is_symlink():
+                continue
+            scanned += 1
+            stem = path.stem.lower()
+            stem_rank = _DISCOVERY_STEM_PRIORITY.get(stem)
+            if stem_rank is None:
+                continue
+            suffix = path.suffix.lower()
+            rel = path.relative_to(ws_root).as_posix()
+            if suffix in _NODE_ENTRY_EXTS:
+                cmd = _node_entrypoint(rel, node=node)
+                if cmd is None:
+                    continue
+                raw_js = _read_text(path, max_bytes=64 * 1024)
+                if _NODE_ELECTRON_IMPORT_RE.search(raw_js):
+                    continue
+                stripped = _strip_js_comments_and_strings(raw_js)
+                if not _NODE_SERVER_SIGNAL_RE.search(stripped):
+                    continue
+                main_rank = 0 if _NODE_MAIN_GUARD_RE.search(stripped) else 1
+                candidates.append((main_rank, stem_rank, depth, rel, cmd))
+            elif suffix == ".py":
+                raw = _read_text(path, max_bytes=64 * 1024)
+                code = "\n".join(ln for ln in raw.splitlines() if not ln.lstrip().startswith("#"))
+                is_asgi = _looks_asgi(code)
+                if not is_asgi and not _PYTHON_SERVER_SIGNAL_RE.search(code):
+                    continue
+                main_rank = 0 if (is_asgi or _PYTHON_MAIN_GUARD_RE.search(code)) else 1
+                py_cmd = _python_entrypoint(workspace, rel, _nested_python_module(workspace, rel))
+                candidates.append((main_rank, stem_rank, depth, rel, py_cmd))
+        if scanned >= _DISCOVERY_MAX_FILES:
+            break
+    if not candidates:
+        return None
+    return min(candidates, key=lambda item: item[:4])[4]
 
 
 def _package_start_script(package_json: Path) -> str | None:
@@ -206,18 +1361,28 @@ def _python_entrypoint(workspace: Path, rel_path: str, module: str | None) -> _S
 
 def _discover_server_command(workspace: Path) -> _ServerCommand | None:
     for name in ("run.sh", "start.sh"):
-        if (workspace / name).is_file():
+        candidate = workspace / name
+        if candidate.is_file() and not candidate.is_symlink():
             return _ServerCommand(("bash", name), f"bash {name}")
     package_json = workspace / "package.json"
-    if package_json.is_file():
+    if package_json.is_file() and not package_json.is_symlink():
         npm = shutil.which("npm")
         if _package_start_script(package_json) is not None and npm is not None:
             return _ServerCommand((npm, "start"), "npm start")
     node = shutil.which("node")
-    if node is not None:
-        for entry in ("server.js", "app.js", "index.js"):
-            if (workspace / entry).is_file():
-                return _ServerCommand((node, entry), f"node {entry}")
+    for entry in _ROOT_NODE_ENTRIES:
+        candidate = workspace / entry
+        if candidate.is_file() and not candidate.is_symlink():
+            source = _read_text(candidate, max_bytes=32 * 1024)
+            if _NODE_ELECTRON_IMPORT_RE.search(source):
+                continue
+            if entry not in _LEGACY_ROOT_NODE_ENTRIES and not _NODE_SERVER_SIGNAL_RE.search(
+                _strip_js_comments_and_strings(source)
+            ):
+                continue
+            cmd = _node_entrypoint(entry, node=node)
+            if cmd is not None:
+                return cmd
     for rel_path, module in (
         ("app/main.py", "app.main"),
         ("backend/app.py", "backend.app"),
@@ -227,9 +1392,10 @@ def _discover_server_command(workspace: Path) -> _ServerCommand | None:
         ("run.py", None),
         ("server.py", None),
     ):
-        if (workspace / rel_path).is_file():
+        candidate = workspace / rel_path
+        if candidate.is_file() and not candidate.is_symlink():
             return _python_entrypoint(workspace, rel_path, module)
-    return None
+    return _discover_nested_server_command(workspace, node=node)
 
 
 def _top_level_listing(workspace: Path) -> str:
@@ -570,20 +1736,98 @@ def _spec_requires_persistence(spec: GoalSpec) -> bool:
     return any(_PERSISTENCE_HINT_RE.search(text) for text in texts)
 
 
-def _probe_web_surface(url: str) -> tuple[bool, str]:
+class _LocalWebAssetParser(HTMLParser):
+    """Collect local relative `<script src>` and `<link rel=stylesheet href>` references."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.assets: list[tuple[str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
+        lower_tag = tag.lower()
+        if lower_tag == "script":
+            ref = attr_map.get("src", "")
+            if ref and _is_local_asset_ref(ref):
+                self.assets.append(("script", ref))
+        elif lower_tag == "link":
+            rels = {tok.lower() for tok in attr_map.get("rel", "").split()}
+            ref = attr_map.get("href", "")
+            if "stylesheet" in rels and ref and _is_local_asset_ref(ref):
+                self.assets.append(("stylesheet", ref))
+
+
+def _is_local_asset_ref(ref: str) -> bool:
+    cleaned = ref.strip()
+    if not cleaned or cleaned.startswith("#"):
+        return False
+    parsed = urllib.parse.urlsplit(cleaned)
+    return not parsed.scheme and not parsed.netloc
+
+
+def _extract_local_web_assets(html_body: str) -> list[tuple[str, str]]:
+    parser = _LocalWebAssetParser()
+    try:
+        parser.feed(html_body)
+        parser.close()
+    except Exception:  # noqa: BLE001 - malformed HTML still yields parsed prefix
+        pass
+    seen: set[tuple[str, str]] = set()
+    ordered: list[tuple[str, str]] = []
+    for item in parser.assets:
+        if item not in seen:
+            seen.add(item)
+            ordered.append(item)
+        if len(ordered) >= _MAX_WEB_ASSETS:
+            break
+    return ordered
+
+
+def _probe_web_assets(base_url: str, html_body: str) -> tuple[bool, list[str], int]:
+    """Verify every local `<script src>` and `<link rel=stylesheet>` serves non-HTML 200."""
+    assets = _extract_local_web_assets(html_body)
+    if not assets:
+        return True, [], 0
+    expected_netloc = urllib.parse.urlsplit(base_url).netloc
+    failures: list[str] = []
+    for kind, ref in assets:
+        asset_url = urllib.parse.urljoin(f"{base_url}/", ref)
+        if urllib.parse.urlsplit(asset_url).netloc != expected_netloc:
+            continue
+        resp = _http_get(asset_url)
+        if resp is None:
+            failures.append(f"Linked {kind} {ref} returned no HTTP response")
+            continue
+        status, content_type, body = resp
+        if status != 200:
+            failures.append(f"Linked {kind} {ref} returned HTTP {status} (expected 200)")
+            continue
+        if not body.strip():
+            failures.append(f"Linked {kind} {ref} returned an empty body")
+            continue
+        if _media_type(content_type) in _HTML_MEDIA_TYPES:
+            failures.append(
+                f"Linked {kind} {ref} returned HTML instead of {kind} "
+                f"(content-type={content_type or 'none'})"
+            )
+    return not failures, failures, len(assets)
+
+
+def _probe_web_surface_with_body(url: str) -> tuple[bool, str, str]:
     response = _http_get(url)
     if response is None:
-        return False, "GET / returned no HTTP response"
+        return False, "GET / returned no HTTP response", ""
     status, content_type, body = response
     if status != 200:
-        return False, f"GET / returned HTTP {status} (expected 200)"
+        return False, f"GET / returned HTTP {status} (expected 200)", body
     if not body.strip():
-        return False, "GET / returned an empty body"
+        return False, "GET / returned an empty body", body
     mtype = _media_type(content_type)
     if mtype not in _HTML_MEDIA_TYPES:
         return (
             False,
             f"GET / did not declare an HTML content-type (content-type={content_type or 'none'})",
+            body,
         )
     lowered_body = body[:4_000].lower()
     if not any(marker in lowered_body for marker in _HTML_MARKERS):
@@ -591,8 +1835,18 @@ def _probe_web_surface(url: str) -> tuple[bool, str]:
             False,
             "GET / did not return an HTML/UI body "
             f"(content-type={content_type or 'none'}, {len(body)} bytes)",
+            body,
         )
-    return True, f"GET / served HTML ({len(body)} bytes, content-type={content_type or 'none'})"
+    return (
+        True,
+        f"GET / served HTML ({len(body)} bytes, content-type={content_type or 'none'})",
+        body,
+    )
+
+
+def _probe_web_surface(url: str) -> tuple[bool, str]:
+    ok, detail, _body = _probe_web_surface_with_body(url)
+    return ok, detail
 
 
 def _is_valid_api_response(path: str, content_type: str, body: str) -> bool:
@@ -719,23 +1973,33 @@ def _snapshot_data_dir(data_dir: Path) -> dict[str, tuple[int, str]]:
     return snapshot
 
 
-def _capture_screenshot(url: str, screenshot_path: Path) -> str | None:
+def _probe_browser_render(url: str, screenshot_path: Path) -> tuple[str | None, list[str]]:
+    """Load ``url`` in Playwright Chromium, capture a screenshot, and collect uncaught JS errors."""
     if importlib.util.find_spec("playwright") is None:
-        return None
+        return None, []
+    page_errors: list[str] = []
     try:
         sync_api = importlib.import_module("playwright.sync_api")
         with sync_api.sync_playwright() as playwright:
             browser = playwright.chromium.launch()
             try:
                 page = browser.new_page()
+                page.on("pageerror", lambda exc: page_errors.append(str(exc)))
                 page.goto(url, wait_until="load", timeout=15_000)
+                with contextlib.suppress(Exception):
+                    page.wait_for_load_state("networkidle", timeout=3_000)
                 screenshot_path.parent.mkdir(parents=True, exist_ok=True)
                 page.screenshot(path=str(screenshot_path))
             finally:
                 browser.close()
     except Exception:  # noqa: BLE001 - screenshots are strictly best-effort
-        return None
-    return str(screenshot_path)
+        return None, []
+    return str(screenshot_path), page_errors
+
+
+def _capture_screenshot(url: str, screenshot_path: Path) -> str | None:
+    shot, _errors = _probe_browser_render(url, screenshot_path)
+    return shot
 
 
 def _boot_and_probe(
@@ -801,8 +2065,9 @@ def _boot_and_probe(
                 checks=checks,
                 failures=failures,
             )
+        html_body = ""
         if kind == DeliverableKind.WEB_APP:
-            surface_ok, detail = _probe_web_surface(f"{url}/")
+            surface_ok, detail, html_body = _probe_web_surface_with_body(f"{url}/")
         else:
             surface_ok, detail = _probe_api_surface(url, spec)
         checks.append(
@@ -822,6 +2087,31 @@ def _boot_and_probe(
                 checks=checks,
                 failures=failures,
             )
+
+        if kind == DeliverableKind.WEB_APP:
+            assets_ok, asset_failures, asset_count = _probe_web_assets(url, html_body)
+            if asset_count > 0:
+                checks.append(
+                    {
+                        "name": f"web-assets-{boot_index}",
+                        "status": "passed" if assets_ok else "failed",
+                        "detail": (
+                            f"verified {asset_count} linked local asset(s)"
+                            if assets_ok
+                            else "; ".join(asset_failures)
+                        ),
+                    }
+                )
+                if not assets_ok:
+                    failures.extend(asset_failures)
+                    return _BootOutcome(
+                        port=port,
+                        url=url,
+                        ready=True,
+                        surface_ok=False,
+                        checks=checks,
+                        failures=failures,
+                    )
 
         route_failures = _probe_declared_get_routes(url, spec)
         if route_failures:
@@ -889,7 +2179,7 @@ def _boot_and_probe(
         if journey is not None and screenshot_path is not None:
             journey.probe(url, boot_index, screenshot_path)
         elif screenshot_path is not None:
-            screenshot = _capture_screenshot(url, screenshot_path)
+            screenshot, page_errors = _probe_browser_render(url, screenshot_path)
             checks.append(
                 {
                     "name": "screenshot",
@@ -897,6 +2187,27 @@ def _boot_and_probe(
                     "detail": screenshot or "Playwright or browser binaries unavailable",
                 }
             )
+            if screenshot is not None:
+                if page_errors:
+                    err_summary = "; ".join(page_errors[:5])
+                    checks.append(
+                        {
+                            "name": "browser-render",
+                            "status": "failed",
+                            "detail": err_summary,
+                        }
+                    )
+                    failures.append(
+                        f"Initial browser render threw uncaught JS error(s): {err_summary}"
+                    )
+                else:
+                    checks.append(
+                        {
+                            "name": "browser-render",
+                            "status": "passed",
+                            "detail": "no uncaught JS page errors on initial load",
+                        }
+                    )
     finally:
         _stop_process(process)
         log.flush()
@@ -1096,6 +2407,7 @@ def verify_product_delivery(
     checks: list[dict[str, Any]] = []
     failures: list[str] = []
     entrypoint: str | None = None
+    ran_http_boot = False
     receipt: dict[str, Any] | None = None
     journey: BrowserJourney | None = None
     sandbox: SandboxHandle | None = None
@@ -1169,9 +2481,106 @@ def verify_product_delivery(
                 }
             )
 
-        if spec.deliverable_kind in _HTTP_KINDS:
-            command = _discover_server_command(workspace)
-            kind = spec.deliverable_kind
+        desktop_http_cmd: _ServerCommand | None = None
+        if spec.deliverable_kind == DeliverableKind.DESKTOP:
+            scan = _discover_desktop_surface(workspace)
+            surface = scan.surface
+            if surface is not None and not surface.requires_http_boot:
+                entrypoint = surface.entrypoint_label
+                checks.append(
+                    {"name": "desktop_surface", "status": "passed", "detail": surface.detail}
+                )
+                if surface.renderer_html is not None:
+                    rel_html = surface.renderer_html.relative_to(workspace.resolve()).as_posix()
+                    html_size = surface.renderer_html.stat().st_size
+                    checks.append({
+                        "name": "desktop_renderer", "status": "passed",
+                        "detail": f"verified desktop HTML renderer at {rel_html} ({html_size}B)",
+                    })
+                    screenshot_path, desktop_page_errors = _probe_static_html_renderer(
+                        workspace=workspace,
+                        html_path=surface.renderer_html,
+                        screenshot_path=artifacts / "home.png",
+                    )
+                    checks.append({
+                        "name": "screenshot",
+                        "status": "passed" if screenshot_path else "skipped",
+                        "detail": screenshot_path or "Playwright or browser binaries unavailable",
+                    })
+                    if screenshot_path is not None:
+                        if desktop_page_errors:
+                            err_summary = "; ".join(desktop_page_errors[:5])
+                            checks.append({
+                                "name": "browser-render",
+                                "status": "failed",
+                                "detail": err_summary,
+                            })
+                            failures.append(
+                                "Desktop HTML renderer threw uncaught JS error(s): "
+                                f"{err_summary}"
+                            )
+                        else:
+                            checks.append({
+                                "name": "browser-render",
+                                "status": "passed",
+                                "detail": "no uncaught JS page errors on initial load",
+                            })
+                else:
+                    checks.append({
+                        "name": "desktop_runtime", "status": "skipped_no_display",
+                        "detail": (
+                            f"{surface.framework} native GUI launch requires a graphical "
+                            "display runtime; static surface and syntax checks passed"
+                        ),
+                    })
+            else:
+                desktop_http_cmd = _discover_server_command(workspace)
+                if (
+                    desktop_http_cmd is not None
+                    and desktop_http_cmd.label == "npm start"
+                    and _is_desktop_framework_start_script(workspace)
+                ):
+                    desktop_http_cmd = None
+                if desktop_http_cmd is None:
+                    diag = (
+                        f" Diagnostics: {'; '.join(scan.diagnostics)}." if scan.diagnostics else ""
+                    )
+                    listing = _top_level_listing(workspace)
+                    detail = (
+                        f"Desktop shell ({surface.entrypoint_label}) uses loadURL(), but no "
+                        "local HTML renderer (.html) or runnable local HTML server entrypoint "
+                        f"was discovered.{diag} Top-level files: {listing}"
+                        if surface is not None and surface.requires_http_boot
+                        else (
+                            "No runnable desktop GUI surface discovered for "
+                            "deliverable_kind=desktop: expected an Electron/Tauri/Wails/"
+                            "Neutralino app with HTML renderer, a native GUI window entrypoint "
+                            "(Tkinter/PySide/PyQt/wx/Qt/SwiftUI/WPF/Swing/JavaFX/egui/iced), "
+                            "or a launchable local HTML UI shell — not an in-memory stub or "
+                            f"headless module.{diag} Top-level files: {listing}"
+                        )
+                    )
+                    checks.append({"name": "desktop_surface", "status": "failed", "detail": detail})
+                    failures.append(detail)
+                else:
+                    entrypoint = (
+                        f"{surface.entrypoint_label} + {desktop_http_cmd.label}"
+                        if surface is not None else desktop_http_cmd.label
+                    )
+                    checks.append({
+                        "name": "desktop_surface", "status": "passed",
+                        "detail": (
+                            f"{surface.detail}; verifying local HTML shell via "
+                            f"{desktop_http_cmd.label}"
+                            if surface is not None
+                            else f"discovered local desktop HTML shell: {desktop_http_cmd.label}"
+                        ),
+                    })
+
+        if spec.deliverable_kind in _HTTP_KINDS or desktop_http_cmd is not None:
+            is_desktop_http = desktop_http_cmd is not None
+            command = desktop_http_cmd if is_desktop_http else _discover_server_command(workspace)
+            kind = DeliverableKind.WEB_APP if is_desktop_http else spec.deliverable_kind
             assert kind is not None
             if command is None:
                 detail = (
@@ -1181,14 +2590,17 @@ def verify_product_delivery(
                 checks.append({"name": "discovery", "status": "failed", "detail": detail})
                 failures.append(detail)
             else:
-                entrypoint = command.label
-                checks.append(
-                    {"name": "discovery", "status": "passed", "detail": command.label}
-                )
+                if not is_desktop_http:
+                    entrypoint = command.label
+                    checks.append(
+                        {"name": "discovery", "status": "passed", "detail": command.label}
+                    )
                 screenshot_target = (
                     artifacts / "home.png" if kind == DeliverableKind.WEB_APP else None
                 )
-                suite_path = os.environ.get("OLYMPUS_BROWSER_SUITE")
+                suite_path = (
+                    None if is_desktop_http else os.environ.get("OLYMPUS_BROWSER_SUITE")
+                )
                 if screenshot_target is not None and suite_path is not None:
                     try:
                         candidate = BrowserJourney(
@@ -1203,16 +2615,21 @@ def verify_product_delivery(
                         checks.append({
                             "name": "browser_suite", "status": "unverified", "detail": problem,
                         })
-                elif screenshot_target is not None and expected_suite_digest:
+                elif (
+                    screenshot_target is not None
+                    and not is_desktop_http
+                    and expected_suite_digest
+                ):
                     failures.append("Browser suite disappeared during repair")
                     checks.append({
                         "name": "browser_suite", "status": "unverified", "detail": failures[-1],
                     })
-                elif screenshot_target is not None:
+                elif screenshot_target is not None and not is_desktop_http:
                     checks.append({
                         "name": "browser_suite", "status": "skipped",
                         "detail": "No independent browser suite configured",
                     })
+                ran_http_boot = True
                 with boot_log_path.open("w", encoding="utf-8") as log:
                     first = _boot_and_probe(
                         argv=command.argv,
@@ -1339,7 +2756,7 @@ def verify_product_delivery(
                         ),
                         "detail": journey.shot_hash or "Browser screenshot unavailable",
                     })
-        else:
+        elif spec.deliverable_kind != DeliverableKind.DESKTOP:
             kind_label = spec.deliverable_kind.value if spec.deliverable_kind else "none"
             checks.append(
                 {
@@ -1372,7 +2789,7 @@ def verify_product_delivery(
         browser_suite_sha256=suite_digest,
     )
     evidence_hashes = {"report": report_hash}
-    if entrypoint is not None and boot_log_path.is_file():
+    if ran_http_boot and entrypoint is not None and boot_log_path.is_file():
         with boot_log_path.open("rb") as handle:
             evidence_hashes["boot_log"] = hashlib.file_digest(handle, "sha256").hexdigest()
     screenshot_sha256 = journey.shot_hash if journey and screenshot_path else None

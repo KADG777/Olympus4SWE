@@ -379,6 +379,284 @@ def test_resolve_resume_node_routes_to_gate_spec_on_reopened_unapproved_spec(
     assert resolve_resume_node(load_workflow("product_blueprint"), snap, store=store) == "gate_spec"
 
 
+def _make_four_req_spec() -> GoalSpec:
+    return GoalSpec(
+        spec_id="spec-promote-topo",
+        goal="Ship a multi-feature application",
+        requirements=[
+            RequirementItem(
+                id=f"R{i}",
+                description=f"Capability {i}",
+                acceptance_criteria=[f"Capability {i} works end to end"],
+            )
+            for i in range(1, 5)
+        ],
+    )
+
+
+def _make_four_req_design(spec: GoalSpec) -> DesignSpec:
+    return DesignSpec(
+        design_id="design-promote-topo",
+        spec_id=spec.spec_id,
+        spec_hash=spec.content_hash,
+        architecture_summary="Modular architecture",
+        modules=[
+            DesignModule(
+                id="M1",
+                name="Core",
+                responsibility="Core logic and APIs",
+                requirement_refs=["R1", "R2", "R3", "R4"],
+                target_paths=["src/"],
+            )
+        ],
+    )
+
+
+def _make_horizontal_plan(
+    spec: GoalSpec, design: DesignSpec, *, plan_id: str = "plan-horiz"
+) -> TaskPlan:
+    return TaskPlan(
+        plan_id=plan_id,
+        spec_id=spec.spec_id,
+        spec_hash=spec.content_hash,
+        design_id=design.design_id,
+        design_hash=design.content_hash,
+        tasks=[
+            TaskNode(
+                task_id="t1-core",
+                title="Horizontal core layer",
+                objective="Implement core for all 4 requirements",
+                requirement_refs=["R1", "R2", "R3", "R4"],
+                design_refs=["M1"],
+                write_scope=["src/core/"],
+                acceptance_checks=[
+                    AcceptanceCheck(
+                        id="C1",
+                        kind=CheckKind.COMMAND,
+                        description="Core tests",
+                        command="pytest -q tests/core",
+                    )
+                ],
+            ),
+            TaskNode(
+                task_id="t2-api",
+                title="Horizontal API layer",
+                objective="Expose APIs for all 4 requirements",
+                depends_on=["t1-core"],
+                requirement_refs=["R1", "R2", "R3", "R4"],
+                design_refs=["M1"],
+                write_scope=["src/api/"],
+                acceptance_checks=[
+                    AcceptanceCheck(
+                        id="C2",
+                        kind=CheckKind.COMMAND,
+                        description="API tests",
+                        command="pytest -q tests/api",
+                    )
+                ],
+            ),
+        ],
+    )
+
+
+def _make_vertical_plan(
+    spec: GoalSpec, design: DesignSpec, *, plan_id: str = "plan-vert"
+) -> TaskPlan:
+    return TaskPlan(
+        plan_id=plan_id,
+        spec_id=spec.spec_id,
+        spec_hash=spec.content_hash,
+        design_id=design.design_id,
+        design_hash=design.content_hash,
+        tasks=[
+            TaskNode(
+                task_id="t1-slice1",
+                title="Slice 1 backbone",
+                objective="End-to-end R1 slice",
+                requirement_refs=["R1"],
+                design_refs=["M1"],
+                write_scope=["src/slice1/"],
+                acceptance_checks=[
+                    AcceptanceCheck(
+                        id="C1",
+                        kind=CheckKind.COMMAND,
+                        description="Slice 1 test",
+                        command="pytest -q tests/slice1",
+                    )
+                ],
+            ),
+            TaskNode(
+                task_id="t2-slice2",
+                title="Slice 2 feature",
+                objective="End-to-end R2/R3/R4 slice",
+                depends_on=["t1-slice1"],
+                requirement_refs=["R2", "R3"],
+                design_refs=["M1"],
+                write_scope=["src/slice2/"],
+                acceptance_checks=[
+                    AcceptanceCheck(
+                        id="C2",
+                        kind=CheckKind.COMMAND,
+                        description="Slice 2 test",
+                        command="pytest -q tests/slice2",
+                    )
+                ],
+            ),
+            TaskNode(
+                task_id="t3-slice3",
+                title="Slice 3 feature",
+                objective="End-to-end R4 slice",
+                depends_on=["t1-slice1"],
+                requirement_refs=["R4"],
+                design_refs=["M1"],
+                write_scope=["src/slice3/"],
+                acceptance_checks=[
+                    AcceptanceCheck(
+                        id="C3",
+                        kind=CheckKind.COMMAND,
+                        description="Slice 3 test",
+                        command="pytest -q tests/slice3",
+                    )
+                ],
+            ),
+        ],
+    )
+
+
+def test_resolve_resume_node_replans_when_promoted_blueprint_plan_violates_tdd_first(
+    store: RunStore,
+) -> None:
+    """Promoting a blueprint to full_sdlc_tdd must re-enter plan on topology violation."""
+    from olympus.core.control import RunControl
+
+    run_id = _new_run(store, workflow_name="deliberative_blueprint")
+    spec = _make_four_req_spec()
+    design = _make_four_req_design(spec)
+    plan = _make_horizontal_plan(spec, design)
+    store.save_spec(run_id, spec)
+    _approve(store, run_id, "spec", spec)
+    store.save_design(run_id, design)
+    _approve(store, run_id, "design", design)
+    store.save_plan(run_id, plan)
+    _approve(store, run_id, "plan", plan)
+    store.set_run_status(run_id, RunStatus.COMPLETED, actor="supervisor", stage="graph")
+
+    control = RunControl(store)
+    rev = store.get_run(run_id)["state_revision"]
+    control.promote_to_execute(
+        run_id,
+        target_workflow="full_sdlc_tdd",
+        current_stop_after="plan",
+        operation_id="op-promote-replan",
+        expected_state_revision=rev,
+        auto_advance=False,
+    )
+
+    tdd_def = load_workflow("full_sdlc_tdd")
+    assert resolve_resume_node(tdd_def, store.get_run(run_id), store=store) == "plan"
+
+    # Even if an already-stuck run previously paused at validate_plan, resuming recovers via plan.
+    store.append_event(
+        run_id=run_id,
+        stage="graph",
+        event_type="graph.paused",
+        actor="supervisor",
+        payload={"node": "validate_plan", "reason": "Vertical slice t1-core collapses 4/4"},
+    )
+    assert resolve_resume_node(tdd_def, store.get_run(run_id), store=store) == "plan"
+
+
+def test_resolve_resume_node_fails_closed_when_post_promotion_plan_still_violates_topology(
+    store: RunStore,
+) -> None:
+    """After replanning under the promoted workflow, an invalid plan fails closed."""
+    from olympus.core.control import RunControl
+
+    run_id = _new_run(store, workflow_name="deliberative_blueprint")
+    spec = _make_four_req_spec()
+    design = _make_four_req_design(spec)
+    plan_v1 = _make_horizontal_plan(spec, design, plan_id="plan-horiz-v1")
+    store.save_spec(run_id, spec)
+    _approve(store, run_id, "spec", spec)
+    store.save_design(run_id, design)
+    _approve(store, run_id, "design", design)
+    store.save_plan(run_id, plan_v1)
+    _approve(store, run_id, "plan", plan_v1)
+
+    control = RunControl(store)
+    rev = store.get_run(run_id)["state_revision"]
+    control.promote_to_execute(
+        run_id,
+        target_workflow="full_sdlc_tdd",
+        current_stop_after="plan",
+        operation_id="op-promote-post-bad",
+        expected_state_revision=rev,
+        auto_advance=False,
+    )
+
+    # Save a post-promotion plan that still violates tdd_first and approve it.
+    plan_v2 = _make_horizontal_plan(spec, design, plan_id="plan-horiz-v2").model_copy(
+        update={"version": 2}
+    )
+    store.save_plan(run_id, plan_v2)
+    _approve(store, run_id, "plan", plan_v2)
+
+    tdd_def = load_workflow("full_sdlc_tdd")
+    assert resolve_resume_node(tdd_def, store.get_run(run_id), store=store) == "validate_plan"
+
+
+def test_resolve_resume_node_fails_closed_without_promotion_on_tdd_first_violation(
+    store: RunStore,
+) -> None:
+    """An unpromoted full_sdlc_tdd run with an invalid plan stays fail-closed at validate_plan."""
+    run_id = _new_run(store, workflow_name="full_sdlc_tdd")
+    spec = _make_four_req_spec()
+    design = _make_four_req_design(spec)
+    plan = _make_horizontal_plan(spec, design)
+    store.save_spec(run_id, spec)
+    _approve(store, run_id, "spec", spec)
+    store.save_design(run_id, design)
+    _approve(store, run_id, "design", design)
+    store.save_plan(run_id, plan)
+    _approve(store, run_id, "plan", plan)
+
+    tdd_def = load_workflow("full_sdlc_tdd")
+    assert resolve_resume_node(tdd_def, store.get_run(run_id), store=store) == "validate_plan"
+
+
+def test_resolve_resume_node_advances_to_execute_when_promoted_plan_already_fits_tdd_first(
+    store: RunStore,
+) -> None:
+    """If the blueprint plan already satisfies tdd_first, promotion enters execute directly."""
+    from olympus.core.control import RunControl
+
+    run_id = _new_run(store, workflow_name="deliberative_blueprint")
+    spec = _make_four_req_spec()
+    design = _make_four_req_design(spec)
+    plan = _make_vertical_plan(spec, design)
+    store.save_spec(run_id, spec)
+    _approve(store, run_id, "spec", spec)
+    store.save_design(run_id, design)
+    _approve(store, run_id, "design", design)
+    store.save_plan(run_id, plan)
+    _approve(store, run_id, "plan", plan)
+    store.set_run_status(run_id, RunStatus.COMPLETED, actor="supervisor", stage="graph")
+
+    control = RunControl(store)
+    rev = store.get_run(run_id)["state_revision"]
+    control.promote_to_execute(
+        run_id,
+        target_workflow="full_sdlc_tdd",
+        current_stop_after="plan",
+        operation_id="op-promote-already-valid",
+        expected_state_revision=rev,
+        auto_advance=False,
+    )
+
+    tdd_def = load_workflow("full_sdlc_tdd")
+    assert resolve_resume_node(tdd_def, store.get_run(run_id), store=store) == "execute"
+
+
 # ------------------------------------------------------------------- workflow view
 
 

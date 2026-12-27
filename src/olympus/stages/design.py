@@ -130,7 +130,21 @@ Rules:
 13. Honor every resolved `open_ambiguities` answer and the declared `deliverable_kind` /
     `observable_surfaces`: when `deliverable_kind='web_app'`, at least one module MUST own a
     user-facing web UI surface in its `target_paths` (served entrypoint, page, or static
-    asset); never design backend-only modules for a `web_app`.
+    asset); never design backend-only modules for a `web_app`. For multi-capability `web_app`
+    products, define a cohesive App Shell architecture in the UI module's responsibility and
+    interfaces: concrete workspace layout regions matching the domain (e.g., navigation rail,
+    sidebar list, main workspace canvas, and modal/drawer for creation or settings — NEVER a
+    vertical stack of disconnected forms), shared design tokens/styles, and a lightweight
+    shared client state/event bus (`emit`/`on`/`navigate`) so mutations in one view immediately
+    refresh sibling views without duplicating lists or exposing raw internal IDs in primary UI.
+    For `web_app` and `rest_api`, also include the runnable server entrypoint file (such as
+    `package.json` with a `start` script, `run.sh`, `app.py`/`server.js`, or a runnable
+    `src/**/main.{ts,mjs,js,py}` binding `HOST`/`PORT`) inside the owning module's `target_paths`.
+    When `deliverable_kind='desktop'`, at least one module MUST own a real launchable desktop GUI
+    surface in its `target_paths` (an Electron/Tauri/Wails/Neutralino shell with HTML
+    renderer, a native GUI window toolkit entrypoint such as PySide/PyQt/Tkinter/Qt/SwiftUI/
+    WPF/Swing/JavaFX/egui, or a runnable local HTML UI shell); never design pure in-memory
+    state stubs or headless-only modules as a `desktop` client.
 14. Output ONLY a single JSON object conforming to DesignSpec (no $comment/$schema/extra keys)."""
 
 
@@ -610,7 +624,9 @@ class DesignStage:
         return self.artifacts_root / run_id
 
     def _resolve_driver(self, run_id: str) -> tuple[AgentDriver, str | None]:
-        spec = resolve_driver_spec(self.execution_drivers.stage_driver, provider=self.provider)
+        spec = resolve_driver_spec(
+            self.execution_drivers.stage_driver, provider=self.provider, require_read_only=True
+        )
         factories = default_driver_factories(
             store=self.store,
             run_id=run_id,

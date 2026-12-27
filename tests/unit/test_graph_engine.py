@@ -173,7 +173,9 @@ def test_all_builtin_workflows_load_and_describe() -> None:
     assert set(names) == {
         "product_blueprint",
         "deliberative_blueprint",
+        "spec_deliberate",
         "full_sdlc_tdd",
+        "full_sdlc_tdd_review",
         "repo_fast_patch",
         "pstack_craft",
         "pstack_arena",
@@ -186,6 +188,9 @@ def test_all_builtin_workflows_load_and_describe() -> None:
     blueprint = load_workflow("product_blueprint")
     assert blueprint.stop_after == "plan"
     assert blueprint.topology == "modular_product"
+    deliberative = load_workflow("deliberative_blueprint")
+    assert deliberative.stop_after == "plan"
+    assert deliberative.topology == "tdd_first"
     description = describe_workflow(blueprint)
     node_names = [node["name"] for node in description["graph"]["nodes"]]
     assert "intake" in node_names
@@ -196,6 +201,13 @@ def test_all_builtin_workflows_load_and_describe() -> None:
     full = load_workflow("full_sdlc_tdd")
     assert full.stop_after == "execute"
     assert full.topology == "tdd_first"
+    reviewed = load_workflow("full_sdlc_tdd_review")
+    assert reviewed.topology == full.topology
+    assert reviewed.gates == full.gates
+    assert reviewed.stop_after == full.stop_after
+    assert reviewed.nodes[2:] == full.nodes[3:]  # Same human gates and delivery pipeline.
+    assert reviewed.edges[3:] == full.edges[3:]
+    assert reviewed.routers == full.routers[3:]
     assert all(full.gates.values())
 
     fast = load_workflow("repo_fast_patch")

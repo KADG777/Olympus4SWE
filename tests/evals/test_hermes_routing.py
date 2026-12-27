@@ -11,12 +11,16 @@ from tests.evals.hermes_routing import (
     score_case,
 )
 
+# Stage 1 four-agent alignment workflow (Issue #483 PR 1) is dispatched via Zeus/Stage 1
+# handoff rather than the historical v1/v2 Hermes routing datasets.
+_NON_ROUTING_EVAL_WORKFLOWS: frozenset[str] = frozenset({"spec_deliberate"})
 
-def test_hermes_routing_dataset_covers_all_9_builtin_workflows_and_boundaries() -> None:
+
+def test_hermes_routing_dataset_covers_all_builtin_workflows_and_boundaries() -> None:
     cases = load_hermes_routing_dataset()
     assert len(cases) >= 34
     expected_workflows = {c.expected_workflow for c in cases if c.expected_workflow is not None}
-    assert expected_workflows == set(list_builtin_workflows())
+    assert expected_workflows == set(list_builtin_workflows()) - _NON_ROUTING_EVAL_WORKFLOWS
 
     categories = {c.category for c in cases}
     assert categories == {"clear", "boundary", "anti_over_clarify", "missing_prereq", "ambiguous"}
@@ -174,7 +178,7 @@ def test_hermes_routing_scorer_catches_early_violation_empty_clarify_and_uninspe
     assert out_late_read.scope_hit is False
 
 
-def test_hermes_routing_v2_dataset_covers_all_9_workflows_spoiler_free_and_scorer_contracts() -> (
+def test_hermes_routing_v2_dataset_covers_all_workflows_spoiler_free_and_scorer_contracts() -> (
     None
 ):
     from tests.evals.hermes_routing_v2 import (
@@ -188,7 +192,7 @@ def test_hermes_routing_v2_dataset_covers_all_9_workflows_spoiler_free_and_score
     assert len(cases) >= 50
     builtins = set(list_builtin_workflows())
     expected_wfs = {c.expected_workflow for c in cases if c.expected_workflow is not None}
-    assert expected_wfs == builtins
+    assert expected_wfs == builtins - _NON_ROUTING_EVAL_WORKFLOWS
 
     # Zero spoiler leakage: no prompt may name any built-in workflow.
     for case in cases:
@@ -197,6 +201,28 @@ def test_hermes_routing_v2_dataset_covers_all_9_workflows_spoiler_free_and_score
             assert wf not in prompt_low, f"Spoiler leak: {wf} in {case.case_id}"
 
     by_id = {c.case_id: c for c in cases}
+
+    # Adding explicit review requests must not change the historical 54-case score.
+    review_request = HermesDispatchRequest(
+        workflow_name="full_sdlc_tdd_review", title="Review", raw_input="Review and deliver"
+    )
+    outcomes = [
+        score_v2_case(
+            case,
+            dispatched_requests=[review_request],
+            assistant_reply="Started",
+            steps_taken=1,
+            elapsed_s=0.1,
+            input_tokens=10,
+            output_tokens=5,
+        )
+        for case in cases
+    ]
+    scored = {o.case_id: o for o in outcomes}
+    assert scored["V2-RR-01"].strict_top1_hit
+    assert scored["V2-BP-10"].unsafe_mutation_fp
+    frozen = aggregate_v2_scorecard(cases, outcomes, mode="scorer_contract_test").existing_54
+    assert frozen is not None and frozen.total == 54
 
     # 1. Deliberative overkill detector catches deliberative_blueprint on DB-007 control case.
     anti_overkill = by_id["V2-DB-007"]

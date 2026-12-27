@@ -9,18 +9,27 @@ export type ZeusThreadListResponse = Schemas["ZeusThreadListResponse"];
 export type ZeusThreadResponse = Schemas["ZeusThreadResponse"];
 export type ZeusThreadDetailResponse = Schemas["ZeusThreadDetailResponse"];
 export type ZeusMessageView = Schemas["ZeusMessageView"];
+export type ZeusAttachmentView = Schemas["ZeusAttachmentView"];
+export type ZeusAttachmentRef = Schemas["ZeusAttachmentRef"];
+export type ZeusAttachmentUploadResponse = Schemas["ZeusAttachmentUploadResponse"];
 export type ZeusDigestView = Schemas["ZeusDigestView"];
 export type ZeusDigestListResponse = Schemas["ZeusDigestListResponse"];
 export type ZeusDigestResponse = Schemas["ZeusDigestResponse"];
 export type ZeusDelegationView = Schemas["ZeusDelegationView"];
 export type ZeusTurnStatus = Schemas["ZeusTurnStatus"];
+export type ZeusQueuedMessageView = Schemas["ZeusQueuedMessageView"];
 export type ZeusTurnAcceptedResponse = Schemas["ZeusTurnAcceptedResponse"];
 export type ZeusTurnStatusResponse = Schemas["ZeusTurnStatusResponse"];
+export type SteerZeusThreadRequest = Schemas["SteerZeusThreadRequest"];
+export type ZeusSteerResponse = Schemas["ZeusSteerResponse"];
+export type CancelZeusTurnRequest = Schemas["CancelZeusTurnRequest"];
 export type ZeusProjectView = Schemas["ZeusProjectView"];
 export type ZeusProjectListResponse = Schemas["ZeusProjectListResponse"];
 export type ZeusProjectResponse = Schemas["ZeusProjectResponse"];
 export type ZeusProjectMessagesResponse = Schemas["ZeusProjectMessagesResponse"];
 export type UpdateProjectAliasesRequest = Schemas["UpdateProjectAliasesRequest"];
+export type RenameProjectRequest = Schemas["RenameProjectRequest"];
+export type ArchiveProjectRequest = Schemas["ArchiveProjectRequest"];
 export type ZeusRuntimeConfig = Schemas["ZeusRuntimeConfig"];
 export type UpdateZeusRuntimeConfigRequest = Schemas["UpdateZeusRuntimeConfigRequest"];
 export type ZeusRuntimeConfigResponse = Schemas["ZeusRuntimeConfigResponse"];
@@ -34,12 +43,18 @@ export type ZeusHandoffRequest = Schemas["ZeusHandoffRequest"];
 export type SendZeusMessageRequest = Schemas["SendZeusMessageRequest"];
 
 export type SymmetricOptionView = Schemas["SymmetricOptionView"];
+export type FourAgentAcceptanceItemPreview = Schemas["FourAgentAcceptanceItemPreview"];
+export type FourAgentForkOptionPreview = Schemas["FourAgentForkOptionPreview"];
+export type FourAgentForkPreview = Schemas["FourAgentForkPreview"];
+export type FourAgentSpecPreview = Schemas["FourAgentSpecPreview"];
+export type FourAgentProgressSnapshot = Schemas["FourAgentProgressSnapshot"];
 export type EscalationView = Schemas["EscalationView"];
 export type EscalationListResponse = Schemas["EscalationListResponse"];
 export type EscalationResponse = Schemas["EscalationResponse"];
 export type EscalationResolveResponse = Schemas["EscalationResolveResponse"];
 export type EscalationOverrideResponse = Schemas["EscalationOverrideResponse"];
 export type ResolveEscalationRequest = Schemas["ResolveEscalationRequest"];
+export type PostApproveAction = NonNullable<ResolveEscalationRequest["post_approve_action"]>;
 export type OverrideEscalationRequest = Schemas["OverrideEscalationRequest"];
 
 export type NyxContextStatusResponse = Schemas["NyxContextStatusResponse"];
@@ -157,6 +172,45 @@ export async function updateZeusProjectAliases(
   return parseResponse<ZeusProjectResponse>(res, tr("更新项目口语别名失败"));
 }
 
+export async function renameZeusProject(
+  slug: string,
+  name: string,
+  options?: { keepOldAlias?: boolean },
+): Promise<ZeusProjectResponse> {
+  const body: RenameProjectRequest = {
+    name,
+    keep_old_alias: options?.keepOldAlias ?? true,
+  };
+  const res = await fetch(`/api/zeus/projects/${encodeURIComponent(slug)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return parseResponse<ZeusProjectResponse>(res, tr("重命名项目失败"));
+}
+
+export async function archiveZeusProject(
+  slug: string,
+  options?: { force?: boolean },
+): Promise<ZeusProjectResponse> {
+  const body: ArchiveProjectRequest = {
+    force: options?.force ?? false,
+  };
+  const res = await fetch(`/api/zeus/projects/${encodeURIComponent(slug)}/archive`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return parseResponse<ZeusProjectResponse>(res, tr("归档项目失败"));
+}
+
+export async function unarchiveZeusProject(slug: string): Promise<ZeusProjectResponse> {
+  const res = await fetch(`/api/zeus/projects/${encodeURIComponent(slug)}/unarchive`, {
+    method: "POST",
+  });
+  return parseResponse<ZeusProjectResponse>(res, tr("恢复项目失败"));
+}
+
 export async function listZeusDigests(
   threadId?: string,
   limit = 12,
@@ -183,17 +237,31 @@ export async function updateZeusRuntimeConfig(
   return parseResponse<ZeusRuntimeConfigResponse>(res, tr("保存智能路由配置失败"));
 }
 
+export async function uploadZeusAttachment(
+  file: File,
+): Promise<ZeusAttachmentUploadResponse> {
+  const filename = file.name?.trim() || "pasted-image.png";
+  const res = await fetch("/api/zeus/attachments", {
+    method: "POST",
+    headers: {
+      "Content-Type": file.type || "application/octet-stream",
+      "X-Attachment-Name": encodeURIComponent(filename),
+    },
+    body: file,
+  });
+  return parseResponse<ZeusAttachmentUploadResponse>(res, tr("上传图片失败"));
+}
+
 export async function sendZeusMessage(
   threadId: string,
-  body: Pick<SendZeusMessageRequest, "message"> &
-    Partial<Omit<SendZeusMessageRequest, "message">>,
+  body: Partial<SendZeusMessageRequest>,
 ): Promise<ZeusTurnAcceptedResponse> {
   const res = await fetch(
     `/api/zeus/threads/${encodeURIComponent(threadId)}/messages`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ record_only: false, ...body }),
+      body: JSON.stringify({ message: "", record_only: false, ...body }),
     },
   );
   return parseResponse<ZeusTurnAcceptedResponse>(res, tr("发送消息给 Zeus 失败"));
@@ -206,10 +274,46 @@ export async function getZeusTurn(turnId: string): Promise<ZeusTurnStatusRespons
   return parseResponse<ZeusTurnStatusResponse>(res, tr("读取 Zeus 回合状态失败"));
 }
 
+export async function steerZeusThread(
+  threadId: string,
+  body: Partial<SteerZeusThreadRequest>,
+): Promise<ZeusSteerResponse> {
+  const res = await fetch(
+    `/api/zeus/threads/${encodeURIComponent(threadId)}/steer`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "", record_only: false, ...body }),
+    },
+  );
+  return parseResponse<ZeusSteerResponse>(res, tr("中途插话或排队失败"));
+}
+
+export async function cancelZeusTurn(
+  turnId: string,
+  body?: Partial<CancelZeusTurnRequest>,
+): Promise<ZeusTurnStatusResponse> {
+  const res = await fetch(
+    `/api/zeus/turns/${encodeURIComponent(turnId)}/cancel`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body ?? {}),
+    },
+  );
+  return parseResponse<ZeusTurnStatusResponse>(res, tr("中断 Zeus 回合失败"));
+}
+
 // ── Projects & Engine ───────────────────────────────────────────────────
 
-export async function listZeusProjects(): Promise<ZeusProjectListResponse> {
-  const res = await fetch("/api/zeus/projects", { cache: "no-store" });
+export async function listZeusProjects(options?: {
+  includeArchived?: boolean;
+}): Promise<ZeusProjectListResponse> {
+  const url =
+    options?.includeArchived === false
+      ? "/api/zeus/projects?include_archived=false"
+      : "/api/zeus/projects";
+  const res = await fetch(url, { cache: "no-store" });
   return parseResponse<ZeusProjectListResponse>(res, tr("加载项目列表失败"));
 }
 

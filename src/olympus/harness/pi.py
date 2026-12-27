@@ -27,14 +27,22 @@ from typing import Any
 from olympus.core.contracts import new_id, utc_now
 from olympus.core.fingerprint import content_hash
 from olympus.core.store import RunStore
+from olympus.harness.cli_env import (
+    build_cli_subprocess_env,
+    resolve_cli_binary,
+    run_probe_command,
+)
 from olympus.harness.driver import (
     VALID_THINKING_LEVELS,
     ActiveTurnHandle,
     DriverEvent,
+    DriverImage,
     DriverTurnRequest,
     IsolationProfile,
     McpServerSpec,
     TurnOutcome,
+    encode_driver_images_for_rpc,
+    format_prompt_with_images,
 )
 from olympus.harness.holdout_isolation import wrap_command_with_holdout_isolation
 from olympus.harness.receipt import build_turn_receipt
@@ -171,7 +179,7 @@ def _reset_pi_availability_cache() -> None:
 
 def _resolve_binary(binary: str | None) -> str:
     requested = (binary or os.getenv("OLYMPUS_PI_BIN", "") or "pi").strip()
-    resolved = shutil.which(requested)
+    resolved = resolve_cli_binary("pi", binary=binary, env_vars=("OLYMPUS_PI_BIN",))
     if resolved is None:
         raise PiNotAvailableError(
             f"PiDriver requires the Pi coding agent CLI but {requested!r} was not found. "
@@ -187,30 +195,18 @@ def _probe_rpc_support(binary: str, env: dict[str, str]) -> bool:
         cached = _help_cache.get(cache_key)
     if cached is not None:
         return cached
-    proc: subprocess.Popen[str] | None = None
-    try:
-        proc = subprocess.Popen(
-            [binary, "--help"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-            start_new_session=True,
-        )
-        stdout, stderr = proc.communicate(timeout=_HELP_PROBE_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    result = run_probe_command(
+        [binary, "--help"],
+        env=env,
+        timeout_seconds=_HELP_PROBE_TIMEOUT_SECONDS,
+    )
+    if result.timed_out or result.error is not None:
+        detail = result.error or "probe timed out"
         raise PiNotAvailableError(
-            f"PiDriver could not run {binary!r} --help: {exc}. {_INSTALL_HINT}"
-        ) from exc
-    finally:
-        if proc is not None:
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            with suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=2)
+            f"PiDriver could not run {binary!r} --help: {detail}. {_INSTALL_HINT}"
+        )
     mode_lines = [
-        line for line in f"{stdout}\n{stderr}".splitlines() if "--mode" in line
+        line for line in result.combined_output.splitlines() if "--mode" in line
     ]
     mode_help = " ".join(mode_lines)
     if "json" not in mode_help:
@@ -302,10 +298,12 @@ def _inject_pi_node_keepalive(env: dict[str, str]) -> None:
 
 
 def _build_pi_env(request: DriverTurnRequest) -> dict[str, str]:
-    env = build_sandbox_env(
-        request.workspace_path,
-        host_root=request.env_root,
-        tmp_dir=_read_only_tmp_dir(request),
+    env = build_cli_subprocess_env(
+        build_sandbox_env(
+            request.workspace_path,
+            host_root=request.env_root,
+            tmp_dir=_read_only_tmp_dir(request),
+        )
     )
     _inject_pi_node_keepalive(env)
     return env
@@ -935,9 +933,15 @@ class _PiTurn:
                 and not self._cancel_requested
             )
 
-    def steer(self, guidance: str, *, source: str) -> bool:
-        text = guidance.strip()
-        if not text:
+    def steer(
+        self,
+        guidance: str,
+        *,
+        source: str,
+        images: Sequence[DriverImage] = (),
+    ) -> bool:
+        text = format_prompt_with_images(guidance.strip(), images)
+        if not text and not images:
             return False
         with self._lock:
             if (
@@ -946,13 +950,54 @@ class _PiTurn:
                 or self._cancel_requested
             ):
                 return False
-        if not self._write_command({"type": "steer", "message": text}):
+        payload: dict[str, Any] = {"type": "steer", "message": text}
+        rpc_images = encode_driver_images_for_rpc(images)
+        if rpc_images:
+            payload["images"] = rpc_images
+        if not self._write_command(payload):
             return False
         with self._lock:
             step = self._steps + 1
             self._trace.append({"event": "agent.steered", "step": step, "source": source})
         self._emit(
             "agent.steered",
+            {
+                "actor": self._request.actor,
+                "task_id": self._request.task_id,
+                "step": step,
+                "source": source,
+            },
+        )
+        return True
+
+    def follow_up(
+        self,
+        guidance: str,
+        *,
+        source: str,
+        images: Sequence[DriverImage] = (),
+    ) -> bool:
+        text = format_prompt_with_images(guidance.strip(), images)
+        if not text and not images:
+            return False
+        with self._lock:
+            if (
+                not self._supports_rpc
+                or self._stdin_closed
+                or self._cancel_requested
+            ):
+                return False
+        payload: dict[str, Any] = {"type": "follow_up", "message": text}
+        rpc_images = encode_driver_images_for_rpc(images)
+        if rpc_images:
+            payload["images"] = rpc_images
+        if not self._write_command(payload):
+            return False
+        with self._lock:
+            step = self._steps + 1
+            self._trace.append({"event": "agent.followed_up", "step": step, "source": source})
+        self._emit(
+            "agent.followed_up",
             {
                 "actor": self._request.actor,
                 "task_id": self._request.task_id,
@@ -1172,19 +1217,30 @@ class _PiTurn:
             if ext_str not in command:
                 command += ["--extension", ext_str]
         if not self._supports_rpc:
-            command += ["--", request.user_prompt]
+            file_args = [
+                f"@{img.path.expanduser().resolve()}"
+                for img in request.images
+                if not img.path.expanduser().is_symlink() and img.path.expanduser().is_file()
+            ]
+            prompt_text = format_prompt_with_images(request.user_prompt, request.images)
+            command += ["--", *file_args, prompt_text]
         return command
 
     def _send_prompt(self) -> None:
         if not self._supports_rpc:
             return
-        delivered = self._write_command(
-            {
-                "id": "olympus-prompt",
-                "type": "prompt",
-                "message": self._request.user_prompt,
-            }
+        prompt_text = format_prompt_with_images(
+            self._request.user_prompt, self._request.images
         )
+        payload: dict[str, Any] = {
+            "id": "olympus-prompt",
+            "type": "prompt",
+            "message": prompt_text,
+        }
+        rpc_images = encode_driver_images_for_rpc(self._request.images)
+        if rpc_images:
+            payload["images"] = rpc_images
+        delivered = self._write_command(payload)
         if not delivered:
             with self._lock:
                 if not self._cancel_requested:

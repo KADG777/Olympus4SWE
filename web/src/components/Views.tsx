@@ -1,7 +1,8 @@
-import { Fragment, useState, type CSSProperties } from "react";
+import { Fragment, useState } from "react";
 
 import type { DeliveryCriterion } from "../api/types";
 import { useT } from "../i18n";
+import { publicActor } from "../lib/evidenceId";
 import { DELIVERY_STATUS, formatDurationMs, localizeComposite, localizeEvidenceNote, statusMeta } from "../lib/labels";
 import type { Workbench, WorkbenchState } from "../state/workbench";
 import { ExecutionTimeline } from "./ExecutionTimeline";
@@ -251,7 +252,12 @@ export function WaterfallView({ state, workbench, onReplay }: {
         <h2 className="view-title" id="waterfall-title">
           {t("Turn 瀑布")}
         </h2>
-        <Badge id="waterfall-count">{t("{count} turns", { count: turns.length })}</Badge>
+        <div className="view-head-meta">
+          <button type="button" className="btn" onClick={() => workbench.setView("collaboration")}>
+            {t("打开协作视图")} →
+          </button>
+          <Badge id="waterfall-count">{t("{count} turns", { count: turns.length })}</Badge>
+        </div>
       </header>
       {state.view === "waterfall" && projection && projection.run_id === state.runId && (
         <Fragment key={projection.run_id}>
@@ -267,9 +273,9 @@ export function WaterfallView({ state, workbench, onReplay }: {
           turns.map((turn) => {
             const meta = statusMeta(turn.status);
             const timed = (Number(turn.duration_ms) || 0) > 0;
-            const offset = Math.min(90, Math.max(0, Number(turn.offset_pct) || 0));
-            const width = Math.min(100 - offset, Math.max(8, Number(turn.width_pct) || 8));
-            const barStyle = { "--wf-offset": `${offset}%`, "--wf-fill": `${width}%` } as CSSProperties;
+            // Projection offsets are cumulative weights, not observed start times.
+            const task = turn.task_id && turn.task_id !== "post-dag";
+            const actor = publicActor(turn.receipt?.actor)?.split(":")[0];
             return (
               <article
                 className="wf-row"
@@ -278,22 +284,14 @@ export function WaterfallView({ state, workbench, onReplay }: {
                 key={turn.turn_id}
               >
                 <div className="wf-actor">
-                  <span>{turn.actor}</span>
+                  <span>{task ? actor || t("任务执行") : turn.actor}</span>
                   <Badge variant={meta.variant}>{meta.label}</Badge>
                 </div>
                 <div className="wf-main">
                   <span className="wf-title">{localizeComposite(turn.title)}</span>
                   <span className="wf-summary">{localizeComposite(turn.summary)}</span>
-                  {timed ? (
-                    <span className="wf-track">
-                      <span className="wf-bar" style={barStyle} />
-                    </span>
-                  ) : (
-                    <span className="wf-track wf-track-untimed" aria-hidden="true">
-                      <span className="wf-marker" />
-                    </span>
-                  )}
-                  <span className="wf-summary">{turn.receipt ? turn.receipt.one_line : ""}</span>
+                  {turn.receipt?.one_line && turn.receipt.one_line !== turn.summary &&
+                    <span className="wf-summary">{turn.receipt.one_line}</span>}
                   {turn.manifest_md ? (
                     <div className="tool-list">
                       <details className="tool-row">
@@ -309,6 +307,7 @@ export function WaterfallView({ state, workbench, onReplay }: {
                   ) : null}
                 </div>
                 <div className="wf-meta">
+                  {task && timed && turn.receipt && <span>{t("工具累计")}</span>}
                   <span>{formatDurationMs(turn.duration_ms)}</span>
                   <span>{turn.steps > 0 ? t("{count} steps", { count: turn.steps }) : t("事件节点")}</span>
                 </div>
