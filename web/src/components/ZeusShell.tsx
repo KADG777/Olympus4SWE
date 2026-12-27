@@ -44,7 +44,16 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+} from "react";
 
 import { ApiError } from "../api/client";
 import { useZeusStream } from "../api/useZeusStream";
@@ -103,6 +112,12 @@ import {
   type PastedTextItem,
   type SlashCommandEntry,
 } from "../lib/composerUtils";
+import {
+  computeTimelineScrollState,
+  readZeusScrollPosition,
+  resolveRestoreScrollTarget,
+  writeZeusScrollPosition,
+} from "../lib/zeusScrollMemory";
 import { cleanEscalationDumpFromMessage, resolveEscalationDisplay } from "../lib/escalationDisplay";
 import { downloadChapterMarkdown } from "../lib/exportTranscript";
 import type { View } from "../lib/labels";
@@ -169,7 +184,6 @@ function isCaretOnLastLine(el: HTMLTextAreaElement): boolean {
 const MESSAGE_NAV_HIGHLIGHT_MS = 1200;
 
 const INITIAL_CONTINUOUS_CHAPTERS = 3;
-const SCROLL_TO_END_THRESHOLD = 120;
 const PASTED_TEXT_PREVIEW_CHAR_LIMIT = 120_000;
 
 function MessageCopyButton({
@@ -519,6 +533,12 @@ export function ZeusShell({
   const [lightboxAttachment, setLightboxAttachment] = useState<LightboxAttachment | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef<boolean>(true);
+  const hydratedScrollKeyRef = useRef<string | null>(null);
+  const restoringScrollRef = useRef<boolean>(false);
+  const expectedProgrammaticScrollTopRef = useRef<number | null>(null);
+  const restoringRafRef = useRef<number | null>(null);
+  const scrollingToEndRef = useRef<boolean>(false);
+  const scrollingToEndTimerRef = useRef<number | null>(null);
   const [showScrollToEnd, setShowScrollToEnd] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
   const lastFingerprintRef = useRef<string>("");
@@ -1106,10 +1126,10 @@ export function ZeusShell({
   useEffect(() => {
     const pendingId = pendingFocusMessageIdRef.current;
     if (!pendingId) return;
-    if (highlightMessageInDom(pendingId)) {
+    if (highlightMessageInDom(pendingId) || Boolean(activeDetail)) {
       pendingFocusMessageIdRef.current = null;
     }
-  }, [allChronologicalMessages, highlightMessageInDom]);
+  }, [activeDetail, allChronologicalMessages, highlightMessageInDom]);
 
   const handleCloseProjectRail = useCallback(() => {
     const closedSlug = projectRailSlug;
@@ -1247,37 +1267,221 @@ export function ZeusShell({
     }
   }, [projectRailSlug, allChronologicalMessages.length]);
 
+  const hasTargetChapterLoaded = Boolean(activeDetail);
+  const hasTimelineContent = totalRenderedItems > 0 || isTurnRunning;
+
+  const cancelScrollingToEnd = useCallback(() => {
+    scrollingToEndRef.current = false;
+    if (scrollingToEndTimerRef.current !== null) {
+      window.clearTimeout(scrollingToEndTimerRef.current);
+      scrollingToEndTimerRef.current = null;
+    }
+  }, []);
+
+  const clearRestoringGuard = useCallback(() => {
+    restoringScrollRef.current = false;
+    expectedProgrammaticScrollTopRef.current = null;
+    if (restoringRafRef.current !== null) {
+      window.cancelAnimationFrame(restoringRafRef.current);
+      restoringRafRef.current = null;
+    }
+  }, []);
+
+  const applyProgrammaticScrollTop = useCallback(
+    (node: HTMLDivElement, targetTop: number) => {
+      if (restoringRafRef.current !== null) {
+        window.cancelAnimationFrame(restoringRafRef.current);
+        restoringRafRef.current = null;
+      }
+      restoringScrollRef.current = true;
+      node.scrollTop = targetTop;
+      expectedProgrammaticScrollTopRef.current = node.scrollTop;
+      restoringRafRef.current = window.requestAnimationFrame(() => {
+        restoringScrollRef.current = false;
+        expectedProgrammaticScrollTopRef.current = null;
+        restoringRafRef.current = null;
+      });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    return () => {
+      cancelScrollingToEnd();
+      clearRestoringGuard();
+    };
+  }, [cancelScrollingToEnd, clearRestoringGuard]);
+
   const handleTimelineScroll = useCallback(() => {
     const el = timelineScrollRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distanceFromBottom <= SCROLL_TO_END_THRESHOLD;
-    isNearBottomRef.current = nearBottom;
-    const hasOverflow = el.scrollHeight > el.clientHeight + 80;
-    setShowScrollToEnd(!nearBottom && hasOverflow);
-  }, []);
+    if (
+      activeMode !== "zeus" ||
+      !targetThreadId ||
+      !hasTargetChapterLoaded ||
+      hydratedScrollKeyRef.current !== targetThreadId
+    ) {
+      return;
+    }
+    if (el.clientHeight <= 0 || el.scrollHeight <= 0) return;
 
-  const scrollToTimelineEnd = useCallback((behavior: ScrollBehavior = "smooth") => {
-    isNearBottomRef.current = true;
-    setShowScrollToEnd(false);
+    if (restoringScrollRef.current) {
+      const expected = expectedProgrammaticScrollTopRef.current;
+      clearRestoringGuard();
+      if (expected !== null && Math.abs(el.scrollTop - expected) <= 1) {
+        return;
+      }
+    }
+
+    const scrollState = computeTimelineScrollState(el);
+    if (scrollingToEndRef.current) {
+      if (scrollState.nearBottom) {
+        cancelScrollingToEnd();
+        isNearBottomRef.current = true;
+        setShowScrollToEnd(false);
+        writeZeusScrollPosition(targetThreadId, {
+          scrollTop: scrollState.scrollTop,
+          nearBottom: true,
+        });
+      }
+      return;
+    }
+
+    isNearBottomRef.current = scrollState.nearBottom;
+    setShowScrollToEnd(scrollState.showScrollToEnd);
+    writeZeusScrollPosition(targetThreadId, {
+      scrollTop: scrollState.scrollTop,
+      nearBottom: scrollState.nearBottom,
+    });
+  }, [
+    activeMode,
+    cancelScrollingToEnd,
+    clearRestoringGuard,
+    hasTargetChapterLoaded,
+    targetThreadId,
+  ]);
+
+  const scrollToTimelineEnd = useCallback(
+    (behavior: ScrollBehavior = "smooth") => {
+      isNearBottomRef.current = true;
+      setShowScrollToEnd(false);
+      const el = timelineScrollRef.current;
+      if (el) {
+        if (targetThreadId) {
+          writeZeusScrollPosition(targetThreadId, {
+            scrollTop: Math.max(0, el.scrollHeight - el.clientHeight),
+            nearBottom: true,
+          });
+        }
+        if (behavior === "smooth") {
+          cancelScrollingToEnd();
+          scrollingToEndRef.current = true;
+          scrollingToEndTimerRef.current = window.setTimeout(() => {
+            cancelScrollingToEnd();
+          }, 1200);
+          el.scrollTo({ top: el.scrollHeight, behavior });
+        } else {
+          cancelScrollingToEnd();
+          applyProgrammaticScrollTop(el, el.scrollHeight);
+        }
+      } else {
+        endRef.current?.scrollIntoView({ behavior, block: "end" });
+      }
+    },
+    [applyProgrammaticScrollTop, cancelScrollingToEnd, targetThreadId],
+  );
+
+  // Restore saved per-chapter scroll position instantaneously before paint (no smooth replay)
+  // when entering Zeus mode or switching chapters, and auto-follow new items/turns only while near bottom.
+  useLayoutEffect(() => {
+    if (activeMode !== "zeus") {
+      cancelScrollingToEnd();
+      clearRestoringGuard();
+      hydratedScrollKeyRef.current = null;
+      return;
+    }
+    if (!targetThreadId || !hasTargetChapterLoaded || !hasTimelineContent) {
+      if (hydratedScrollKeyRef.current !== targetThreadId) {
+        cancelScrollingToEnd();
+        clearRestoringGuard();
+        hydratedScrollKeyRef.current = null;
+      }
+      return;
+    }
     const el = timelineScrollRef.current;
-    if (el) {
-      el.scrollTo({ top: el.scrollHeight, behavior });
-    } else {
-      endRef.current?.scrollIntoView({ behavior, block: "end" });
+    if (!el) {
+      cancelScrollingToEnd();
+      clearRestoringGuard();
+      hydratedScrollKeyRef.current = null;
+      return;
     }
-  }, []);
 
-  useEffect(() => {
-    isNearBottomRef.current = true;
-    setShowScrollToEnd(false);
-  }, [targetThreadId, activeMode]);
+    const needsRestore = hydratedScrollKeyRef.current !== targetThreadId;
+    if (needsRestore) {
+      cancelScrollingToEnd();
+      if (pendingFocusMessageIdRef.current) {
+        if (el.clientHeight > 0 && el.scrollHeight > 0) {
+          const focusState = computeTimelineScrollState(el);
+          isNearBottomRef.current = focusState.nearBottom;
+          setShowScrollToEnd(focusState.showScrollToEnd);
+        }
+        hydratedScrollKeyRef.current = targetThreadId;
+        return;
+      }
+      const saved = readZeusScrollPosition(targetThreadId);
+      const applyInstantRestore = (): boolean => {
+        const node = timelineScrollRef.current;
+        if (!node || node.clientHeight <= 0 || node.scrollHeight <= 0) return false;
+        const target = resolveRestoreScrollTarget(saved, node);
+        applyProgrammaticScrollTop(
+          node,
+          target.nearBottom ? node.scrollHeight : target.targetScrollTop,
+        );
+        const actual = computeTimelineScrollState(node);
+        const nearBottom = target.nearBottom ? true : actual.nearBottom;
+        const showButton = target.nearBottom ? false : actual.showScrollToEnd;
+        isNearBottomRef.current = nearBottom;
+        setShowScrollToEnd(showButton);
+        hydratedScrollKeyRef.current = targetThreadId;
+        return true;
+      };
 
-  useEffect(() => {
-    if (activeMode === "zeus" && totalRenderedItems > 0 && isNearBottomRef.current) {
-      endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+      if (!applyInstantRestore()) {
+        const rafId = window.requestAnimationFrame(() => {
+          applyInstantRestore();
+        });
+        return () => window.cancelAnimationFrame(rafId);
+      }
+      return;
     }
-  }, [activeMode, totalRenderedItems]);
+
+    if (isNearBottomRef.current) {
+      cancelScrollingToEnd();
+      applyProgrammaticScrollTop(el, el.scrollHeight);
+      setShowScrollToEnd(false);
+      if (el.clientHeight > 0 && el.scrollHeight > 0) {
+        writeZeusScrollPosition(targetThreadId, {
+          scrollTop: el.scrollTop,
+          nearBottom: true,
+        });
+      }
+    }
+  }, [
+    activeMode,
+    activeTurn?.status,
+    activeTurn?.steer_count,
+    activeTurn?.turn_id,
+    applyProgrammaticScrollTop,
+    cancelScrollingToEnd,
+    clearRestoringGuard,
+    hasTargetChapterLoaded,
+    hasTimelineContent,
+    isTurnRunning,
+    queuedForThread.length,
+    sendError,
+    targetThreadId,
+    totalRenderedItems,
+  ]);
 
   const slashQuery = !isComposing ? matchSlashCommandQuery(draft) : null;
   const slashSuggestions = useMemo(() => {
@@ -1762,8 +1966,19 @@ export function ZeusShell({
 
     historyCursorRef.current = null;
     draftBeforeHistoryRef.current = "";
+    cancelScrollingToEnd();
     isNearBottomRef.current = true;
     setShowScrollToEnd(false);
+    if (targetThreadId) {
+      const el = timelineScrollRef.current;
+      if (el) {
+        applyProgrammaticScrollTop(el, el.scrollHeight);
+      }
+      writeZeusScrollPosition(targetThreadId, {
+        scrollTop: el ? el.scrollTop : 0,
+        nearBottom: true,
+      });
+    }
 
     const effectiveIntent =
       intent ?? (isActiveTurnRunning ? "steer" : "send");
@@ -3471,6 +3686,9 @@ export function ZeusShell({
               ref={timelineScrollRef}
               id="zeus-timeline"
               onScroll={handleTimelineScroll}
+              onWheel={cancelScrollingToEnd}
+              onTouchMove={cancelScrollingToEnd}
+              onPointerDown={cancelScrollingToEnd}
               className="flex-1 overflow-y-auto px-4 pt-6 pb-8 sm:px-6"
             >
               <div className="mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col gap-5">
