@@ -37,6 +37,7 @@ from olympus.core.global_contracts import (
     EscalationPacket,
     EscalationScope,
     EscalationStatus,
+    FourAgentProgressSnapshot,
     build_default_blocked_options,
 )
 from olympus.core.global_store import (
@@ -65,6 +66,7 @@ from olympus.providers.factory import build_provider
 from olympus.providers.types import LLMProvider, MockLLMProvider
 from olympus.session.attachments import ZeusAttachmentStore
 from olympus.session.provisioning import ProjectProvisioner
+from olympus.session.runner import extract_run_four_agent_progress_readonly
 from olympus.session.zeus import ZeusConfig, ZeusService, ZeusTurnCancelledError
 from olympus.web.supervisor import RunSupervisor
 from olympus.web.zeus_schemas import (
@@ -133,6 +135,9 @@ from olympus.web.zeus_schemas import (
 
 _ACTIVE_DELEGATION_STATUSES: frozenset[str] = frozenset(
     {"dispatched", "running", "awaiting_human", "paused"}
+)
+_FOUR_AGENT_PROBE_DELEGATION_STATUSES: frozenset[str] = frozenset(
+    {"dispatched", "running", "awaiting_human", "paused", "pending", "queued"}
 )
 _CANCELLED_STOP_REASONS: frozenset[str] = frozenset({"cancelled", "pi_aborted"})
 
@@ -667,6 +672,60 @@ class ZeusWebBridge:
     def _project_slug_map(self, store: GlobalStore) -> dict[str, str]:
         return {p.project_id: p.slug for p in store.list_projects(include_archived=True)}
 
+    def _project_state_dir_map(self, store: GlobalStore) -> dict[str, Path]:
+        return {
+            p.project_id: Path(p.state_dir)
+            for p in store.list_projects(include_archived=True)
+            if p.state_dir
+        }
+
+    def _probe_delegation_four_agent_progress(
+        self,
+        record: DelegationRecord,
+        state_dir_map: dict[str, Path] | None,
+    ) -> FourAgentProgressSnapshot | None:
+        if (
+            record.status not in _FOUR_AGENT_PROBE_DELEGATION_STATUSES
+            or not record.dispatched_run_ids
+        ):
+            return None
+        state_dir: Path | None = None
+        if record.project_id and state_dir_map:
+            state_dir = state_dir_map.get(record.project_id)
+        elif record.kind == "general_scratch":
+            state_dir = self.olympus_home / "scratch" / record.delegation_id / "state"
+        if state_dir is None:
+            return None
+        db_path = state_dir / "olympus.db"
+        if not db_path.is_file():
+            return None
+        run_statuses: dict[str, str] = {}
+        try:
+            with contextlib.closing(open_sqlite_readonly(db_path, timeout=2.0)) as conn:
+                placeholders = ",".join("?" for _ in record.dispatched_run_ids)
+                rows = conn.execute(
+                    f"SELECT run_id, status FROM runs WHERE run_id IN ({placeholders})",
+                    tuple(record.dispatched_run_ids),
+                ).fetchall()
+                for row in rows:
+                    run_statuses[str(row["run_id"])] = str(row["status"] or "").lower()
+        except (sqlite3.Error, OSError):
+            return None
+        terminal_statuses = {"completed", "cancelled", "failed"}
+        for run_id in reversed(record.dispatched_run_ids):
+            if not run_id:
+                continue
+            status = run_statuses.get(run_id)
+            if not status or status in terminal_statuses:
+                continue
+            try:
+                raw = extract_run_four_agent_progress_readonly(db_path, run_id)
+                if raw is not None:
+                    return FourAgentProgressSnapshot.model_validate(raw)
+            except Exception:  # noqa: BLE001 - strictly read-only defensive probe
+                continue
+        return None
+
     def _project_escalation(
         self,
         packet: EscalationPacket,
@@ -708,6 +767,7 @@ class ZeusWebBridge:
                 )
                 for opt in projected_options
             ],
+            spec_preview=packet.spec_preview,
             hermes_evidence=list(packet.hermes_evidence),
             known_limitations=list(packet.known_limitations),
             residual_risk=packet.residual_risk,
@@ -727,6 +787,7 @@ class ZeusWebBridge:
         self,
         record: DelegationRecord,
         slug_map: dict[str, str],
+        state_dir_map: dict[str, Path] | None = None,
     ) -> ZeusDelegationView:
         return ZeusDelegationView(
             delegation_id=record.delegation_id,
@@ -738,6 +799,9 @@ class ZeusWebBridge:
             status=record.status,
             hermes_thread_id=record.target_hermes_thread_id,
             dispatched_run_ids=list(record.dispatched_run_ids),
+            four_agent_progress=self._probe_delegation_four_agent_progress(
+                record, state_dir_map
+            ),
             summary=record.summary or None,
             created_at=_iso(record.created_at) or "",
             updated_at=_iso(record.updated_at) or "",
@@ -1012,6 +1076,7 @@ class ZeusWebBridge:
         if thread is None:
             raise NotFoundError(f"Zeus thread '{thread_id}' not found")
         slug_map = self._project_slug_map(store)
+        state_dir_map = self._project_state_dir_map(store)
         messages = store.list_zeus_messages(thread_id)
         delegations = store.list_delegations(zeus_thread_id=thread_id)
         escalations = store.list_escalations(zeus_thread_id=thread_id)
@@ -1022,7 +1087,9 @@ class ZeusWebBridge:
         return ZeusThreadDetailResponse(
             thread=self._project_thread_summary(thread, pending_escalation_count=pending_count),
             messages=[self._project_message(m) for m in messages],
-            delegations=[self._project_delegation(d, slug_map) for d in delegations],
+            delegations=[
+                self._project_delegation(d, slug_map, state_dir_map) for d in delegations
+            ],
             escalations=[self._project_escalation(e, slug_map) for e in escalations],
             digests=[self._project_digest(d) for d in digests],
             active_turn=self._active_turn_for_thread(thread_id),
@@ -1672,9 +1739,10 @@ class ZeusWebBridge:
         escalations = store.list_escalations()
         msg_counts = store.count_project_zeus_messages()
         slug_map = self._project_slug_map(store)
+        state_dir_map = self._project_state_dir_map(store)
         messages = store.list_project_zeus_messages(project.slug, limit=max(1, min(limit, 200)))
         active_dels = [
-            self._project_delegation(d, slug_map)
+            self._project_delegation(d, slug_map, state_dir_map)
             for d in delegations
             if d.project_id == project.project_id and d.status in _ACTIVE_DELEGATION_STATUSES
         ]
@@ -2090,6 +2158,8 @@ class ZeusWebBridge:
                     ruling_request_id=req_id,
                     selected_option_id=req.selected_option_id,
                     approve_gate=req.approve_gate,
+                    fork_rulings=dict(req.fork_rulings) if req.fork_rulings else None,
+                    post_approve_action=req.post_approve_action,
                     persist_profile_rule=persist_profile_rule,
                     apply_suggested_rule=apply_suggested_rule,
                 )
