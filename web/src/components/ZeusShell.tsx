@@ -27,6 +27,7 @@ import {
   Pencil,
   RefreshCw,
   RotateCcw,
+  Scale,
   Settings,
   ShieldAlert,
   Sparkles,
@@ -47,6 +48,7 @@ import {
   getZeusThread,
   getZeusTurn,
   handoffZeusThread,
+  listEscalations,
   renameZeusThread,
   sendZeusMessage,
   steerZeusThread,
@@ -66,7 +68,11 @@ import {
   type ZeusTurnStatus,
 } from "../api/zeusClient";
 import { LocaleToggle, useT } from "../i18n";
-import { copyTextToClipboard } from "../lib/clipboard";
+import {
+  copyTextToClipboard,
+  extractClipboardImageFiles,
+  isSupportedImageFile,
+} from "../lib/clipboard";
 import { cn } from "../lib/cn";
 import {
   clearComposerDraft,
@@ -85,12 +91,14 @@ import {
   type PastedTextItem,
   type SlashCommandEntry,
 } from "../lib/composerUtils";
-import { cleanEscalationDumpFromMessage } from "../lib/escalationDisplay";
+import { cleanEscalationDumpFromMessage, resolveEscalationDisplay } from "../lib/escalationDisplay";
 import type { View } from "../lib/labels";
 import { isMacPlatform, usePreferences, useSendShortcut } from "../state/preferences";
 import type { AppRoute } from "../state/routes";
 import type { Theme } from "../state/workbench";
+import { ComposerEscalationDock } from "./ComposerEscalationDock";
 import { EscalationRulingCard } from "./EscalationRulingCard";
+import { InlineCodeText } from "./InlineCodeText";
 import { ProjectSidebarSection } from "./ProjectSidebarSection";
 import { MarkdownContent } from "./MarkdownContent";
 import { ModelSwitcherPopover } from "./ModelSwitcherPopover";
@@ -101,7 +109,6 @@ import { SettingsView } from "./SettingsView";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Kbd } from "./ui/kbd";
-import { Popover, PopoverClose, PopoverPopup, PopoverTitle, PopoverTrigger } from "./ui/popover";
 import { ScrollArea } from "./ui/scroll-area";
 import { Separator } from "./ui/separator";
 import { StatusDot } from "./ui/status-dot";
@@ -252,27 +259,6 @@ type LightboxAttachment = {
 
 const MAX_COMPOSER_ATTACHMENTS = 6;
 const MAX_COMPOSER_ATTACHMENT_BYTES = 10 * 1024 * 1024;
-const ALLOWED_ATTACHMENT_MIMES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
-]);
-const ALLOWED_ATTACHMENT_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
-
-function isSupportedImageFile(file: File): boolean {
-  const mime = (file.type || "").toLowerCase();
-  if (mime === "image/svg+xml" || /\.svg$/i.test(file.name || "")) {
-    return false;
-  }
-  if (ALLOWED_ATTACHMENT_MIMES.has(mime)) {
-    return true;
-  }
-  if (!mime && ALLOWED_ATTACHMENT_EXT_RE.test(file.name || "")) {
-    return true;
-  }
-  return false;
-}
 
 function formatAttachmentBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return "";
@@ -283,52 +269,6 @@ function formatAttachmentBytes(bytes?: number): string {
 
 function makeLocalAttachmentId(): string {
   return `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function extractClipboardImageFiles(data: DataTransfer | null): {
-  files: File[];
-  hadUnsupportedImage: boolean;
-  readFailed: boolean;
-} {
-  if (!data) {
-    return { files: [], hadUnsupportedImage: false, readFailed: false };
-  }
-  const seen = new Set<string>();
-  const files: File[] = [];
-  let hadUnsupportedImage = false;
-  let readFailed = false;
-
-  const considerFile = (file: File | null, fallbackMime = "") => {
-    if (!file) {
-      if (fallbackMime.startsWith("image/")) {
-        readFailed = true;
-      }
-      return;
-    }
-    const key = `${file.name}:${file.size}:${file.type}:${file.lastModified}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    const mime = (file.type || fallbackMime || "").toLowerCase();
-    if (isSupportedImageFile(file)) {
-      files.push(file);
-    } else if (mime.startsWith("image/") || /\.svg$/i.test(file.name || "")) {
-      hadUnsupportedImage = true;
-    }
-  };
-
-  if (data.items && data.items.length > 0) {
-    for (let i = 0; i < data.items.length; i += 1) {
-      const item = data.items[i];
-      if (item.kind !== "file") continue;
-      considerFile(item.getAsFile(), item.type);
-    }
-  }
-  if (data.files && data.files.length > 0) {
-    for (let i = 0; i < data.files.length; i += 1) {
-      considerFile(data.files[i]);
-    }
-  }
-  return { files, hadUnsupportedImage, readFailed };
 }
 
 function nyxProvenanceForMessage(msg: ZeusMessageView): "recall" | "update" | null {
@@ -470,7 +410,12 @@ export function ZeusShell({
   const hoverCloseTimerRef = useRef<number | null>(null);
   const projectInteractionActiveRef = useRef(false);
   const sidebarPointerInsideRef = useRef(false);
-  const [peekOpen, setPeekOpen] = useState(false);
+  const [dockExpandedOverride, setDockExpandedOverride] = useState<boolean | null>(null);
+  const [activeDockEscalationId, setActiveDockEscalationId] = useState<string | null>(null);
+  const [dockHighlighted, setDockHighlighted] = useState(false);
+  const dockContainerRef = useRef<HTMLDivElement>(null);
+  const dockHighlightTimerRef = useRef<number | null>(null);
+  const prevCurrentThreadPendingRef = useRef<number>(0);
 
   const isSidebarPeek = !sidebarPinned && sidebarHovered;
   const isSidebarVisible = sidebarPinned || isSidebarPeek;
@@ -1939,13 +1884,186 @@ export function ZeusShell({
     onNavigate({ kind: "run", runId, view });
   }
 
-  function handleEscalationResolved() {
+  const refreshPendingEscalations = useCallback(async () => {
+    try {
+      const res = await listEscalations({ scope: "user_inbox", status: "awaiting_user" });
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              pending_escalations: res.escalations,
+              pending_escalation_count: res.pending_user_count,
+            }
+          : prev,
+      );
+    } catch {
+      // Best-effort refresh; live SSE stream reconciles when connected.
+    }
+  }, []);
+
+  function handleEscalationResolved(resolved?: EscalationView) {
+    if (resolved && resolved.status !== "awaiting_user") {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const prevList = prev.pending_escalations ?? [];
+        const nextPending = prevList.filter(
+          (item) => item.escalation_id !== resolved.escalation_id,
+        );
+        const removed = nextPending.length < prevList.length;
+        return {
+          ...prev,
+          pending_escalations: nextPending,
+          pending_escalation_count: removed
+            ? Math.max(0, (prev.pending_escalation_count ?? prevList.length) - 1)
+            : nextPending.length,
+        };
+      });
+    }
     void loadChapters(visibleChapterIds, targetThreadId);
+    void refreshPendingEscalations();
   }
 
   function handleOpenNyxRef(ref: string) {
     onOpenNyx({ docRef: ref });
   }
+
+  const visibleThreadIds = useMemo(() => {
+    const ids = new Set<string>(visibleChapterIds);
+    if (targetThreadId) ids.add(targetThreadId);
+    return ids;
+  }, [targetThreadId, visibleChapterIds]);
+
+  const { dockPendingEscalations, effectivePendingCount } = useMemo(() => {
+    const loadedChapters: ZeusThreadDetailResponse[] = [];
+    const seenChapterIds = new Set<string>();
+    for (const cid of visibleChapterIds) {
+      const ch = chaptersById[cid];
+      if (ch && !seenChapterIds.has(cid)) {
+        seenChapterIds.add(cid);
+        loadedChapters.push(ch);
+      }
+    }
+    if (activeDetail && !seenChapterIds.has(activeDetail.thread.thread_id)) {
+      loadedChapters.push(activeDetail);
+    }
+
+    const resolvedInVisible = new Set<string>();
+    const byId = new Map<string, EscalationView>();
+    for (const ch of loadedChapters) {
+      for (const esc of ch.escalations ?? []) {
+        if (esc.status !== "awaiting_user") {
+          resolvedInVisible.add(esc.escalation_id);
+        } else if (esc.scope === "user_inbox") {
+          byId.set(esc.escalation_id, esc);
+        }
+      }
+    }
+    let filteredFromSnapshot = 0;
+    for (const esc of pendingEscalations) {
+      if (resolvedInVisible.has(esc.escalation_id)) {
+        filteredFromSnapshot += 1;
+        continue;
+      }
+      if (esc.scope === "user_inbox" && esc.status === "awaiting_user" && !byId.has(esc.escalation_id)) {
+        byId.set(esc.escalation_id, esc);
+      }
+    }
+
+    const currentList: EscalationView[] = [];
+    const visibleOtherList: EscalationView[] = [];
+    const otherList: EscalationView[] = [];
+    for (const esc of byId.values()) {
+      if (targetThreadId && esc.zeus_thread_id === targetThreadId) {
+        currentList.push(esc);
+      } else if (esc.zeus_thread_id && visibleThreadIds.has(esc.zeus_thread_id)) {
+        visibleOtherList.push(esc);
+      } else {
+        otherList.push(esc);
+      }
+    }
+    const ordered = [...currentList, ...visibleOtherList, ...otherList];
+    const adjustedSnapshotCount = Math.max(0, pendingCount - filteredFromSnapshot);
+    const syncedCount =
+      ordered.length === 0 && filteredFromSnapshot > 0
+        ? 0
+        : Math.max(ordered.length, adjustedSnapshotCount);
+    return { dockPendingEscalations: ordered, effectivePendingCount: syncedCount };
+  }, [
+    activeDetail,
+    chaptersById,
+    pendingCount,
+    pendingEscalations,
+    targetThreadId,
+    visibleChapterIds,
+    visibleThreadIds,
+  ]);
+
+  const currentThreadPendingCount = useMemo(
+    () =>
+      dockPendingEscalations.filter(
+        (esc) => targetThreadId && esc.zeus_thread_id === targetThreadId,
+      ).length,
+    [dockPendingEscalations, targetThreadId],
+  );
+
+  const dockExpanded =
+    dockExpandedOverride !== null ? dockExpandedOverride : currentThreadPendingCount > 0;
+
+  const activeDockEscalation = useMemo(() => {
+    if (dockPendingEscalations.length === 0) return null;
+    if (activeDockEscalationId) {
+      const found = dockPendingEscalations.find(
+        (esc) => esc.escalation_id === activeDockEscalationId,
+      );
+      if (found) return found;
+    }
+    return dockPendingEscalations[0] ?? null;
+  }, [activeDockEscalationId, dockPendingEscalations]);
+
+  useEffect(() => {
+    setDockExpandedOverride(null);
+    setActiveDockEscalationId(null);
+    prevCurrentThreadPendingRef.current = 0;
+  }, [targetThreadId]);
+
+  useEffect(() => {
+    if (currentThreadPendingCount > 0 && prevCurrentThreadPendingRef.current === 0) {
+      setDockExpandedOverride(null);
+    }
+    prevCurrentThreadPendingRef.current = currentThreadPendingCount;
+  }, [currentThreadPendingCount]);
+
+  useEffect(() => {
+    return () => {
+      if (dockHighlightTimerRef.current !== null) {
+        window.clearTimeout(dockHighlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const focusEscalationDock = useCallback(
+    (escalationId?: string) => {
+      if (activeMode !== "zeus") {
+        onNavigate({ kind: "zeus", threadId: targetThreadId ?? undefined });
+      }
+      if (escalationId) {
+        setActiveDockEscalationId(escalationId);
+      }
+      setDockExpandedOverride(true);
+      setDockHighlighted(true);
+      if (dockHighlightTimerRef.current !== null) {
+        window.clearTimeout(dockHighlightTimerRef.current);
+      }
+      dockHighlightTimerRef.current = window.setTimeout(() => {
+        dockHighlightTimerRef.current = null;
+        setDockHighlighted(false);
+      }, 1400);
+      window.requestAnimationFrame(() => {
+        dockContainerRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    },
+    [activeMode, onNavigate, targetThreadId],
+  );
 
   function handleSelectChapter(th: ZeusThreadSummary) {
     if (th.thread_id === headThreadId) {
@@ -2619,26 +2737,29 @@ export function ZeusShell({
               <button
                 type="button"
                 id="zeus-nav-inbox"
-                data-pending={pendingCount > 0 ? "true" : "false"}
+                data-pending={effectivePendingCount > 0 ? "true" : "false"}
                 className={cn(
                   "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
-                  pendingCount > 0
+                  effectivePendingCount > 0
                     ? "bg-warning-surface font-medium text-warning-foreground hover:opacity-90"
                     : "text-sidebar-foreground hover:bg-sidebar-row-hover",
                 )}
                 onClick={() => {
                   dismissPeekOnSelect();
-                  if (activeMode !== "zeus") onNavigate({ kind: "zeus" });
-                  setPeekOpen((prev) => !prev);
+                  if (dockPendingEscalations.length > 0) {
+                    focusEscalationDock();
+                  } else if (activeMode !== "zeus") {
+                    onNavigate({ kind: "zeus" });
+                  }
                 }}
               >
                 <span className="inline-flex items-center gap-2">
                   <Inbox className="size-3.5 shrink-0 text-primary/85" />
                   <span>{t("待我拍板")}</span>
                 </span>
-                {pendingCount > 0 && (
+                {effectivePendingCount > 0 && (
                   <UiBadge size="sm" variant="warning">
-                    {pendingCount}
+                    {effectivePendingCount}
                   </UiBadge>
                 )}
               </button>
@@ -2889,121 +3010,51 @@ export function ZeusShell({
 
                 <Separator orientation="vertical" className="mx-1 hidden sm:block" />
 
-                {/* Live Attention Capsule & Peek Popover */}
-                <Popover open={peekOpen} onOpenChange={setPeekOpen}>
-                  <PopoverTrigger
-                    render={
-                      <Button
-                        type="button"
-                        id="zeus-live-capsule"
-                        variant={pendingCount > 0 ? "outline" : "ghost"}
-                        size="compact"
-                        data-pending={pendingCount > 0 ? "true" : "false"}
-                        aria-expanded={peekOpen}
-                        aria-haspopup="dialog"
-                        className={cn(
-                          "gap-1.5 text-xs font-medium tabular-nums",
-                          pendingCount > 0
-                            ? "border-warning/40 bg-warning-surface text-warning-foreground hover:bg-warning-surface"
-                            : "text-muted-foreground hover:text-foreground",
-                        )}
-                      />
+                {/* Live Attention Capsule — minimalist status badge focusing Composer Dock */}
+                <Button
+                  type="button"
+                  id="zeus-live-capsule"
+                  variant={effectivePendingCount > 0 ? "outline" : "ghost"}
+                  size="compact"
+                  data-pending={effectivePendingCount > 0 ? "true" : "false"}
+                  aria-expanded={dockPendingEscalations.length > 0 ? dockExpanded : undefined}
+                  aria-controls={
+                    dockPendingEscalations.length > 0 ? "zeus-escalation-dock" : undefined
+                  }
+                  title={
+                    dockPendingEscalations.length > 0
+                      ? t("点击展开输入框上方的裁决台")
+                      : undefined
+                  }
+                  onClick={() => {
+                    if (dockPendingEscalations.length > 0) {
+                      focusEscalationDock();
                     }
-                  >
-                    <StatusDot
-                      tone={pendingCount > 0 ? "warn" : runningCount > 0 ? "live" : "muted"}
-                      pulse={runningCount > 0}
-                    />
-                    <span className="truncate">
-                      {t("{running} 项推进中 · {pending} 项待裁决", {
-                        running: runningCount,
-                        pending: pendingCount,
-                      })}
-                    </span>
-                  </PopoverTrigger>
-
-                  <PopoverPopup
-                    id="zeus-peek-popover"
-                    align="start"
-                    side="bottom"
-                    sideOffset={8}
-                    role="dialog"
-                    aria-label={t("快速裁决收件箱")}
-                    className="w-[min(560px,calc(100vw-2rem))] overflow-hidden p-0"
-                  >
-                    <header className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
-                      <div className="flex items-center gap-2">
-                        <Inbox className="size-3.5 text-muted-foreground" />
-                        <PopoverTitle className="text-xs font-semibold">
-                          {t("快速裁决收件箱")}
-                        </PopoverTitle>
-                        {pendingCount > 0 && (
-                          <UiBadge size="sm" variant="warning">
-                            {pendingCount}
-                          </UiBadge>
-                        )}
-                      </div>
-                      <PopoverClose
-                        render={
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            aria-label={t("关闭")}
-                          />
-                        }
-                      >
-                        <X className="size-3.5" />
-                      </PopoverClose>
-                    </header>
-
-                    <div className="max-h-[65dvh] overflow-y-auto p-3.5">
-                      {pendingEscalations.length === 0 ? (
-                        <p className="py-6 text-center text-xs text-muted-foreground">
-                          {t("当前没有待拍板的强上报。")}
-                        </p>
-                      ) : (
-                        <div className="flex flex-col gap-3">
-                          {pendingEscalations.map((esc) => (
-                            <div key={esc.escalation_id} className="flex flex-col gap-1.5">
-                              <EscalationRulingCard
-                                escalation={esc}
-                                compact
-                                onResolved={() => {
-                                  handleEscalationResolved();
-                                  if (pendingEscalations.length <= 1) setPeekOpen(false);
-                                }}
-                                onConflictRefresh={handleEscalationResolved}
-                                onNavigateRun={(runId, view) => {
-                                  setPeekOpen(false);
-                                  handleNavigateRun(runId, view);
-                                }}
-                                onOpenNyxDoc={(ref) => {
-                                  setPeekOpen(false);
-                                  handleOpenNyxRef(ref);
-                                }}
-                              />
-                              {esc.zeus_thread_id && esc.zeus_thread_id !== targetThreadId && (
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="xs"
-                                  className="self-end text-primary hover:underline"
-                                  onClick={() => {
-                                    setPeekOpen(false);
-                                    onNavigate({ kind: "zeus", threadId: esc.zeus_thread_id });
-                                  }}
-                                >
-                                  {t("前往对应对话")} →
-                                </Button>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </PopoverPopup>
-                </Popover>
+                  }}
+                  className={cn(
+                    "gap-1.5 text-xs font-medium tabular-nums",
+                    effectivePendingCount > 0
+                      ? "border-warning/40 bg-warning-surface text-warning-foreground hover:bg-warning-surface"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <StatusDot
+                    tone={
+                      effectivePendingCount > 0
+                        ? "warn"
+                        : runningCount > 0
+                          ? "live"
+                          : "muted"
+                    }
+                    pulse={runningCount > 0}
+                  />
+                  <span className="truncate">
+                    {t("{running} 项推进中 · {pending} 项待裁决", {
+                      running: runningCount,
+                      pending: effectivePendingCount,
+                    })}
+                  </span>
+                </Button>
               </>
             )}
 
@@ -3106,6 +3157,25 @@ export function ZeusShell({
                   )}
                 </p>
               </div>
+
+              {dockPendingEscalations.length > 0 && (
+                <div ref={dockContainerRef} className="mb-2.5 w-full">
+                  <ComposerEscalationDock
+                    escalations={dockPendingEscalations}
+                    activeEscalationId={activeDockEscalation?.escalation_id ?? null}
+                    currentThreadId={targetThreadId}
+                    expanded={dockExpanded}
+                    highlighted={dockHighlighted}
+                    onToggleExpanded={setDockExpandedOverride}
+                    onSelectEscalationId={setActiveDockEscalationId}
+                    onResolved={handleEscalationResolved}
+                    onConflictRefresh={handleEscalationResolved}
+                    onNavigateRun={handleNavigateRun}
+                    onOpenNyxDoc={handleOpenNyxRef}
+                    onJumpToThread={(tid) => onNavigate({ kind: "zeus", threadId: tid })}
+                  />
+                </div>
+              )}
 
               {composerBox}
 
@@ -3628,6 +3698,66 @@ export function ZeusShell({
                           );
                         }
 
+                        const isActionableEsc =
+                          item.data.scope === "user_inbox" &&
+                          item.data.status === "awaiting_user";
+
+                        if (isActionableEsc) {
+                          const escDisplay = resolveEscalationDisplay(
+                            item.data.question_summary,
+                            item.data.raw_error,
+                          );
+                          const isFocusedInDock =
+                            dockExpanded &&
+                            activeDockEscalation?.escalation_id === item.data.escalation_id;
+                          return (
+                            <div
+                              key={item.data.escalation_id}
+                              className={cn(
+                                "esc-timeline-anchor ml-0 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-1.5 rounded-xl border px-3.5 py-2.5 text-xs transition-colors sm:ml-6 sm:flex sm:items-center sm:justify-between",
+                                isFocusedInDock
+                                  ? "border-warning/45 bg-warning-surface/45"
+                                  : "border-border bg-card/90 hover:border-warning/40",
+                              )}
+                              data-escalation-id={item.data.escalation_id}
+                              data-status={item.data.status}
+                              data-dock-active={isFocusedInDock ? "true" : "false"}
+                            >
+                              <div className="flex min-w-0 items-center gap-1.5 sm:shrink-0">
+                                <UiBadge variant="warning" size="sm" className="shrink-0">
+                                  <Scale className="size-3" aria-hidden="true" />
+                                  <span>{t("待裁决")}</span>
+                                </UiBadge>
+                                {item.data.project_slug && (
+                                  <UiBadge variant="secondary" size="sm" className="shrink-0 font-mono">
+                                    {item.data.project_slug}
+                                  </UiBadge>
+                                )}
+                              </div>
+                              <span className="col-span-2 min-w-0 break-words [overflow-wrap:anywhere] font-medium leading-relaxed text-foreground sm:order-2 sm:col-span-1 sm:flex-1">
+                                <InlineCodeText text={escDisplay.headline} />
+                              </span>
+                              <div className="col-start-2 row-start-1 shrink-0 sm:order-3">
+                                {isFocusedInDock ? (
+                                  <span className="text-2xs font-medium text-warning-foreground">
+                                    {t("已在下方裁决台展开")}
+                                  </span>
+                                ) : (
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="xs"
+                                    className="esc-anchor-open"
+                                    onClick={() => focusEscalationDock(item.data.escalation_id)}
+                                  >
+                                    {t("在下方裁决台处理")}
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        }
+
                         return (
                           <div key={item.data.escalation_id} className="ml-0 sm:ml-6">
                             <EscalationRulingCard
@@ -3818,9 +3948,27 @@ export function ZeusShell({
             )}
             </div>
 
-            {/* Bottom Docked Composer */}
+            {/* Bottom Docked Escalation Tray + Composer */}
             <div className="shrink-0 bg-background/95 px-4 pt-2 pb-4 backdrop-blur-xs sm:px-6">
               <div className="mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col gap-2">
+                {dockPendingEscalations.length > 0 && (
+                  <div ref={dockContainerRef} className="w-full">
+                    <ComposerEscalationDock
+                      escalations={dockPendingEscalations}
+                      activeEscalationId={activeDockEscalation?.escalation_id ?? null}
+                      currentThreadId={targetThreadId}
+                      expanded={dockExpanded}
+                      highlighted={dockHighlighted}
+                      onToggleExpanded={setDockExpandedOverride}
+                      onSelectEscalationId={setActiveDockEscalationId}
+                      onResolved={handleEscalationResolved}
+                      onConflictRefresh={handleEscalationResolved}
+                      onNavigateRun={handleNavigateRun}
+                      onOpenNyxDoc={handleOpenNyxRef}
+                      onJumpToThread={(tid) => onNavigate({ kind: "zeus", threadId: tid })}
+                    />
+                  </div>
+                )}
                 {sendError && (
                   <div
                     className="flex items-start gap-2 rounded-xl border border-error/30 bg-error-surface px-3 py-2 text-xs text-error-foreground"
