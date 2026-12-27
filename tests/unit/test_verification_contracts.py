@@ -195,7 +195,7 @@ def test_receipt_anti_hallucination_and_honest_unverified() -> None:
         unavailable_dep_names=["wechat_pay"],
         existing_artifact_paths=["/tmp/artifacts/coupon.png"],
     )
-    assert normalized.verdict == "pass"  # Advisory yellow card does not block delivery.
+    assert normalized.verdict == "partial"  # Unverified items must never yield green pass.
     by_id = {i.item_id: i for i in normalized.items}
     assert by_id["crit-real"].status == "passed"
     assert by_id["crit-hallucinated"].status == "unverified"
@@ -203,9 +203,238 @@ def test_receipt_anti_hallucination_and_honest_unverified() -> None:
     assert by_id["crit-wechat"].status == "unverified"
     assert "wechat_pay" in normalized.unverified_dependencies
     assert normalized.artifact_paths == ["/tmp/artifacts/coupon.png"]
+    assert normalized.acceptance_total == 3
+    assert normalized.acceptance_passed == 1
+    assert normalized.acceptance_failed == 0
+    assert normalized.acceptance_unverified == 2
     assert normalized.holdout_total == 1
     assert normalized.holdout_passed == 0
-    assert len(warnings) == 3
+    assert normalized.holdout_failed == 0
+    assert len(warnings) == 4
+
+
+def test_receipt_six_items_five_passed_one_unverified_or_missing_never_passes() -> None:
+    spec = AcceptanceSpec(
+        project_slug="demo",
+        task_summary="Six-criterion checkout flow",
+        risk_tier="standard",
+        criteria=[
+            AcceptanceCriterion(
+                criterion_id=f"crit-{idx}",
+                title=f"Criterion {idx}",
+                description=f"Must verify criterion {idx}",
+                must_verify=True,
+            )
+            for idx in range(1, 7)
+        ],
+    )
+
+    # Case 1: 6 items reported, 5 passed + 1 explicitly unverified -> partial, NEVER pass.
+    items_5_of_6 = [
+        VerificationItemResult(
+            item_id=f"crit-{idx}",
+            source="acceptance_spec",
+            title=f"Criterion {idx}",
+            status="passed" if idx <= 5 else "unverified",
+            evidence_ref=f"stdout: ok {idx}" if idx <= 5 else "",
+            unverified_reason="" if idx <= 5 else "Sandbox missing test fixture",
+        )
+        for idx in range(1, 7)
+    ]
+    partial_rcpt, partial_warnings = validate_and_normalize_receipt(
+        VerificationReceipt(
+            run_id="orch-6",
+            project_slug="demo",
+            round_index=1,
+            acceptance_spec_hash=spec.content_hash,
+            items=items_5_of_6,
+        ),
+        acceptance_spec=spec,
+    )
+    assert partial_rcpt.verdict == "partial"
+    assert partial_rcpt.acceptance_total == 6
+    assert partial_rcpt.acceptance_passed == 5
+    assert partial_rcpt.acceptance_failed == 0
+    assert partial_rcpt.acceptance_unverified == 1
+    assert partial_warnings
+
+    # Case 2: Bound AcceptanceSpec has 6 required items, verifier only outputs 5 passed ->
+    # missing 6th is synthesized as unverified and verdict is partial, NEVER pass.
+    missing_rcpt, missing_warnings = validate_and_normalize_receipt(
+        VerificationReceipt(
+            run_id="orch-6-missing",
+            project_slug="demo",
+            round_index=1,
+            acceptance_spec_hash=spec.content_hash,
+            items=items_5_of_6[:5],
+        ),
+        acceptance_spec=spec,
+    )
+    assert missing_rcpt.verdict == "partial"
+    assert missing_rcpt.acceptance_total == 6
+    assert missing_rcpt.acceptance_passed == 5
+    assert missing_rcpt.acceptance_unverified == 1
+    by_id = {i.item_id: i for i in missing_rcpt.items}
+    assert by_id["crit-6"].status == "unverified"
+    assert any("crit-6" in w for w in missing_warnings)
+
+    # Case 3: Bound acceptance_spec_hash with only holdout passing and 0 acceptance -> partial.
+    no_acc_rcpt, _ = validate_and_normalize_receipt(
+        VerificationReceipt(
+            run_id="orch-no-acc",
+            project_slug="demo",
+            round_index=1,
+            acceptance_spec_hash=spec.content_hash,
+            items=[
+                VerificationItemResult(
+                    item_id="hold-1",
+                    source="holdout",
+                    title="Smoke check",
+                    status="passed",
+                    evidence_ref="exit=0",
+                )
+            ],
+        )
+    )
+    assert no_acc_rcpt.verdict == "partial"
+
+    # Case 4: All 6 required criteria passed with evidence + advisory yellow card -> pass!
+    all_passed = [
+        VerificationItemResult(
+            item_id=f"crit-{idx}",
+            source="acceptance_spec",
+            title=f"Criterion {idx}",
+            status="passed",
+            evidence_ref=f"stdout: ok {idx}",
+        )
+        for idx in range(1, 7)
+    ]
+    full_pass_rcpt, full_warnings = validate_and_normalize_receipt(
+        VerificationReceipt(
+            run_id="orch-6-pass",
+            project_slug="demo",
+            round_index=1,
+            acceptance_spec_hash=spec.content_hash,
+            items=all_passed,
+            findings=[
+                VerificationFinding(
+                    severity="advisory",
+                    title="Minor polish",
+                    description="Yellow card does not block green pass when all items pass.",
+                )
+            ],
+        ),
+        acceptance_spec=spec,
+    )
+    assert full_pass_rcpt.verdict == "pass"
+    assert full_pass_rcpt.acceptance_total == 6
+    assert full_pass_rcpt.acceptance_passed == 6
+    assert full_pass_rcpt.acceptance_unverified == 0
+    assert full_warnings == []
+
+
+def test_receipt_blocks_holdout_shrink_missing_http_holdout_and_source_spoofing() -> None:
+    # 1. Pre-populated holdout_total=2 with only 1 passed holdout item must NOT shrink to 1/1 pass.
+    partial_holdout, _ = validate_and_normalize_receipt(
+        VerificationReceipt(
+            run_id="orch-hshrink",
+            project_slug="demo",
+            round_index=1,
+            holdout_total=2,
+            items=[
+                VerificationItemResult(
+                    item_id="h-1",
+                    source="holdout",
+                    title="Holdout 1",
+                    status="passed",
+                    evidence_ref="exit=0",
+                )
+            ],
+        )
+    )
+    assert partial_holdout.holdout_total == 2
+    assert partial_holdout.holdout_passed == 1
+    assert partial_holdout.verdict == "partial"
+
+    # 2. Missing required non-command (http) holdout case is synthesized as unverified -> partial.
+    http_case = HoldoutCase(
+        case_id="http-checkout",
+        title="HTTP checkout smoke",
+        domain="api",
+        kind="http",
+        steps=["POST /checkout"],
+    )
+    missing_http, http_warnings = validate_and_normalize_receipt(
+        VerificationReceipt(
+            run_id="orch-http-miss",
+            project_slug="demo",
+            round_index=1,
+            items=[
+                VerificationItemResult(
+                    item_id="crit-1",
+                    source="acceptance_spec",
+                    title="Homepage loads",
+                    status="passed",
+                    evidence_ref="stdout: 200",
+                )
+            ],
+        ),
+        required_holdout_cases=[http_case],
+    )
+    assert missing_http.verdict == "partial"
+    assert missing_http.holdout_total == 1
+    assert missing_http.holdout_passed == 0
+    assert any("http-checkout" in w for w in http_warnings)
+
+    # 3. Required AcceptanceSpec criterion spoofed under exploratory/skipped cannot bypass coverage.
+    spec = AcceptanceSpec(
+        project_slug="demo",
+        task_summary="Two required checks",
+        risk_tier="standard",
+        criteria=[
+            AcceptanceCriterion(
+                criterion_id="crit-1",
+                title="First check",
+                description="Check 1",
+                must_verify=True,
+            ),
+            AcceptanceCriterion(
+                criterion_id="crit-2",
+                title="Second check",
+                description="Check 2",
+                must_verify=True,
+            ),
+        ],
+    )
+    spoofed, spoof_warnings = validate_and_normalize_receipt(
+        VerificationReceipt(
+            run_id="orch-spoof",
+            project_slug="demo",
+            round_index=1,
+            acceptance_spec_hash=spec.content_hash,
+            items=[
+                VerificationItemResult(
+                    item_id="crit-1",
+                    source="acceptance_spec",
+                    title="First check",
+                    status="passed",
+                    evidence_ref="stdout: ok",
+                ),
+                VerificationItemResult(
+                    item_id="crit-2",
+                    source="exploratory",
+                    title="Spoofed exploratory skip",
+                    status="skipped",
+                ),
+            ],
+        ),
+        acceptance_spec=spec,
+    )
+    assert spoofed.verdict == "partial"
+    assert spoofed.acceptance_total == 2
+    assert spoofed.acceptance_passed == 1
+    assert spoofed.acceptance_unverified == 1
+    assert any("crit-2" in w for w in spoof_warnings)
 
 
 def test_receipt_zero_passed_items_never_returns_pass() -> None:
