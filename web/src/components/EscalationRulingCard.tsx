@@ -10,6 +10,7 @@ import {
   ChevronRight,
   FileText,
   GitBranch,
+  MessageSquare,
   PenLine,
   Scale,
   ShieldAlert,
@@ -49,6 +50,7 @@ export interface EscalationRulingCardProps {
   onNavigateRun: (runId: string, view?: View) => void;
   onOpenNyxDoc: (ref: string) => void;
   onJumpToThread?: (threadId: string) => void;
+  onDiscussInChat?: (escalation: EscalationView) => void;
 }
 
 function generateRequestId(): string {
@@ -157,6 +159,7 @@ export function EscalationRulingCard({
   onNavigateRun,
   onOpenNyxDoc,
   onJumpToThread,
+  onDiscussInChat,
 }: EscalationRulingCardProps) {
   const t = useT();
   const options: SymmetricOptionView[] = escalation.options || [];
@@ -204,6 +207,12 @@ export function EscalationRulingCard({
     setProfileRuleText(escalation.profile_rule_suggestion || "");
     setFencedNotice(escalation.status === "fenced");
   }, [escalation.escalation_id, escalation.profile_rule_suggestion, escalation.status]);
+
+  useEffect(() => {
+    if (selectedOptionId && !options.some((opt) => opt.option_id === selectedOptionId)) {
+      setSelectedOptionId(null);
+    }
+  }, [options, selectedOptionId]);
 
   const display = resolveEscalationDisplay(
     escalation.question_summary,
@@ -865,6 +874,20 @@ export function EscalationRulingCard({
 
       <footer className="esc-card-foot flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-3">
         <div className="flex flex-wrap items-center gap-1.5">
+          {onDiscussInChat &&
+            escalation.pause_kind !== "four_agent_spec_ruling" &&
+            escalation.pause_kind !== "host_exec_approval" && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="esc-discuss-btn gap-1.5 text-muted-foreground hover:text-foreground"
+                onClick={() => onDiscussInChat(escalation)}
+              >
+                <MessageSquare className="size-3.5" aria-hidden="true" />
+                <span>{t("都不满意，继续聊")}</span>
+              </Button>
+            )}
           {escalation.run_id && (
             <button
               type="button"

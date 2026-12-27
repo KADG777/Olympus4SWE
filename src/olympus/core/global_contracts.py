@@ -43,6 +43,12 @@ MAX_BOUNCE_ROUNDS = 1
 DEFAULT_STALE_AFTER_SECONDS = 14_400
 HOST_EXEC_APPROVAL_PAUSE_KIND = "host_exec_approval"
 FOUR_AGENT_SPEC_RULING_PAUSE_KIND = "four_agent_spec_ruling"
+LOCKED_ESCALATION_REFRAME_PAUSE_KINDS: frozenset[str] = frozenset(
+    {
+        FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+        HOST_EXEC_APPROVAL_PAUSE_KIND,
+    }
+)
 DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS = 900
 MAX_ESCALATION_SUMMARY_CHARS = 260
 MAX_RAW_ERROR_CHARS = 16_000
@@ -238,6 +244,8 @@ class EscalationRuling(StrictModel):
     action: EscalationRulingAction
     ruling_request_id: str = Field(default_factory=lambda: f"rreq-{uuid4().hex[:12]}")
     ruling_message: str = ""
+    question_summary: str | None = None
+    recommended_option_id: str | None = None
     selected_option_id: str | None = None
     approve_gate: bool | None = None
     grounding_refs: list[str] = Field(default_factory=list)
@@ -637,6 +645,27 @@ def contains_forbidden_summary_artifacts(text: str) -> bool:
     return bool(_ABS_PATH_RE.search(stripped))
 
 
+def sanitize_reframed_question_summary(candidate: str) -> str | None:
+    """Validate and normalize a Zeus-supplied headline update for ``question_summary``.
+
+    Returns ``None`` when the candidate is empty or leaks stack traces, raw error dumps,
+    or absolute filesystem paths so callers never poison ``question_summary``.
+    """
+    raw = (candidate or "").strip()
+    if not raw:
+        return None
+    if looks_like_raw_error_dump(raw) or _ABS_PATH_RE.search(raw):
+        return None
+    normalized = re.sub(r"\s+", " ", raw).strip()
+    if not normalized:
+        return None
+    if len(normalized) > MAX_ESCALATION_SUMMARY_CHARS:
+        normalized = normalized[: MAX_ESCALATION_SUMMARY_CHARS - 1].rstrip() + "…"
+    if contains_forbidden_summary_artifacts(normalized):
+        return None
+    return normalized
+
+
 def build_default_blocked_options() -> list[SymmetricOption]:
     """Build 3 balanced, symmetric default options for a blocked execution escalation."""
     return [
@@ -937,6 +966,7 @@ __all__ = [
     "FourAgentProgressSnapshot",
     "FourAgentSpecPreview",
     "HOST_EXEC_APPROVAL_PAUSE_KIND",
+    "LOCKED_ESCALATION_REFRAME_PAUSE_KINDS",
     "MAX_BOUNCE_ROUNDS",
     "MAX_ESCALATION_ROUNDS",
     "MAX_ESCALATION_SUMMARY_CHARS",
@@ -951,6 +981,7 @@ __all__ = [
     "is_placeholder_failure_cost",
     "looks_like_raw_error_dump",
     "sanitize_escalation_summary_and_options",
+    "sanitize_reframed_question_summary",
     "build_effective_ruling_message",
     "build_host_exec_approval_options",
     "check_auto_resolve_allowed",
