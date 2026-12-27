@@ -564,7 +564,19 @@ class WorkerOrchestrator:
         from olympus.harness.driver import DriverTarget
 
         registry = self._driver_registry_for(run_id)
-        role_slot = "reviewer" if spec.worker_role == "verifier" else "worker"
+        needs_read_only = bool(spec.read_only or spec.worker_role == "verifier")
+        if spec.worker_role == "verifier":
+            role_slot = "reviewer"
+        elif spec.read_only:
+            worker_slot_target = self.execution_drivers.resolve_target_for_role("worker")
+            reviewer_slot_target = self.execution_drivers.resolve_target_for_role("reviewer")
+            use_reviewer = (
+                reviewer_slot_target.driver != "auto"
+                or worker_slot_target.driver in {"auto", "antigravity", "agy"}
+            )
+            role_slot = "reviewer" if use_reviewer else "worker"
+        else:
+            role_slot = "worker"
         slot_target = self.execution_drivers.resolve_target_for_role(role_slot)
         if spec.driver and spec.driver.strip():
             raw_spec = spec.driver.strip()
@@ -579,7 +591,13 @@ class WorkerOrchestrator:
         else:
             target = slot_target
             raw_spec = target.to_driver_spec()
-        driver_spec = resolve_driver_spec(raw_spec, provider=self._provider)
+            if needs_read_only and target.driver in {"antigravity", "agy"}:
+                raw_spec = "auto"
+        driver_spec = resolve_driver_spec(
+            raw_spec,
+            provider=self._provider,
+            require_read_only=needs_read_only,
+        )
         driver, model_override = registry.resolve(driver_spec)
         resolved_model = spec.model.strip() if spec.model and spec.model.strip() else model_override
         if resolved_model != target.model or driver.name != target.driver:
