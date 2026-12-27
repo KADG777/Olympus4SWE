@@ -1792,3 +1792,220 @@ def test_zeus_composer_paste_image_upload_and_message_echo(
         page.close()
     finally:
         _stop_server(ctx)
+
+
+def test_browser_escalation_raw_error_folded_and_legacy_defensive_folding(
+    tmp_path: Path, browser
+) -> None:
+    """EscalationRulingCard renders crisp summary, gentle suggestion, and collapsed raw_error."""
+    ctx = _start_server(tmp_path)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        repo: Path = ctx["repo"]
+        gstore = GlobalStore(olympus_home / "global.db")
+        project = gstore.create_project(
+            ProjectRecord(
+                slug="notes-app",
+                name="Notes App",
+                root_path=str(repo),
+                state_dir=str(repo / ".olympus"),
+                context_path=str(olympus_home / "context" / "projects" / "notes-app.md"),
+            )
+        )
+        thread = gstore.get_or_create_zeus_thread(title="Blocked Slice Review")
+        delegation = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread.thread_id,
+                project_id=project.project_id,
+                kind="project_hermes",
+                objective="Ship note detail slice",
+                status="awaiting_human",
+            )
+        )
+        raw_stack = (
+            "Task execution blocked: slice-2-note-detail: Command check slice-2-build-and-test "
+            "(npm test -- --test-name-pattern=slice-2) failed with code 1: 13 ✖ failing tests:\n"
+            "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n"
+            "200 !== 404\n"
+            "    at TestContext.<anonymous> "
+            "(/home/kyrie/cxprojects/notes-app/test/detail.test.mjs:42:10)\n"
+            "    at process.processTicksAndRejections "
+            "(node:internal/process/task_queues:95:5)"
+        )
+
+        esc_new = gstore.create_escalation(
+            EscalationPacket(
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                pause_kind="blocked",
+                category="blocked",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary=(
+                    "任务 slice-2-note-detail 的检查 slice-2-build-and-test 未通过"
+                    "（退出码 1，共 13 项测试失败）。请决定下一步处理方式。"
+                ),
+                raw_error=raw_stack,
+                recommended_option_id="investigate_and_fix",
+                options=[
+                    SymmetricOption(
+                        option_id="investigate_and_fix",
+                        label="继续排查并修复",
+                        summary="让 Hermes 根据原始报错定位根因、修复代码并重跑失败检查。",
+                        failure_cost="会继续消耗执行步数与时间。",
+                        is_do_nothing_baseline=False,
+                    ),
+                    SymmetricOption(
+                        option_id="adjust_acceptance_and_retry",
+                        label="放宽或调整验收后重跑",
+                        summary="指定需调整的检查条件或范围后重新验证。",
+                        failure_cost="可能缩小自动化验收覆盖面。",
+                        is_do_nothing_baseline=False,
+                    ),
+                    SymmetricOption(
+                        option_id="pause_and_keep_state",
+                        label="暂缓并保留现场",
+                        summary="保持当前暂停状态与工作区现场不动，留待人工排查。",
+                        failure_cost="当前交付将保持等待。",
+                        is_do_nothing_baseline=True,
+                    ),
+                ],
+                hermes_evidence=["受阻任务: slice-2-note-detail", "失败测试数: 13"],
+            )
+        )
+
+        # Legacy record with raw_error="" and stacktrace directly inside question_summary
+        esc_legacy = gstore.create_escalation(
+            EscalationPacket(
+                escalation_id="esc-f377b52dee2e",
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                pause_kind="blocked",
+                category="blocked",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary=raw_stack,
+                raw_error="",
+                options=[],
+            )
+        )
+
+        # Legacy Zeus chat bubble containing raw [Escalation esc-3cb535a7e292] dump + card with
+        # duplicate label==summary and default English placeholder failure_cost
+        dup_label = "统一使用 detail.ts 的 { active, count } 返回结构"
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="assistant",
+            content=(
+                "[Escalation esc-3cb535a7e292] category=decision risk=medium\n"
+                "Question: 两个路由字段不一致，请确定统一口径。\n"
+                "Observed evidence:\n"
+                "  - server/app.ts:88-99\n"
+                "Symmetric options (compare downsides explicitly):\n"
+                f"  - [opt-1] {dup_label}: {dup_label} | Failure/downside cost: "
+                "Not explicitly analyzed; confirm downside before approving.\n"
+                "  - [defer] Keep paused / do nothing for now [do-nothing baseline]: "
+                "Leave paused | Failure/downside cost: Delivery waits."
+            ),
+            project_id=project.project_id,
+            project_slug=project.slug,
+        )
+        esc_dup = gstore.create_escalation(
+            EscalationPacket(
+                escalation_id="esc-3cb535a7e292",
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                pause_kind="clarify",
+                category="decision",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary="两个路由字段不一致，请确定统一口径。",
+                options=[
+                    SymmetricOption(
+                        option_id="opt-1",
+                        label=dup_label,
+                        summary=dup_label,
+                        failure_cost="Not explicitly analyzed; confirm downside before approving.",
+                        is_do_nothing_baseline=False,
+                    ),
+                    SymmetricOption(
+                        option_id="opt-2",
+                        label="保持现状暂缓处理",
+                        summary="暂不改动现有接口，等待人工确认。",
+                        failure_cost="当前交付保持等待。",
+                        is_do_nothing_baseline=True,
+                    ),
+                ],
+            )
+        )
+
+        url = ctx["url"]
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(f"{url}/threads/{thread.thread_id}")
+
+        # 0. Zeus chat bubble must strip legacy mechanical [Escalation esc-...] dump
+        assistant_bubble = page.locator(".zeus-assistant-text").last
+        expect(assistant_bubble).to_be_visible(timeout=10_000)
+        expect(assistant_bubble).not_to_contain_text("[Escalation esc-3cb535a7e292]")
+        expect(assistant_bubble).not_to_contain_text("Observed evidence:")
+        expect(assistant_bubble).not_to_contain_text("Not explicitly analyzed")
+
+        # 0b. Card esc-3cb535a7e292 omits duplicate summary==label and English placeholder cost
+        card_dup = page.locator(f".esc-card[data-escalation-id='{esc_dup.escalation_id}']")
+        expect(card_dup).to_be_visible()
+        opt1 = card_dup.locator("[data-option-id='opt-1']")
+        expect(opt1.locator("strong")).to_have_text(dup_label)
+        expect(opt1.locator("p")).to_have_count(0)
+        expect(opt1.locator(".esc-failure-cost")).to_have_count(0)
+        expect(card_dup.locator("[data-option-id='opt-2'] .esc-failure-cost")).to_be_visible()
+
+        # 1. New Hermes-summarized escalation: clean h3, recommended tag, collapsed raw_error
+        card_new = page.locator(f".esc-card[data-escalation-id='{esc_new.escalation_id}']")
+        expect(card_new).to_be_visible(timeout=10_000)
+        expect(card_new.locator(".esc-question")).to_contain_text("slice-2-note-detail")
+        expect(card_new.locator(".esc-question")).not_to_contain_text("AssertionError")
+        expect(card_new.locator(".esc-option-card")).to_have_count(3)
+        expect(
+            card_new.locator("[data-option-id='investigate_and_fix'] .esc-recommended-tag")
+        ).to_be_visible()
+        # Symmetric anti-deference: no option is pre-selected on load
+        expect(card_new.locator(".esc-option-card[data-selected='true']")).to_have_count(0)
+
+        details_new = card_new.locator("details.esc-evidence")
+        expect(details_new).to_be_visible()
+        expect(details_new).not_to_have_attribute("open", "")
+        expect(details_new.locator("summary")).to_contain_text("raw error")
+        expect(details_new.locator(".esc-raw-error")).not_to_be_visible()
+
+        details_new.locator("summary").click()
+        expect(details_new).to_have_attribute("open", "")
+        expect(details_new.locator(".esc-raw-error")).to_be_visible()
+        expect(details_new.locator(".esc-raw-error")).to_contain_text(
+            "processTicksAndRejections"
+        )
+
+        # 2. Legacy record (esc-f377b52dee2e): defensively folded into <details>
+        card_legacy = page.locator(f".esc-card[data-escalation-id='{esc_legacy.escalation_id}']")
+        expect(card_legacy).to_be_visible()
+        expect(card_legacy.locator(".esc-question")).to_contain_text("slice-2-note-detail")
+        expect(card_legacy.locator(".esc-question")).not_to_contain_text("AssertionError")
+        expect(card_legacy.locator(".esc-question")).not_to_contain_text(
+            "processTicksAndRejections"
+        )
+        details_legacy = card_legacy.locator("details.esc-evidence")
+        expect(details_legacy).to_have_attribute("data-legacy-folded", "true")
+        expect(details_legacy).not_to_have_attribute("open", "")
+        details_legacy.locator("summary").click()
+        expect(details_legacy.locator(".esc-raw-error")).to_be_visible()
+        expect(details_legacy.locator(".esc-raw-error")).to_contain_text("AssertionError")
+
+        page.close()
+    finally:
+        _stop_server(ctx)
