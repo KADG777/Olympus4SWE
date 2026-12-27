@@ -1,5 +1,13 @@
 import type { RunEvent } from "../api/types";
 import { publicId } from "./evidenceId";
+import {
+  extractPauseEventDetail,
+  isBlockedPauseEvent,
+  isClarifyPauseEvent,
+  isManualPauseEvent,
+  nextCraftQuestionsState,
+  type PauseClassificationContext,
+} from "./pauseDetails";
 import { positiveAttempt, taskFailureLabel } from "./taskIncidents";
 
 type Milestone = { seq: number; label: string; target?: string; actor?: string };
@@ -11,10 +19,32 @@ const approvalLabels = new Map([
   ["task_plan", "任务计划已批准"], ["final_acceptance", "最终验收已批准"],
 ]);
 
-export function classifyMilestone(event: RunEvent): [MilestoneCategory, string] | undefined {
+const PAUSE_RESET_EVENTS = new Set([
+  "graph.node_started",
+  "graph.finished",
+  "run.resumed",
+  "session.continued",
+  "craft.recovery_reset",
+]);
+
+export function classifyMilestone(
+  event: RunEvent,
+  context?: PauseClassificationContext,
+): [MilestoneCategory, string] | undefined {
   const p = event.payload ?? {};
   const failure = taskFailureLabel(event);
   if (failure) return ["故障", failure];
+  if (isBlockedPauseEvent(event, context)) {
+    if (event.event_type === "graph.node_paused") return ["故障", "节点执行受阻暂停"];
+    if (event.event_type === "run.paused") return ["故障", "运行异常暂停"];
+    return ["故障", "工作流受阻暂停"];
+  }
+  if (isClarifyPauseEvent(event, context)) {
+    return ["人工干预", "等待人工澄清"];
+  }
+  if (isManualPauseEvent(event, context)) {
+    return ["人工干预", "运行已暂停"];
+  }
   switch (event.event_type) {
     case "approval.recorded":
       if (p.decision === "approved") return ["审批", approvalLabels.get(String(p.target)) ?? "审批通过"];
@@ -32,6 +62,14 @@ export function classifyMilestone(event: RunEvent): [MilestoneCategory, string] 
     case "task.accepted": return ["审查与验收", "任务已验收"];
     case "run.revision_requested": return ["人工干预", "人工要求修订"];
     case "run.reopened": return ["人工干预", "运行已重新打开"];
+    case "run.paused": return ["人工干预", "运行已暂停"];
+    case "run.resumed": return ["人工干预", "运行已恢复"];
+    case "craft.clarification_recorded": return ["人工干预", "已提交澄清说明"];
+    case "graph.failed": return ["故障", "工作流执行中断"];
+    case "graph.node_error": return ["故障", "节点执行出错"];
+    case "spec.resynthesis_failed": return ["故障", "需求融合失败"];
+    case "craft.diff_gate_rejected": return ["故障", "文件变更未通过范围检查"];
+    case "craft.failing_test_still_red": return ["故障", "验收测试仍未通过"];
     case "post_dag.repair_rejected": return ["故障", "交付修复被退回"];
     case "delivery.checks_completed": return ["审查与验收", "交付检查已结束"];
     case "product.verified":
@@ -67,14 +105,62 @@ function firstAtOrAfter(stops: Milestone[], cursor: number) {
 export function indexMilestones(events: RunEvent[]) {
   const stops: Milestone[] = [];
   const groups = new Map(milestoneCategories.map(category => [category, [] as Milestone[]]));
+  let lastBlockedNodePause: { node?: string; reason?: string } | null = null;
+  let lastInterventionNodePause: { kind: string; node?: string; reason?: string } | null = null;
+  let pendingCraftQuestions = false;
   for (const event of events) {
-    const classified = classifyMilestone(event);
+    if (PAUSE_RESET_EVENTS.has(event.event_type)) {
+      lastBlockedNodePause = null;
+      lastInterventionNodePause = null;
+    }
+    pendingCraftQuestions = nextCraftQuestionsState(pendingCraftQuestions, event);
+    const context: PauseClassificationContext = { hasCraftQuestions: pendingCraftQuestions };
+    const classified = classifyMilestone(event, context);
     if (!classified) continue;
-    const [category, label] = classified;
+    let [category, label] = classified;
     const p = event.payload ?? {};
+    if (isBlockedPauseEvent(event, context)) {
+      const detail = extractPauseEventDetail(event);
+      lastInterventionNodePause = null;
+      if (
+        event.event_type === "graph.paused" &&
+        lastBlockedNodePause &&
+        lastBlockedNodePause.node === detail.node &&
+        lastBlockedNodePause.reason === detail.reason
+      ) {
+        category = "人工干预";
+        label = "等待人工介入";
+        lastBlockedNodePause = null;
+      } else if (event.event_type === "graph.node_paused") {
+        lastBlockedNodePause = { node: detail.node, reason: detail.reason };
+      } else {
+        lastBlockedNodePause = null;
+      }
+    } else if (isClarifyPauseEvent(event, context) || isManualPauseEvent(event, context)) {
+      const detail = extractPauseEventDetail(event);
+      const kind = isClarifyPauseEvent(event, context) ? "clarify" : "manual_pause";
+      lastBlockedNodePause = null;
+      if (
+        event.event_type === "graph.paused" &&
+        lastInterventionNodePause &&
+        lastInterventionNodePause.kind === kind &&
+        lastInterventionNodePause.node === detail.node &&
+        lastInterventionNodePause.reason === detail.reason
+      ) {
+        lastInterventionNodePause = null;
+        continue;
+      }
+      lastInterventionNodePause =
+        event.event_type === "graph.node_paused"
+          ? { kind, node: detail.node, reason: detail.reason }
+          : null;
+    } else {
+      lastBlockedNodePause = null;
+      lastInterventionNodePause = null;
+    }
     const target = event.event_type === "approval.recorded"
       ? (publicId(p.target_id) ? p.target_id : p.target)
-      : (publicId(p.task_id) ? p.task_id : p.worker_id);
+      : (publicId(p.task_id) ? p.task_id : (publicId(p.worker_id) ? p.worker_id : (p.node ?? p.paused_node)));
     const stop = { seq: event.event_seq, label, target: publicId(target) ? target : undefined,
       actor: publicId(event.actor) ? event.actor : undefined };
     stops.push(stop);

@@ -1,5 +1,13 @@
 import type { RunEvent } from "../api/types";
 import { publicActor, publicEvidenceSummary, publicId } from "./evidenceId";
+import {
+  extractPauseEventDetail,
+  isClarifyPauseEvent,
+  isPauseOrErrorEvent,
+  nextCraftQuestionsState,
+  publicPauseDetail,
+  type PauseClassificationContext,
+} from "./pauseDetails";
 import { classifyMilestone } from "./replayMilestones";
 import { positiveAttempt } from "./taskIncidents";
 import { toolCompletion } from "./toolUsage";
@@ -27,31 +35,58 @@ function hermesEventSummary(type: string | undefined, p: Record<string, unknown>
     type === "hermes.worker_failed" ||
     type === "hermes.worker_timed_out"
   ) {
-    const err = publicEvidenceSummary(p.error_message);
+    const err = publicPauseDetail(p.error_message, 180);
     if (err) parts.push(err);
   }
   return parts.length ? parts.join(" · ") : undefined;
 }
+
+function pauseOrErrorSummary(detail: ReturnType<typeof extractPauseEventDetail>): string | undefined {
+  const parts: string[] = [];
+  if (detail.node) parts.push(detail.node);
+  if (detail.pauseKind) parts.push(detail.pauseKind);
+  if (detail.reason) parts.push(detail.reason);
+  return parts.length ? parts.join(" · ") : undefined;
+}
+
 const routine = new Map([
   ["agent.swimlane", "Agent 泳道记录"], ["budget.reserved", "预留模型调用"],
   ["budget.settled", "模型调用已结算"], ["task.leased", "任务执行已开始"],
   ["agent.tool_finished", "工具调用已结束"],
+  ["graph.node_paused", "工作流节点暂停"],
+  ["graph.paused", "工作流已暂停"],
+  ["run.paused", "运行已暂停"],
+  ["run.resumed", "运行已恢复"],
 ]);
 
 /** Project a public record once. Search, display and copy all use this same allowlist. */
-export function eventEvidence(event: RunEvent) {
+export function eventEvidence(event: RunEvent, context?: PauseClassificationContext) {
   const p = event.payload ?? {};
   const type = publicId(event.event_type) ? event.event_type : undefined;
-  const milestone = classifyMilestone(event);
+  const milestone = classifyMilestone(event, context);
   const phase = type ? phases.get(type) : undefined;
   const date = event.created_at ? Date.parse(event.created_at) : NaN;
   const tool = toolCompletion(event);
+  const pauseDetail = isPauseOrErrorEvent(event) ? extractPauseEventDetail(event) : undefined;
+  const effectivePauseDetail = pauseDetail
+    ? {
+        ...pauseDetail,
+        pauseKind:
+          pauseDetail.pauseKind ?? (isClarifyPauseEvent(event, context) ? "clarify" : undefined),
+      }
+    : undefined;
+  const summary = type === "agent.swimlane"
+    ? publicEvidenceSummary(p.summary)
+    : hermesEventSummary(type, p) ?? (effectivePauseDetail ? pauseOrErrorSummary(effectivePauseDetail) : undefined);
   const record = {
     event_seq: event.event_seq,
     event_type: type,
     stage: publicId(event.stage) ? event.stage : undefined,
     actor: publicActor(event.actor),
     task_id: publicId(p.task_id) ? p.task_id : (publicId(p.worker_id) ? p.worker_id : undefined),
+    node: effectivePauseDetail?.node,
+    pause_kind: effectivePauseDetail?.pauseKind,
+    reason: effectivePauseDetail?.reason,
     created_at: Number.isFinite(date) ? new Date(date).toISOString() : undefined,
     attempt: positiveAttempt(type === "agent.swimlane" ? p.attempts : p.attempt),
     lease_generation: positiveAttempt(p.lease_generation),
@@ -63,10 +98,17 @@ export function eventEvidence(event: RunEvent) {
       (p.decision === "approved" || p.decision === "rejected" || p.decision === "accept_risk") ? p.decision : undefined,
     passed: (type === "review.verdict_recorded" || type === "check.command_completed" || type === "product.verified") &&
       typeof p.passed === "boolean" ? p.passed : undefined,
-    summary: type === "agent.swimlane"
-      ? publicEvidenceSummary(p.summary)
-      : hermesEventSummary(type, p),
+    summary,
   };
   return { record, keyEvent: Boolean(milestone || phase), category: milestone?.[0],
     label: milestone?.[1] ?? phase ?? (type ? routine.get(type) : undefined) };
+}
+
+/** Stateful chronological projector preserving legacy craft clarification context. */
+export function createEventEvidenceProjector() {
+  let pendingCraftQuestions = false;
+  return (event: RunEvent) => {
+    pendingCraftQuestions = nextCraftQuestionsState(pendingCraftQuestions, event);
+    return eventEvidence(event, { hasCraftQuestions: pendingCraftQuestions });
+  };
 }

@@ -5,7 +5,7 @@ import type { RunProjection } from "../api/types";
 import { useRunEventHistory } from "../api/useRunEventHistory";
 import { useI18n } from "../i18n";
 import { copyTextToClipboard } from "../lib/clipboard";
-import { eventEvidence } from "../lib/eventEvidence";
+import { createEventEvidenceProjector } from "../lib/eventEvidence";
 import {
   isEditableKeyboardTarget,
   resolveEventNavDirection,
@@ -33,8 +33,12 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
   projection: RunProjection; workbench: Workbench; onReplay: (seq: number) => void; initialSeq?: number;
 }) {
   const { locale, t } = useI18n();
+  const projectEvidence = useMemo(
+    () => createEventEvidenceProjector(),
+    [projection.run_id],
+  );
   const { history, failed, loading, retry } = useRunEventHistory(
-    projection.run_id, projection.latest_event_seq, true, eventEvidence,
+    projection.run_id, projection.latest_event_seq, true, projectEvidence,
   );
   const [all, setAll] = useState(initialSeq !== undefined);
   const [search, setSearch] = useState(initialSeq === undefined ? "" : `#${initialSeq}`);
@@ -57,9 +61,14 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
     };
   }, []);
 
-  const rows = useMemo(() => history?.rows ?? projection.events
-    .filter(event => event.run_id === projection.run_id && event.event_seq <= projection.latest_event_seq)
-    .map(eventEvidence).reverse(), [history, projection.events, projection.latest_event_seq, projection.run_id]);
+  const rows = useMemo(() => {
+    if (history) return history.rows;
+    const project = createEventEvidenceProjector();
+    return projection.events
+      .filter(event => event.run_id === projection.run_id && event.event_seq <= projection.latest_event_seq)
+      .map(project)
+      .reverse();
+  }, [history, projection.events, projection.latest_event_seq, projection.run_id]);
   const options = useMemo(() => filters.map(([field]) => {
     const values = rows.map(({ record }) => record[field]).filter(value => value !== undefined);
     return [...new Set(values)].sort((a, b) => a.localeCompare(b, locale));
@@ -69,7 +78,8 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
   const visible = useMemo(() => rows.filter(({ record, keyEvent, label, category }) => {
     if ((!all && !keyEvent) || filters.some(([field]) => selected[field] && selected[field] !== record[field])) return false;
     if (exactSeq !== undefined) return record.event_seq === exactSeq;
-    return !query || [record.event_type, record.stage, record.actor, record.task_id, record.tool, record.summary,
+    return !query || [record.event_type, record.stage, record.actor, record.task_id, record.node,
+      record.pause_kind, record.tool, record.reason, record.summary,
       label ? t(label) : "", category ? t(category) : ""].some(value => value?.toLocaleLowerCase(locale).includes(query));
   }), [all, exactSeq, locale, query, rows, selected, t]);
   const totalPages = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
@@ -245,7 +255,7 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
         const evidence = JSON.stringify(record, null, 2);
         const link = eventLink(projection.run_id, record.event_seq);
         const taskId = record.task_id;
-        const metadata = [record.actor, taskId, record.stage, record.tool].filter(Boolean).join(" · ");
+        const metadata = [record.actor, taskId, record.node, record.stage, record.tool].filter(Boolean).join(" · ");
         const isSelected = activeSeq === record.event_seq;
         const summaryJsonKey = `${record.event_seq}:summary-json`;
         const detailJsonKey = `${record.event_seq}:detail-json`;
