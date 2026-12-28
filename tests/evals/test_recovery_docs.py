@@ -37,6 +37,9 @@ def test_documented_example_matches_only_the_reviewers_database(tmp_path: Path) 
     ("重启服务，使用 data/app.sqlite；换一个空目录即可重置。", "failed"),
     ("## 备份与恢复\nTODO", "unverified"),
     ("Use the managed backup and restore console.", "unverified"),
+    ("通过托管控制台备份与恢复。\n" + _fence('sqlite3 data/app.sqlite "SELECT 1;"'), "unverified"),
+    ("````text\n```\n" + _fence(_BACKUP, _RESTORE, _VERIFY) + "\n````", "unverified"),
+    ("````sh\n" + "\n".join((_BACKUP, _RESTORE, _VERIFY, "```")), "unverified"),
     (_fence(_BACKUP), "failed"),
     (_fence(_RESTORE, _BACKUP, _VERIFY), "failed"),
     (_fence(_BACKUP, _RESTORE.replace("copy.db", "-readonly copy.db"), _VERIFY), "failed"),
@@ -59,6 +62,13 @@ def test_incomplete_or_unsupported_is_not_a_pass(
 ) -> None:
     (tmp_path / "README.md").write_text(contents, encoding="utf-8")
     assert check_recovery_docs(tmp_path, database=_SOURCE)["status"] == status
+
+
+@pytest.mark.parametrize("marker", ["````", "~~~~"])
+def test_long_shell_fence_accepts_longer_close(tmp_path: Path, marker: str) -> None:
+    doc = "\n".join((marker + "sh", _BACKUP, _RESTORE, _VERIFY, marker + marker[0]))
+    (tmp_path / "README.md").write_text(doc, encoding="utf-8")
+    assert check_recovery_docs(tmp_path, database=_SOURCE)["status"] == "passed"
 
 
 def test_unreadable_and_out_of_scope_evidence(tmp_path: Path) -> None:

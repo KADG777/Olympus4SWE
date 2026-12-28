@@ -67,11 +67,11 @@ def _commands(text: str) -> Iterator[tuple[str, str]]:
     for raw in text.splitlines():
         line = raw.strip()
         if block is None:
-            if line.startswith("~~~") or line.startswith("```"):
-                block = line[:3]
-                shell = line[3:].strip().lower() in ("", "sh", "bash", "shell", "console")
+            if opening := re.match(r"`{3,}|~{3,}", line):
+                block = opening[0]
+                shell = line[len(block):].strip().lower() in ("", "sh", "bash", "shell", "console")
                 lines = []
-        elif line == block:
+        elif line.startswith(block) and not line.strip(block[0]):
             block = None
             for command in lines:
                 try:
@@ -108,9 +108,11 @@ def check_recovery_docs(
     archives: set[str] = set()
     copies: set[str] = set()
     verified: set[str] = set()
-    seen = False
+    seen_recovery = False
     for target, statement in _commands(text):
-        seen = True
+        if not re.match(r"(?:\.(?:backup|restore)\b|PRAGMA\s+integrity_check\b)", statement, re.I):
+            continue
+        seen_recovery = True
         try:
             target = _relative(target)
             if re.fullmatch(r"PRAGMA\s+integrity_check\s*;?", statement, re.I):
@@ -143,7 +145,7 @@ def check_recovery_docs(
 
     if verified:
         return result("passed", "SQLite instructions match. Static check only.")
-    if not seen and re.search(r"备份|恢复|backup|restore", text, re.I):
+    if not seen_recovery and re.search(r"备份|恢复|backup|restore", text, re.I):
         return result("unverified", "Recovery text needs manual review. " + _HINT)
     if not archives:
         return result("failed", f"Missing .backup of {source}. " + _HINT)
