@@ -547,7 +547,19 @@ def test_v050_w2_multiproject_dock_and_live_stage_browser(
             page.goto(f"{ctx['url']}/?lang=zh", wait_until="domcontentloaded")
             page.wait_for_selector("#zeus-escalation-dock", timeout=10000)
             page.wait_for_selector('[data-testid="dock-project-filter-bar"]', timeout=10000)
-            page.wait_for_selector('[data-testid="live-stage-project-switcher"]', timeout=10000)
+            page.wait_for_selector('[data-testid="live-stage-floating-capsule"]', timeout=10000)
+
+            # Default collapsed: floating Live Stage stays closed on first load and shows
+            # per-project macro-stage + liveness rows.
+            assert page.locator('[data-testid="zeus-live-stage"]').count() == 0
+            bn_row = page.locator('[data-testid="live-stage-liveness-row-blacknote-v2"]')
+            api_row = page.locator('[data-testid="live-stage-liveness-row-api-service"]')
+            assert bn_row.is_visible()
+            assert api_row.is_visible()
+            assert bn_row.get_attribute("data-liveness") == "awaiting"
+            assert bn_row.get_attribute("data-heartbeat-label") == "待拍板"
+            assert api_row.get_attribute("data-liveness") == "awaiting"
+            assert api_row.get_attribute("data-heartbeat-label") == "待拍板"
 
             # 1. Verify multi-project Dock filter pills & stage badges (Light mode)
             filter_bar = page.locator('[data-testid="dock-project-filter-bar"]')
@@ -592,7 +604,7 @@ def test_v050_w2_multiproject_dock_and_live_stage_browser(
                 == "stop_loss"
             )
 
-            # Capture 01 (Light) showing grouped multi-project dock with Stop-Loss active
+            # Capture 01 (Light) showing grouped multi-project dock with collapsed liveness strips
             if out_dir:
                 page.screenshot(path=str(out_dir / "01-multiproject-dock-grouped-light.png"))
 
@@ -608,7 +620,7 @@ def test_v050_w2_multiproject_dock_and_live_stage_browser(
             if out_dir:
                 page.screenshot(path=str(out_dir / "02-multiproject-dock-grouped-dark.png"))
 
-            # Restore light mode for 03 Left Stage project switcher verification
+            # Restore light mode for 03 Floating Live Stage project switcher verification
             page.evaluate(
                 """() => {
                   document.documentElement.classList.remove('dark');
@@ -617,21 +629,38 @@ def test_v050_w2_multiproject_dock_and_live_stage_browser(
             )
             page.wait_for_timeout(120)
 
-            # Type a central composer draft to prove left-stage switching never disrupts chat
+            # Type a central composer draft to prove floating-stage expand/switch keeps chat intact
             composer = page.locator(
                 "#zeus-composer textarea, textarea[data-testid='zeus-composer-input']"
             ).first
             if composer.count() > 0:
                 composer.fill("保留中的中央对话草稿：两项并行继续")
 
-            # 2. Verify Left Live Execution Stage multi-project switcher (Theater <-> Topology)
+            # Measure centered chat container before expanding -> must suffer 0px shift/squeeze
+            chat_col = page.locator("#zeus-timeline > div").first
+            before_box = chat_col.bounding_box()
+            assert before_box is not None
+
+            # Click blacknote-v2 liveness micro-row -> expands floating overlay on blacknote-v2
+            bn_row.locator(".zeus-live-stage-capsule-main").click()
+            page.wait_for_selector('[data-testid="zeus-live-stage"]', timeout=10000)
+            page.wait_for_selector('[data-testid="deliberation-theater"]', timeout=10000)
+
+            after_box = chat_col.bounding_box()
+            assert after_box is not None
+            assert abs(after_box["x"] - before_box["x"]) < 1.0, (
+                f"Central chat shifted horizontally: {before_box} -> {after_box}"
+            )
+            assert abs(after_box["width"] - before_box["width"]) < 1.0, (
+                f"Central chat width squeezed: {before_box} -> {after_box}"
+            )
+
+            # 2. Verify Floating Live Stage multi-project switcher (Theater <-> Topology)
             switcher = page.locator('[data-testid="live-stage-project-switcher"]')
             assert switcher.get_attribute("data-project-count") == "2"
 
-            # Switch to blacknote-v2 -> DeliberationTheater
-            page.click('[data-testid="live-stage-project-blacknote-v2"]')
-            page.wait_for_selector('[data-testid="deliberation-theater"]', timeout=10000)
             stage = page.locator('[data-testid="zeus-live-stage"]')
+            assert stage.get_attribute("data-presentation") == "floating"
             assert stage.get_attribute("data-active-project") == "blacknote-v2"
             assert stage.get_attribute("data-active-tab") == "theater"
 
@@ -641,7 +670,7 @@ def test_v050_w2_multiproject_dock_and_live_stage_browser(
             assert stage.get_attribute("data-active-project") == "api-service"
             assert stage.get_attribute("data-active-tab") == "topology"
 
-            # Collapse dock briefly so screenshot 03 showcases Left Stage switcher cleanly
+            # Collapse dock briefly so screenshot 03 showcases Floating Live Stage switcher cleanly
             collapse_btn = page.locator("#zeus-escalation-dock .esc-dock-collapse")
             if collapse_btn.count() > 0:
                 collapse_btn.click()
@@ -649,6 +678,13 @@ def test_v050_w2_multiproject_dock_and_live_stage_browser(
 
             if out_dir:
                 page.screenshot(path=str(out_dir / "03-multiproject-left-stage-switch-light.png"))
+
+            # Dismiss floating overlay with Escape -> composer draft intact
+            page.keyboard.press("Escape")
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid=\"zeus-live-stage\"]').length === 0",
+                timeout=5000,
+            )
 
             if composer.count() > 0:
                 assert composer.input_value() == "保留中的中央对话草稿：两项并行继续"
@@ -678,6 +714,20 @@ def test_v050_w2_multiproject_dock_and_live_stage_browser(
             assert page.locator('[data-testid="dock-project-filter-bar"]').count() == 0
             assert dock.get_attribute("data-active-escalation-id") == esc_api.escalation_id
             assert dock.get_attribute("data-active-project-id") == proj_api.project_id
+
+            # Resolved blacknote-v2 must clear "awaiting" while api-service stays "awaiting"
+            assert (
+                page.locator('[data-testid="live-stage-liveness-row-blacknote-v2"]').get_attribute(
+                    "data-liveness"
+                )
+                != "awaiting"
+            )
+            assert (
+                page.locator('[data-testid="live-stage-liveness-row-api-service"]').get_attribute(
+                    "data-liveness"
+                )
+                == "awaiting"
+            )
 
             assert len(captured_resolve_bodies) == 1
             assert captured_resolve_bodies[0].get("expected_project_id") == proj_bn.project_id

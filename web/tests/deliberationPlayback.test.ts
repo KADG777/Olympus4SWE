@@ -7,20 +7,26 @@ import type {
   TheaterUtterance,
 } from "../src/api/types.ts";
 import {
+  LIVE_STAGE_STALL_THRESHOLD_MS,
   MAX_BUBBLE_DURATION_MS,
   MIN_BUBBLE_DURATION_MS,
   advanceNextUtterance,
+  buildLiveStageProjectEntries,
   computeUtteranceDurationMs,
   createInitialPlaybackState,
+  deriveLiveStageProjectLiveness,
+  deriveLiveStageTriggerSummary,
   deriveSeatVisuals,
   deriveVisibleCritiqueEdges,
   ingestTheaterUpdate,
   isProjectionActivelyExecuting,
+  resolveProjectEntryTargetRunId,
   restartReplay,
   selectLiveStageTarget,
   skipToAllStatic,
   tickPlayback,
   togglePausePlayback,
+  type LiveStageProjectEntry,
 } from "../src/lib/deliberationPlayback.ts";
 
 function mkUtterance(
@@ -378,4 +384,377 @@ test("live pause -> next on last speaker resumes newly arrived utterances and co
   const settled = ingestTheaterUpdate(state, finished);
   assert.equal(settled.mode, "completed_static");
   assert.equal(settled.pausedFrom, null);
+});
+
+test("deriveLiveStageProjectLiveness distinguishes healthy (<90s), stalled (>=90s), awaiting, failed, and replay", () => {
+  const nowMs = Date.parse("2026-12-28T10:05:00Z");
+
+  const mkEntry = (
+    projOverrides: Record<string, unknown>,
+    opts: {
+      recommendedTab?: "theater" | "topology";
+      isLiveActivity?: boolean;
+      statusLabel?: LiveStageProjectEntry["statusLabel"];
+      latestUpdatedAtMs?: number;
+    } = {},
+  ): LiveStageProjectEntry => {
+    const tab = opts.recommendedTab ?? "topology";
+    const proj = {
+      run_id: "orch-live-1",
+      status: "running",
+      updated_at: "2026-12-28T10:04:52Z",
+      events: [],
+      dynamic_execution_graph: { nodes: [], edges: [] },
+      ...projOverrides,
+    } as unknown as RunProjection;
+    return {
+      projectKey: "proj:blacknote-v2",
+      projectId: "proj-bn",
+      projectSlug: "blacknote-v2",
+      label: "blacknote-v2",
+      statusLabel: opts.statusLabel ?? (tab === "theater" ? "讨论中" : "执行中"),
+      latestUpdatedAtMs: opts.latestUpdatedAtMs ?? Date.parse(proj.updated_at),
+      selection: {
+        theaterRunId: tab === "theater" ? proj.run_id : null,
+        theaterProjection: tab === "theater" ? proj : null,
+        topologyRunId: tab === "topology" ? proj.run_id : null,
+        topologyProjection: tab === "topology" ? proj : null,
+        recommendedTab: tab,
+        hasBoth: false,
+        isLiveActivity: opts.isLiveActivity ?? true,
+      },
+    };
+  };
+
+  // 1. Healthy running (< 90s heartbeat): pulsing live dot + "活跃 8s 前"
+  const healthy = deriveLiveStageProjectLiveness(
+    mkEntry({ updated_at: "2026-12-28T10:04:52Z" }),
+    nowMs,
+  );
+  assert.equal(healthy.state, "healthy");
+  assert.equal(healthy.dotTone, "live");
+  assert.equal(healthy.pulse, true);
+  assert.equal(healthy.heartbeatLabel, "活跃 8s 前");
+  assert.equal(healthy.ageSeconds, 8);
+
+  // 1b. Freshest event timestamp overrides older projection updated_at
+  const eventFresh = deriveLiveStageProjectLiveness(
+    mkEntry({
+      updated_at: "2026-12-28T10:00:00Z",
+      events: [{ event_seq: 1, event_type: "worker_tick", actor: "hermes", created_at: "2026-12-28T10:04:48Z" }],
+    }),
+    nowMs,
+  );
+  assert.equal(eventFresh.state, "healthy");
+  assert.equal(eventFresh.heartbeatLabel, "活跃 12s 前");
+
+  // 2. Stalled running (exact >= 90s boundary & multi-minute stall): amber warn dot + "停滞 Xm"
+  assert.equal(LIVE_STAGE_STALL_THRESHOLD_MS, 90_000);
+  const stalled90s = deriveLiveStageProjectLiveness(
+    mkEntry({ updated_at: "2026-12-28T10:03:30Z" }),
+    nowMs,
+  );
+  assert.equal(stalled90s.state, "stalled");
+  assert.equal(stalled90s.dotTone, "warn");
+  assert.equal(stalled90s.pulse, false);
+  assert.equal(stalled90s.heartbeatLabel, "停滞 1m");
+
+  const stalled3m = deriveLiveStageProjectLiveness(
+    mkEntry({ updated_at: "2026-12-28T10:01:40Z" }),
+    nowMs,
+  );
+  assert.equal(stalled3m.state, "stalled");
+  assert.equal(stalled3m.heartbeatLabel, "停滞 3m");
+
+  // 3a. Interrupted / failed run: red bad dot + "已中断"
+  const failed = deriveLiveStageProjectLiveness(
+    mkEntry({ status: "failed", updated_at: "2026-12-28T10:04:55Z" }, { isLiveActivity: false }),
+    nowMs,
+  );
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.dotTone, "bad");
+  assert.equal(failed.pulse, false);
+  assert.equal(failed.heartbeatLabel, "已中断");
+
+  // 3b. Paused / awaiting_human run: amber warn dot + "待拍板"
+  const awaiting = deriveLiveStageProjectLiveness(
+    mkEntry({ status: "awaiting_human", updated_at: "2026-12-28T10:04:50Z" }, { isLiveActivity: false }),
+    nowMs,
+  );
+  assert.equal(awaiting.state, "awaiting");
+  assert.equal(awaiting.dotTone, "warn");
+  assert.equal(awaiting.pulse, false);
+  assert.equal(awaiting.heartbeatLabel, "待拍板");
+
+  // 4. Completed / replayable run: calm ok dot + "可回放"
+  const replay = deriveLiveStageProjectLiveness(
+    mkEntry(
+      { status: "completed", updated_at: "2026-12-28T09:50:00Z" },
+      { isLiveActivity: false, statusLabel: "执行拓扑" },
+    ),
+    nowMs,
+  );
+  assert.equal(replay.state, "idle");
+  assert.equal(replay.dotTone, "ok");
+  assert.equal(replay.pulse, false);
+  assert.equal(replay.heartbeatLabel, "可回放");
+
+  // 5. Trigger summary & L2 target run resolution for single vs multi-project
+  const entryA = mkEntry({ run_id: "align-bn-1" }, { recommendedTab: "theater", isLiveActivity: true });
+  const entryB = mkEntry({ run_id: "orch-api-1" }, { recommendedTab: "topology", isLiveActivity: true });
+  assert.equal(resolveProjectEntryTargetRunId(entryA), "align-bn-1");
+  assert.equal(resolveProjectEntryTargetRunId(entryB), "orch-api-1");
+
+  const multiSummary = deriveLiveStageTriggerSummary({
+    selection: entryB.selection,
+    projectEntries: [entryA, entryB],
+    effectiveTab: "topology",
+  });
+  assert.equal(multiSummary.primaryLabel, "2 个项目推进中");
+  assert.equal(multiSummary.secondaryLabel, "执行拓扑");
+  assert.equal(multiSummary.targetRunId, "orch-api-1");
+
+  const singleSummary = deriveLiveStageTriggerSummary({
+    selection: entryA.selection,
+    projectEntries: [entryA],
+    effectiveTab: "theater",
+  });
+  assert.equal(singleSummary.primaryLabel, "多体讨论");
+  assert.equal(singleSummary.secondaryLabel, "进行中");
+  assert.equal(singleSummary.targetRunId, "align-bn-1");
+});
+
+test("liveness handles idle shared orch-*, hermes_workers last_activity_at, sibling isolation, and pending escalations", () => {
+  const nowMs = Date.parse("2026-12-28T10:05:00Z");
+
+  // 1. Completed shared hermes_orchestrator (status stays "running" in DB, all workers completed)
+  //    MUST stay "idle" ("可回放") at both 10s and 300s, never healthy or stalled.
+  const finishedOrch = {
+    run_id: "orch-finished-1",
+    workflow_name: "hermes_orchestrator",
+    status: "running",
+    updated_at: "2026-12-28T10:04:50Z",
+    events: [],
+    dynamic_execution_graph: {
+      nodes: [
+        { id: "zeus", kind: "zeus", status: "running", label: "Zeus" },
+        { id: "wrk-1", kind: "worker", status: "completed", label: "Done" },
+      ],
+      edges: [],
+    },
+    hermes_workers: [{ worker_id: "wrk-1", status: "completed", updated_at: "2026-12-28T10:04:50Z" }],
+    post_dag: null,
+  } as unknown as RunProjection;
+
+  const finishedEntries = buildLiveStageProjectEntries({
+    orderedChapters: [
+      {
+        delegations: [
+          {
+            delegation_id: "del-fin",
+            project_id: "proj-fin",
+            project_slug: "fin-app",
+            status: "completed",
+            dispatched_run_ids: ["orch-finished-1"],
+          },
+        ],
+        escalations: [],
+      },
+    ],
+    matchedRunIdsByDelegation: {},
+    projectionsByRunId: { "orch-finished-1": finishedOrch },
+    pendingEscalations: [],
+  });
+  assert.equal(finishedEntries.length, 1);
+  assert.equal(finishedEntries[0]?.selection.isLiveActivity, false);
+  const idle10s = deriveLiveStageProjectLiveness(finishedEntries[0]!, nowMs);
+  assert.equal(idle10s.state, "idle");
+  assert.equal(idle10s.heartbeatLabel, "可回放");
+  const idle300s = deriveLiveStageProjectLiveness(finishedEntries[0]!, nowMs + 300_000);
+  assert.equal(idle300s.state, "idle");
+  assert.equal(idle300s.heartbeatLabel, "可回放");
+
+  // 2. Active Hermes worker with stale runs.updated_at (100s old) but fresh last_activity_at (5s old)
+  //    MUST report healthy ("活跃 5s 前"), never false-stalled.
+  const activeWorkerOrch = {
+    run_id: "orch-active-1",
+    workflow_name: "hermes_orchestrator",
+    status: "running",
+    updated_at: "2026-12-28T10:03:20Z", // 100s ago
+    events: [],
+    dynamic_execution_graph: {
+      nodes: [{ id: "wrk-2", kind: "worker", status: "running", label: "Coding" }],
+      edges: [],
+    },
+    hermes_workers: [
+      {
+        worker_id: "wrk-2",
+        status: "running",
+        started_at: "2026-12-28T10:03:20Z",
+        updated_at: "2026-12-28T10:04:55Z",
+        last_activity_at: "2026-12-28T10:04:55Z", // 5s ago
+      },
+    ],
+    post_dag: null,
+  } as unknown as RunProjection;
+
+  const activeWorkerEntries = buildLiveStageProjectEntries({
+    orderedChapters: [
+      {
+        delegations: [
+          {
+            delegation_id: "del-run",
+            project_id: "proj-run",
+            project_slug: "run-app",
+            status: "running",
+            dispatched_run_ids: ["orch-active-1"],
+          },
+        ],
+        escalations: [],
+      },
+    ],
+    matchedRunIdsByDelegation: {},
+    projectionsByRunId: { "orch-active-1": activeWorkerOrch },
+    pendingEscalations: [],
+  });
+  const workerHealthy = deriveLiveStageProjectLiveness(activeWorkerEntries[0]!, nowMs);
+  assert.equal(workerHealthy.state, "healthy");
+  assert.equal(workerHealthy.heartbeatLabel, "活跃 5s 前");
+
+  // 3. Sibling projection isolation: fresh completed theater must NOT mask a truly stalled topology
+  const staleOrch = {
+    run_id: "orch-stale-1",
+    workflow_name: "hermes_orchestrator",
+    status: "running",
+    updated_at: "2026-12-28T10:03:00Z", // 120s ago
+    events: [],
+    dynamic_execution_graph: {
+      nodes: [{ id: "wrk-3", kind: "worker", status: "running", label: "Stuck" }],
+      edges: [],
+    },
+    hermes_workers: [
+      {
+        worker_id: "wrk-3",
+        status: "running",
+        started_at: "2026-12-28T10:03:00Z",
+        updated_at: "2026-12-28T10:03:00Z",
+        last_activity_at: "2026-12-28T10:03:00Z",
+      },
+    ],
+    post_dag: null,
+  } as unknown as RunProjection;
+  const freshSiblingTheater = {
+    run_id: "align-sibling-1",
+    workflow_name: "product_blueprint",
+    status: "completed",
+    updated_at: "2026-12-28T10:04:58Z", // 2s ago, inactive sibling
+    deliberation_theater: mkLiveTheater(
+      [mkUtterance("u-sib", "captain", "decompose", 0, "done")],
+      { run_id: "align-sibling-1", is_live: false, is_completed: true },
+    ),
+    dynamic_execution_graph: null,
+  } as unknown as RunProjection;
+
+  const siblingEntries = buildLiveStageProjectEntries({
+    orderedChapters: [
+      {
+        delegations: [
+          {
+            delegation_id: "del-sib",
+            project_id: "proj-sib",
+            project_slug: "sib-app",
+            status: "running",
+            dispatched_run_ids: ["align-sibling-1", "orch-stale-1"],
+          },
+        ],
+        escalations: [],
+      },
+    ],
+    matchedRunIdsByDelegation: {},
+    projectionsByRunId: {
+      "align-sibling-1": freshSiblingTheater,
+      "orch-stale-1": staleOrch,
+    },
+    pendingEscalations: [],
+  });
+  const stalledDespiteSibling = deriveLiveStageProjectLiveness(siblingEntries[0]!, nowMs);
+  assert.equal(stalledDespiteSibling.state, "stalled");
+  assert.equal(stalledDespiteSibling.heartbeatLabel, "停滞 2m");
+
+  // 4. Pending user_inbox escalation marks project "awaiting" ("待拍板"), and resolving it clears "awaiting"
+  const pendingEscEntries = buildLiveStageProjectEntries({
+    orderedChapters: [
+      {
+        delegations: [
+          {
+            delegation_id: "del-esc",
+            project_id: "proj-esc",
+            project_slug: "esc-app",
+            status: "awaiting_human",
+            dispatched_run_ids: ["orch-active-1"],
+          },
+        ],
+        escalations: [
+          {
+            escalation_id: "esc-1",
+            delegation_id: "del-esc",
+            project_id: "proj-esc",
+            project_slug: "esc-app",
+            run_id: "orch-active-1",
+            status: "awaiting_user",
+            scope: "user_inbox",
+          },
+        ],
+      },
+    ],
+    matchedRunIdsByDelegation: {},
+    projectionsByRunId: { "orch-active-1": activeWorkerOrch },
+    pendingEscalations: [
+      {
+        escalation_id: "esc-1",
+        delegation_id: "del-esc",
+        project_id: "proj-esc",
+        project_slug: "esc-app",
+        run_id: "orch-active-1",
+        status: "awaiting_user",
+        scope: "user_inbox",
+      },
+    ],
+  });
+  const awaitingEsc = deriveLiveStageProjectLiveness(pendingEscEntries[0]!, nowMs);
+  assert.equal(awaitingEsc.state, "awaiting");
+  assert.equal(awaitingEsc.heartbeatLabel, "待拍板");
+
+  const resolvedEscEntries = buildLiveStageProjectEntries({
+    orderedChapters: [
+      {
+        delegations: [
+          {
+            delegation_id: "del-esc",
+            project_id: "proj-esc",
+            project_slug: "esc-app",
+            status: "awaiting_human",
+            dispatched_run_ids: ["orch-active-1"],
+          },
+        ],
+        escalations: [
+          {
+            escalation_id: "esc-1",
+            delegation_id: "del-esc",
+            project_id: "proj-esc",
+            project_slug: "esc-app",
+            run_id: "orch-active-1",
+            status: "resolved",
+            scope: "user_inbox",
+          },
+        ],
+      },
+    ],
+    matchedRunIdsByDelegation: {},
+    projectionsByRunId: { "orch-active-1": activeWorkerOrch },
+    pendingEscalations: [],
+  });
+  const clearedEsc = deriveLiveStageProjectLiveness(resolvedEscEntries[0]!, nowMs);
+  assert.equal(clearedEsc.state, "healthy");
+  assert.equal(clearedEsc.heartbeatLabel, "活跃 5s 前");
 });

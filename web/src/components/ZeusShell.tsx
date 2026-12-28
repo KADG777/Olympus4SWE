@@ -452,8 +452,7 @@ export function ZeusShell({
 
   const [sidebarPinned, setSidebarPinned] = useState(false);
   const [sidebarHovered, setSidebarHovered] = useState(false);
-  const [liveStageCollapsed, setLiveStageCollapsed] = useState(false);
-  const [liveStageDrawerOpen, setLiveStageDrawerOpen] = useState(false);
+  const [liveStageExpanded, setLiveStageExpanded] = useState(false);
   const [selectedStageProjectKey, setSelectedStageProjectKey] = useState<string | null>(null);
   const suppressHoverRef = useRef(false);
   const hoverCloseTimerRef = useRef<number | null>(null);
@@ -1002,45 +1001,6 @@ export function ZeusShell({
   }, [localTurn, targetThreadId, loadChapters, setTrackedTurn, visibleChapterIds]);
 
   const activeDetail = targetThreadId ? chaptersById[targetThreadId] ?? null : null;
-
-  const liveStageProjects = useMemo(() => {
-    const orderedChapters: ZeusThreadDetailResponse[] = [];
-    if (activeDetail) orderedChapters.push(activeDetail);
-    for (let i = visibleChapterIds.length - 1; i >= 0; i -= 1) {
-      const id = visibleChapterIds[i];
-      if (!id || id === targetThreadId) continue;
-      const detail = chaptersById[id];
-      if (detail) orderedChapters.push(detail);
-    }
-
-    return buildLiveStageProjectEntries({
-      orderedChapters,
-      matchedRunIdsByDelegation: trustFlow.matchedRunIdsByDelegation,
-      projectionsByRunId: trustFlow.projectionsByRunId,
-      fallbackLabel: t("全局任务"),
-    });
-  }, [
-    activeDetail,
-    chaptersById,
-    t,
-    targetThreadId,
-    trustFlow.matchedRunIdsByDelegation,
-    trustFlow.projectionsByRunId,
-    visibleChapterIds,
-  ]);
-
-  const activeLiveStageProject = useMemo(() => {
-    if (liveStageProjects.length === 0) return null;
-    if (selectedStageProjectKey) {
-      const matched = liveStageProjects.find(
-        (entry) => entry.projectKey === selectedStageProjectKey,
-      );
-      if (matched) return matched;
-    }
-    return liveStageProjects[0] ?? null;
-  }, [liveStageProjects, selectedStageProjectKey]);
-
-  const liveStageSelection = activeLiveStageProject?.selection ?? EMPTY_LIVE_STAGE_SELECTION;
 
   const activeTurn: ZeusTurnStatus | null = useMemo(() => {
     const candidates: ZeusTurnStatus[] = [];
@@ -2375,6 +2335,47 @@ export function ZeusShell({
   const dockExpanded =
     dockExpandedOverride !== null ? dockExpandedOverride : currentThreadPendingCount > 0;
   const hasVisibleDock = dockPendingEscalations.length > 0;
+
+  const liveStageProjects = useMemo(() => {
+    const orderedChapters: ZeusThreadDetailResponse[] = [];
+    if (activeDetail) orderedChapters.push(activeDetail);
+    for (let i = visibleChapterIds.length - 1; i >= 0; i -= 1) {
+      const id = visibleChapterIds[i];
+      if (!id || id === targetThreadId) continue;
+      const detail = chaptersById[id];
+      if (detail) orderedChapters.push(detail);
+    }
+
+    return buildLiveStageProjectEntries({
+      orderedChapters,
+      matchedRunIdsByDelegation: trustFlow.matchedRunIdsByDelegation,
+      projectionsByRunId: trustFlow.projectionsByRunId,
+      pendingEscalations: dockPendingEscalations,
+      fallbackLabel: t("全局任务"),
+    });
+  }, [
+    activeDetail,
+    chaptersById,
+    dockPendingEscalations,
+    t,
+    targetThreadId,
+    trustFlow.matchedRunIdsByDelegation,
+    trustFlow.projectionsByRunId,
+    visibleChapterIds,
+  ]);
+
+  const activeLiveStageProject = useMemo(() => {
+    if (liveStageProjects.length === 0) return null;
+    if (selectedStageProjectKey) {
+      const matched = liveStageProjects.find(
+        (entry) => entry.projectKey === selectedStageProjectKey,
+      );
+      if (matched) return matched;
+    }
+    return liveStageProjects[0] ?? null;
+  }, [liveStageProjects, selectedStageProjectKey]);
+
+  const liveStageSelection = activeLiveStageProject?.selection ?? EMPTY_LIVE_STAGE_SELECTION;
 
   // Keep timeline anchored to bottom when Composer Dock toggles/expands while already near bottom.
   useLayoutEffect(() => {
@@ -3720,48 +3721,27 @@ export function ZeusShell({
                 </Button>
 
                 {liveStageSelection.recommendedTab !== null && (
-                  <>
-                    {liveStageCollapsed && (
-                      <Button
-                        type="button"
-                        id="zeus-live-stage-reopen"
-                        data-testid="live-stage-reopen-btn"
-                        variant="outline"
-                        size="compact"
-                        onClick={() => setLiveStageCollapsed(false)}
-                        className="hidden gap-1.5 border-primary/35 bg-primary/[0.06] text-xs font-medium text-foreground hover:bg-primary/10 xl:inline-flex"
-                        title={t("展开左侧实时执行舞台")}
-                      >
-                        <PanelLeft className="size-3.5 text-primary" />
-                        <span>
-                          {liveStageSelection.recommendedTab === "theater"
-                            ? t("展开讨论剧场")
-                            : t("展开执行拓扑")}
-                        </span>
-                      </Button>
-                    )}
-
-                    <Button
-                      type="button"
-                      id="zeus-live-stage-drawer-trigger"
-                      data-testid="live-stage-drawer-trigger"
-                      variant="outline"
-                      size="compact"
-                      onClick={() => setLiveStageDrawerOpen(true)}
-                      className="inline-flex gap-1.5 border-primary/35 bg-primary/[0.06] text-xs font-medium text-foreground hover:bg-primary/10 xl:hidden"
-                      title={t("以抽屉展开实时执行舞台")}
-                    >
-                      <StatusDot
-                        tone={liveStageSelection.isLiveActivity ? "live" : "ok"}
-                        pulse={liveStageSelection.isLiveActivity}
-                      />
-                      <span>
-                        {liveStageSelection.recommendedTab === "theater"
-                          ? t("实时舞台 · 讨论剧场")
-                          : t("实时舞台 · 执行进度")}
-                      </span>
-                    </Button>
-                  </>
+                  <Button
+                    type="button"
+                    id="zeus-live-stage-drawer-trigger"
+                    data-testid="live-stage-drawer-trigger"
+                    variant="outline"
+                    size="compact"
+                    aria-expanded={liveStageExpanded}
+                    onClick={() => setLiveStageExpanded((prev) => !prev)}
+                    className="inline-flex gap-1.5 border-primary/35 bg-primary/[0.06] text-xs font-medium text-foreground hover:bg-primary/10 xl:hidden"
+                    title={t("展开实时执行舞台悬浮窗")}
+                  >
+                    <StatusDot
+                      tone={liveStageSelection.isLiveActivity ? "live" : "ok"}
+                      pulse={liveStageSelection.isLiveActivity}
+                    />
+                    <span>
+                      {liveStageSelection.recommendedTab === "theater"
+                        ? t("实时舞台 · 讨论剧场")
+                        : t("实时舞台 · 执行进度")}
+                    </span>
+                  </Button>
                 )}
               </>
             )}
@@ -3895,17 +3875,16 @@ export function ZeusShell({
             />
           </main>
         ) : (
-          /* ── Continuous Zeus Surface (Single Mounted Main + Stable Composer Host) + Optional Right Project Q&A Rail ── */
-          <div className="flex min-h-0 flex-1 overflow-hidden">
+          /* ── Continuous Zeus Surface (Single Mounted Main + Stable Composer Host) + Floating Left Live Stage ── */
+          <div className="relative flex min-h-0 flex-1 overflow-hidden">
           <ZeusLiveStagePanel
             selection={liveStageSelection}
             projectEntries={liveStageProjects}
             activeProjectKey={activeLiveStageProject?.projectKey ?? null}
             onSelectProjectKey={setSelectedStageProjectKey}
-            desktopCollapsed={liveStageCollapsed}
-            onToggleDesktopCollapsed={() => setLiveStageCollapsed((prev) => !prev)}
-            drawerOpen={liveStageDrawerOpen}
-            onCloseDrawer={() => setLiveStageDrawerOpen(false)}
+            expanded={liveStageExpanded}
+            onToggleExpanded={() => setLiveStageExpanded((prev) => !prev)}
+            onClose={() => setLiveStageExpanded(false)}
             onOpenRun={handleNavigateRun}
           />
           <main
