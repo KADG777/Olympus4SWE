@@ -20,6 +20,7 @@ import {
   deriveVisibleCritiqueEdges,
   ingestTheaterUpdate,
   isProjectionActivelyExecuting,
+  resolveCritiqueTargets,
   resolveProjectEntryTargetRunId,
   restartReplay,
   selectLiveStageTarget,
@@ -128,6 +129,27 @@ test("FIFO non-interrupting rule: B and C arriving while A speaks strictly queue
   assert.equal(visuals.researcher.queuePosition, 1);
   assert.equal(visuals.logician.visual, "queued");
   assert.equal(visuals.logician.queuePosition, 2);
+
+  // When backend omits explicit seat labels, fallback defaults use Olympus Council titles.
+  const fallbackVisuals = deriveSeatVisuals(state, { ...updatedTheater, seats: [] });
+  assert.equal(fallbackVisuals.captain.label, "Captain · 主持收口");
+  assert.equal(fallbackVisuals.researcher.label, "Researcher · 梳理场景");
+  assert.equal(fallbackVisuals.logician.label, "Logician · 核查边界");
+  assert.equal(fallbackVisuals.contrarian.label, "Critic · 反方挑刺");
+
+  // Broadcast ("all") fans out to the 3 non-sender seats; self-loops emit zero edges.
+  assert.deepEqual(resolveCritiqueTargets("contrarian", "all"), [
+    "captain",
+    "researcher",
+    "logician",
+  ]);
+  assert.deepEqual(resolveCritiqueTargets("captain", "all"), [
+    "researcher",
+    "logician",
+    "contrarian",
+  ]);
+  assert.deepEqual(resolveCritiqueTargets("captain", "captain"), []);
+  assert.deepEqual(resolveCritiqueTargets("contrarian", "researcher"), ["researcher"]);
 
   // Finish A -> B becomes sole speaker, C stays queued at #1
   state = tickPlayback(state, state.activeRemainingMs + 50, updatedTheater);
