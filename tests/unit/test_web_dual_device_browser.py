@@ -18,11 +18,18 @@ def _start(folder, port):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)
-            self.send_header("Content-Type", "text/html")
+            if self.path == "/api/session":
+                (folder / "session-read").touch()
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"user":{"name":"wrong-session"}}')
+                return
+            self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(
                 b'<meta name="viewport" content="width=device-width, initial-scale=1">'
+                + '<span id="identity">林小满</span>'.encode()
                 + f"<output>{generation}</output>".encode()
             )
 
@@ -57,6 +64,27 @@ def _final(visit):
 
 def _steps():
     return {**dict.fromkeys(range(1, 12), _observe), 12: _final}
+
+
+def test_notes_adapter_rejects_mismatch_between_ui_and_actual_session(browser):
+    # Import the optional Playwright adapter only when the browser fixture is available.
+    from tests.evals.notes_journey import check_notes
+
+    session_reads = []
+
+    @contextmanager
+    def start(folder, port):
+        with _start(folder, port) as url:
+            yield url
+        session_reads.append((folder / "session-read").exists())
+
+    report = check_notes(browser, start=start)
+    assert session_reads == [True, True]
+    assert report.status == "failed" and report.exit_code == 1
+    assert "wrong-session" not in str(asdict(report))
+    for device in report.devices:
+        assert device.steps[0].status == "failed"
+        assert all(step.status == "unverified" for step in device.steps[1:])
 
 
 def test_dual_device_isolated_profiles_and_persistent_restart(browser):
