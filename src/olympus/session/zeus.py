@@ -15,12 +15,15 @@ import contextlib
 import hashlib
 import inspect
 import json
+import logging
 import re
 import shlex
 import shutil
 import sqlite3
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -126,6 +129,7 @@ from olympus.providers.types import ChatMessage
 from olympus.session.attachments import ZeusAttachmentStore
 from olympus.session.executor import RunExecutionManager
 from olympus.session.hermes import (
+    _ACTIVE_HERMES_DELEGATION_ID,
     HermesConfig,
     HermesDispatchRequest,
     HermesService,
@@ -646,88 +650,256 @@ def _build_handoff_command(
     return f"olympus zeus delegations --refresh {home_flag}"
 
 
-def build_default_project_hermes_bridge(
-    *,
-    provider: LLMProvider,
-    config: ZeusConfig,
-) -> ProjectHermesBridge:
-    """Build the default bridge forwarding Zeus objectives into a project's isolated Hermes."""
+logger = logging.getLogger(__name__)
 
-    def _bridge(
+AsyncBridgeEscalationCallback = Callable[
+    [ProjectRecord, str, ZeusProjectDelegationResult],
+    None,
+]
+
+
+class _AsyncBridgeCoordinator:
+    """Process-wide async Hermes lane & in-flight registry sharded by canonical olympus_home."""
+
+    def __init__(self, home_key: str) -> None:
+        self.home_key = home_key
+        self._lock = threading.Lock()
+        self._project_lanes: dict[str, ThreadPoolExecutor] = {}
+        self._in_flight_by_delegation: dict[str, Future[ZeusProjectDelegationResult]] = {}
+        self._in_flight_futures: set[Future[ZeusProjectDelegationResult]] = set()
+        self._active_runner_ids: set[int] = set()
+
+    def register_runner(self, runner_id: int) -> None:
+        with self._lock:
+            self._active_runner_ids.add(runner_id)
+
+    def submit(
+        self,
+        *,
+        project: ProjectRecord,
+        delegation_id: str | None,
+        fn: Callable[[], ZeusProjectDelegationResult],
+    ) -> Future[ZeusProjectDelegationResult]:
+        with self._lock:
+            lane = self._project_lanes.get(project.project_id)
+            if lane is None:
+                slug_prefix = re.sub(r"[^a-zA-Z0-9_-]+", "-", project.slug)[:20] or "project"
+                lane = ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix=f"zeus-hermes-{slug_prefix}",
+                )
+                self._project_lanes[project.project_id] = lane
+            future = lane.submit(fn)
+            self._in_flight_futures.add(future)
+            if delegation_id:
+                self._in_flight_by_delegation[delegation_id] = future
+
+        def _cleanup(done_future: Future[ZeusProjectDelegationResult]) -> None:
+            lanes_to_shutdown: list[ThreadPoolExecutor] = []
+            with _ASYNC_BRIDGE_COORDINATORS_LOCK, self._lock:
+                self._in_flight_futures.discard(done_future)
+                if (
+                    delegation_id
+                    and self._in_flight_by_delegation.get(delegation_id) is done_future
+                ):
+                    self._in_flight_by_delegation.pop(delegation_id, None)
+                if not self._in_flight_futures and not self._active_runner_ids:
+                    lanes_to_shutdown = list(self._project_lanes.values())
+                    self._project_lanes.clear()
+                    if _ASYNC_BRIDGE_COORDINATORS.get(self.home_key) is self:
+                        _ASYNC_BRIDGE_COORDINATORS.pop(self.home_key, None)
+            for idle_lane in lanes_to_shutdown:
+                idle_lane.shutdown(wait=False)
+
+        future.add_done_callback(_cleanup)
+        return future
+
+    def active_delegation_ids(self) -> list[str]:
+        with self._lock:
+            return sorted(
+                did for did, fut in self._in_flight_by_delegation.items() if not fut.done()
+            )
+
+    def wait_delegation(
+        self,
+        delegation_id: str,
+        *,
+        timeout: float | None = None,
+    ) -> ZeusProjectDelegationResult | None:
+        with self._lock:
+            future = self._in_flight_by_delegation.get(delegation_id)
+        if future is None:
+            return None
+        return future.result(timeout=timeout)
+
+    def wait_all(self, *, timeout: float | None = None) -> None:
+        with self._lock:
+            futures = list(self._in_flight_futures)
+        if not futures:
+            return
+        wait_futures(futures, timeout=timeout)
+
+    def release_runner(self, runner_id: int) -> None:
+        lanes_to_shutdown: list[ThreadPoolExecutor] = []
+        with _ASYNC_BRIDGE_COORDINATORS_LOCK, self._lock:
+            self._active_runner_ids.discard(runner_id)
+            if not self._active_runner_ids and not self._in_flight_futures:
+                lanes_to_shutdown = list(self._project_lanes.values())
+                self._project_lanes.clear()
+                if _ASYNC_BRIDGE_COORDINATORS.get(self.home_key) is self:
+                    _ASYNC_BRIDGE_COORDINATORS.pop(self.home_key, None)
+        for idle_lane in lanes_to_shutdown:
+            idle_lane.shutdown(wait=False)
+
+
+_ASYNC_BRIDGE_COORDINATORS_LOCK = threading.Lock()
+_ASYNC_BRIDGE_COORDINATORS: dict[str, _AsyncBridgeCoordinator] = {}
+
+
+def _acquire_async_bridge_coordinator(
+    olympus_home: Path | None,
+    *,
+    runner_id: int,
+) -> _AsyncBridgeCoordinator:
+    home_key = str(resolve_olympus_home(olympus_home))
+    with _ASYNC_BRIDGE_COORDINATORS_LOCK:
+        coord = _ASYNC_BRIDGE_COORDINATORS.get(home_key)
+        if coord is None:
+            coord = _AsyncBridgeCoordinator(home_key)
+            _ASYNC_BRIDGE_COORDINATORS[home_key] = coord
+        coord.register_runner(runner_id)
+        return coord
+
+
+def _get_async_bridge_coordinator(
+    olympus_home: Path | None,
+) -> _AsyncBridgeCoordinator | None:
+    home_key = str(resolve_olympus_home(olympus_home))
+    with _ASYNC_BRIDGE_COORDINATORS_LOCK:
+        return _ASYNC_BRIDGE_COORDINATORS.get(home_key)
+
+
+class ProjectHermesBridgeRunner:
+    """Callable ProjectHermesBridge with per-project non-blocking async lanes.
+
+    - ``mode="sync"`` or ``config.wait=True`` executes Hermes synchronously in the
+      caller thread (preserving legacy callers and blocking tests).
+    - ``mode="async"`` (with ``config.wait=False``) returns immediately with a
+      ``running`` receipt while a process-shared per-project single-worker lane
+      (sharded by canonical ``olympus_home``) drives Hermes concurrently across
+      different projects and writes final status, escalations, and failures back
+      to ``GlobalStore``.
+    """
+
+    def __init__(
+        self,
+        *,
+        provider: LLMProvider,
+        config: ZeusConfig,
+        store: GlobalStore | None = None,
+        on_escalation: AsyncBridgeEscalationCallback | None = None,
+    ) -> None:
+        self._provider = provider
+        self._config = config
+        self._store = store
+        self._on_escalation = on_escalation
+        self._lock = threading.Lock()
+        self._owned_futures: set[Future[ZeusProjectDelegationResult]] = set()
+        self._closed = False
+        self._coordinator = _acquire_async_bridge_coordinator(
+            config.olympus_home,
+            runner_id=id(self),
+        )
+
+    def _resolve_global_store(self) -> GlobalStore | None:
+        if self._store is not None:
+            return self._store
+        global_db = resolve_olympus_home(self._config.olympus_home) / "global.db"
+        if global_db.is_file():
+            return GlobalStore(global_db)
+        return None
+
+    def _execute_hermes_turn(
+        self,
+        *,
         project: ProjectRecord,
         objective: str,
         constraints: list[str],
-        mode: str,
+        wait: bool,
+        thread_id: str | None = None,
     ) -> ZeusProjectDelegationResult:
         project_root = Path(project.root_path).expanduser().resolve()
         project_state_dir = Path(project.state_dir).expanduser().resolve()
         run_store = RunStore(project_state_dir / "olympus.db")
         global_ctx, project_ctx = resolve_hermes_context_snippets(
             project_root,
-            olympus_home=config.olympus_home,
-            profile_max_chars=config.profile_max_chars,
+            olympus_home=self._config.olympus_home,
+            profile_max_chars=self._config.profile_max_chars,
         )
         lessons_ctx = resolve_hermes_memory_lessons(
             project_root,
             query=objective,
-            olympus_home=config.olympus_home,
+            olympus_home=self._config.olympus_home,
         )
         nyx_skills_dir = resolve_hermes_nyx_skills_dir(
             project_root,
-            olympus_home=config.olympus_home,
+            olympus_home=self._config.olympus_home,
         )
-        wait = bool(config.wait or mode == "sync")
         executor = RunExecutionManager(
             mode="thread" if wait else "subprocess",
             state_dir=project_state_dir,
         )
-        thread = run_store.get_or_create_hermes_thread(workspace_root=project_root)
+        if thread_id is None:
+            thread = run_store.get_or_create_hermes_thread(workspace_root=project_root)
+            resolved_thread_id = thread.thread_id
+        else:
+            resolved_thread_id = thread_id
 
         dispatcher = None
-        if not config.record_only:
+        if not self._config.record_only:
             base_session_cfg = SessionConfig(
                 workspace_root=project_root,
                 state_dir=project_state_dir,
                 workspace_mode=project.default_workspace_mode,
-                **_provider_session_overrides(provider),
-                stage_driver=config.stage_driver,
-                worker_driver=config.worker_driver,
-                reviewer_driver=config.reviewer_driver,
-                pi_provider=config.pi_provider,
-                thinking_level=config.thinking_level,
-                execution_drivers=config.execution_drivers,
-                provider_builder=lambda **_kwargs: provider,
+                **_provider_session_overrides(self._provider),
+                stage_driver=self._config.stage_driver,
+                worker_driver=self._config.worker_driver,
+                reviewer_driver=self._config.reviewer_driver,
+                pi_provider=self._config.pi_provider,
+                thinking_level=self._config.thinking_level,
+                execution_drivers=self._config.execution_drivers,
+                provider_builder=lambda **_kwargs: self._provider,
             )
             dispatcher = executor.as_dispatcher(
                 base_config=base_session_cfg,
-                hermes_thread_id=thread.thread_id,
+                hermes_thread_id=resolved_thread_id,
                 wait=wait,
             )
 
         hermes = HermesService(
             store=run_store,
-            provider=provider,
+            provider=self._provider,
             config=HermesConfig(
                 workspace_root=project_root,
                 max_steps=DEFAULT_SAFETY_MAX_STEPS,
                 default_workspace_mode=project.default_workspace_mode,
-                stage_driver=config.stage_driver,
-                worker_driver=config.worker_driver,
-                reviewer_driver=config.reviewer_driver,
-                pi_provider=config.pi_provider,
-                thinking_level=config.thinking_level,
-                fallback_driver=config.fallback_driver,
-                fallback_model=config.fallback_model,
-                execution_drivers=config.execution_drivers,
+                stage_driver=self._config.stage_driver,
+                worker_driver=self._config.worker_driver,
+                reviewer_driver=self._config.reviewer_driver,
+                pi_provider=self._config.pi_provider,
+                thinking_level=self._config.thinking_level,
+                fallback_driver=self._config.fallback_driver,
+                fallback_model=self._config.fallback_model,
+                execution_drivers=self._config.execution_drivers,
                 global_context_snippet=global_ctx,
                 project_context_snippet=project_ctx,
                 memory_lessons_snippet=lessons_ctx,
                 caller_mode="zeus_supervised",
-                enable_worker_orchestration=not config.record_only,
+                enable_worker_orchestration=not self._config.record_only,
                 state_dir=project_state_dir,
                 nyx_skills_dir=nyx_skills_dir,
                 project_slug=project.slug,
-                olympus_home=config.olympus_home,
+                olympus_home=self._config.olympus_home,
             ),
             run_dispatcher=dispatcher,
             execution_tracker=executor,
@@ -735,7 +907,7 @@ def build_default_project_hermes_bridge(
         try:
             turn, _ = hermes.send_message(
                 objective,
-                thread_id=thread.thread_id,
+                thread_id=resolved_thread_id,
                 constraints=constraints,
             )
         finally:
@@ -748,7 +920,7 @@ def build_default_project_hermes_bridge(
             run_store,
             turn,
             caller_mode="zeus_supervised",
-            provider=provider,
+            provider=self._provider,
         )
         needs_human = escalation_draft is not None
         status: DelegationStatus
@@ -777,7 +949,7 @@ def build_default_project_hermes_bridge(
             "stop_reason": turn.stop_reason,
         }
         if dispatched_ids:
-            if config.record_only:
+            if self._config.record_only:
                 status = "dispatched"
             else:
                 raw_statuses = [run.status for run in turn.dispatched_runs]
@@ -812,7 +984,241 @@ def build_default_project_hermes_bridge(
             ground_truth=ground_truth,
         )
 
-    return _bridge
+    def _persist_async_result(
+        self,
+        *,
+        target_store: GlobalStore | None,
+        project: ProjectRecord,
+        delegation_id: str | None,
+        result: ZeusProjectDelegationResult,
+    ) -> None:
+        if not delegation_id or target_store is None or target_store.read_only:
+            return
+        summary = (result.summary or result.assistant_reply or "").strip()[:400]
+        try:
+            existing = target_store.find_delegation(delegation_id)
+            discovered_orch: list[str] = []
+            if result.hermes_thread_id:
+                proj_db = Path(project.state_dir).expanduser().resolve() / "olympus.db"
+                discovered_orch = discover_hermes_orchestrator_run_ids_readonly(
+                    proj_db,
+                    result.hermes_thread_id,
+                    since_iso=existing.created_at.isoformat() if existing is not None else None,
+                )
+            merged_run_ids = list(
+                dict.fromkeys(
+                    [
+                        *(existing.dispatched_run_ids if existing is not None else ()),
+                        *discovered_orch,
+                        *result.dispatched_run_ids,
+                    ]
+                )
+            )
+            target_store.update_delegation(
+                delegation_id,
+                status=result.status,
+                target_hermes_thread_id=result.hermes_thread_id,
+                dispatched_run_ids=merged_run_ids if merged_run_ids else None,
+                summary=summary,
+            )
+        except Exception as exc:  # noqa: BLE001 - never silently drop persistence failure
+            logger.exception(
+                "Failed to persist async Hermes completion for delegation %s (%s): %s",
+                delegation_id,
+                project.slug,
+                exc,
+            )
+            return
+
+        if (
+            self._on_escalation is not None
+            and (
+                result.escalation is not None
+                or result.needs_human
+                or result.status == "awaiting_human"
+            )
+        ):
+            try:
+                self._on_escalation(project, delegation_id, result)
+            except Exception as exc:  # noqa: BLE001 - surface escalation writeback error
+                logger.exception(
+                    "Failed to materialize async escalation for delegation %s (%s): %s",
+                    delegation_id,
+                    project.slug,
+                    exc,
+                )
+
+    def _persist_async_failure(
+        self,
+        *,
+        target_store: GlobalStore | None,
+        delegation_id: str | None,
+        thread_id: str,
+        project_slug: str,
+        exc: BaseException,
+    ) -> None:
+        if not delegation_id or target_store is None or target_store.read_only:
+            return
+        try:
+            target_store.update_delegation(
+                delegation_id,
+                status="failed",
+                target_hermes_thread_id=thread_id,
+                summary=f"Project Hermes bridge failed for '{project_slug}': {exc}"[:400],
+            )
+        except Exception as persist_exc:  # noqa: BLE001 - log writeback failure
+            logger.exception(
+                "Failed to persist async Hermes failure for delegation %s (%s): %s",
+                delegation_id,
+                project_slug,
+                persist_exc,
+            )
+
+    def __call__(
+        self,
+        project: ProjectRecord,
+        objective: str,
+        constraints: list[str],
+        mode: str,
+    ) -> ZeusProjectDelegationResult:
+        wait = bool(self._config.wait or mode == "sync")
+        if wait:
+            return self._execute_hermes_turn(
+                project=project,
+                objective=objective,
+                constraints=constraints,
+                wait=True,
+            )
+
+        project_root = Path(project.root_path).expanduser().resolve()
+        project_state_dir = Path(project.state_dir).expanduser().resolve()
+        run_store = RunStore(project_state_dir / "olympus.db")
+        thread = run_store.get_or_create_hermes_thread(workspace_root=project_root)
+        delegation_id = _ACTIVE_HERMES_DELEGATION_ID.get()
+        target_store = self._resolve_global_store()
+        dispatch_summary = (
+            f"Dispatched asynchronously to {project.slug} Hermes ({thread.thread_id})."
+        )
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("ProjectHermesBridgeRunner has been shut down.")
+
+        # Persist running state BEFORE launching the background task so a fast
+        # worker completion can never be overwritten back to "running".
+        if delegation_id and target_store is not None and not target_store.read_only:
+            target_store.update_delegation(
+                delegation_id,
+                status="running",
+                target_hermes_thread_id=thread.thread_id,
+                summary=dispatch_summary,
+            )
+
+        captured_constraints = list(constraints)
+
+        def _run_async_turn() -> ZeusProjectDelegationResult:
+            with active_delegation_scope(delegation_id):
+                try:
+                    result = self._execute_hermes_turn(
+                        project=project,
+                        objective=objective,
+                        constraints=captured_constraints,
+                        wait=False,
+                        thread_id=thread.thread_id,
+                    )
+                except Exception as exc:  # noqa: BLE001 - log and persist failure truthfully
+                    logger.exception(
+                        "Async Hermes bridge failed for project '%s' (delegation=%s): %s",
+                        project.slug,
+                        delegation_id,
+                        exc,
+                    )
+                    self._persist_async_failure(
+                        target_store=target_store,
+                        delegation_id=delegation_id,
+                        thread_id=thread.thread_id,
+                        project_slug=project.slug,
+                        exc=exc,
+                    )
+                    raise
+                self._persist_async_result(
+                    target_store=target_store,
+                    project=project,
+                    delegation_id=delegation_id,
+                    result=result,
+                )
+                return result
+
+        future = self._coordinator.submit(
+            project=project,
+            delegation_id=delegation_id,
+            fn=_run_async_turn,
+        )
+        with self._lock:
+            self._owned_futures.add(future)
+
+        def _cleanup_owned(done_future: Future[ZeusProjectDelegationResult]) -> None:
+            with self._lock:
+                self._owned_futures.discard(done_future)
+
+        future.add_done_callback(_cleanup_owned)
+        return ZeusProjectDelegationResult(
+            hermes_thread_id=thread.thread_id,
+            dispatched_run_ids=[],
+            status="running",
+            summary=dispatch_summary,
+            assistant_reply="",
+            needs_human=False,
+            escalation=None,
+            ground_truth={
+                "async_dispatched": True,
+                "delegation_id": delegation_id,
+                "project_slug": project.slug,
+                "hermes_thread_id": thread.thread_id,
+            },
+        )
+
+    def active_delegation_ids(self) -> list[str]:
+        return self._coordinator.active_delegation_ids()
+
+    def wait_delegation(
+        self,
+        delegation_id: str,
+        *,
+        timeout: float | None = None,
+    ) -> ZeusProjectDelegationResult | None:
+        return self._coordinator.wait_delegation(delegation_id, timeout=timeout)
+
+    def wait_all(self, *, timeout: float | None = None) -> None:
+        self._coordinator.wait_all(timeout=timeout)
+
+    def shutdown(self, *, wait: bool = False) -> None:
+        with self._lock:
+            self._closed = True
+            owned = list(self._owned_futures)
+        if owned:
+            if wait:
+                wait_futures(owned)
+            else:
+                for fut in owned:
+                    fut.cancel()
+        self._coordinator.release_runner(id(self))
+
+
+def build_default_project_hermes_bridge(
+    *,
+    provider: LLMProvider,
+    config: ZeusConfig,
+    store: GlobalStore | None = None,
+    on_escalation: AsyncBridgeEscalationCallback | None = None,
+) -> ProjectHermesBridgeRunner:
+    """Build the default bridge forwarding Zeus objectives into a project's isolated Hermes."""
+    return ProjectHermesBridgeRunner(
+        provider=provider,
+        config=config,
+        store=store,
+        on_escalation=on_escalation,
+    )
 
 
 def _load_run_deliberation_summary(
@@ -2071,6 +2477,7 @@ class ZeusToolkit:
         self.delegations: list[DelegationRecord] = []
         self.tool_trace: list[dict[str, Any]] = []
         self._awaiting_user_by_project: dict[str, str] = {}
+        self._state_lock = threading.RLock()
         self._specs = self._build_specs()
 
     def _build_specs(self) -> dict[str, ToolSpec]:
@@ -2650,14 +3057,15 @@ class ZeusToolkit:
         ok: bool,
         summary: str,
     ) -> None:
-        self.tool_trace.append(
-            {
-                "tool": name,
-                "arguments": dict(arguments),
-                "ok": ok,
-                "summary": summary,
-            }
-        )
+        with self._state_lock:
+            self.tool_trace.append(
+                {
+                    "tool": name,
+                    "arguments": dict(arguments),
+                    "ok": ok,
+                    "summary": summary,
+                }
+            )
 
     def _exec_list_projects(self, args: dict[str, Any]) -> dict[str, Any]:
         include_archived = bool(args.get("include_archived", False))
@@ -2809,7 +3217,8 @@ class ZeusToolkit:
                 ),
             }
 
-        pending_esc_id = self._awaiting_user_by_project.get(project.project_id)
+        with self._state_lock:
+            pending_esc_id = self._awaiting_user_by_project.get(project.project_id)
         if pending_esc_id is not None:
             pending_pkt = self._service.store.find_escalation(pending_esc_id)
             if pending_pkt is not None and pending_pkt.status == "awaiting_user":
@@ -2876,7 +3285,8 @@ class ZeusToolkit:
                 status="failed",
                 summary=f"Bridge error: {exc}",
             )
-            self.delegations.append(failed)
+            with self._state_lock:
+                self.delegations.append(failed)
             return {
                 "ok": False,
                 "error": f"Project Hermes bridge failed for '{project.slug}': {exc}",
@@ -2884,14 +3294,28 @@ class ZeusToolkit:
             }
 
         summary = (bridge_res.summary or bridge_res.assistant_reply or "").strip()[:400]
-        updated = self._service.store.update_delegation(
-            delegation.delegation_id,
-            status=bridge_res.status,
-            target_hermes_thread_id=bridge_res.hermes_thread_id,
-            dispatched_run_ids=bridge_res.dispatched_run_ids,
-            summary=summary,
-        )
-        self.delegations.append(updated)
+        if bool(bridge_res.ground_truth.get("async_dispatched")):
+            current = self._service.store.find_delegation(delegation.delegation_id)
+            if current is None or current.status == "dispatched":
+                updated = self._service.store.update_delegation(
+                    delegation.delegation_id,
+                    status=bridge_res.status,
+                    target_hermes_thread_id=bridge_res.hermes_thread_id,
+                    dispatched_run_ids=bridge_res.dispatched_run_ids,
+                    summary=summary,
+                )
+            else:
+                updated = current
+        else:
+            updated = self._service.store.update_delegation(
+                delegation.delegation_id,
+                status=bridge_res.status,
+                target_hermes_thread_id=bridge_res.hermes_thread_id,
+                dispatched_run_ids=bridge_res.dispatched_run_ids,
+                summary=summary,
+            )
+        with self._state_lock:
+            self.delegations.append(updated)
 
         escalation_packet: EscalationPacket | None = None
         if (
@@ -2950,9 +3374,10 @@ class ZeusToolkit:
                     "resolve_escalation(action='bounce_hermes')."
                 )
             elif escalation_packet.status == "awaiting_user":
-                self._awaiting_user_by_project[project.project_id] = (
-                    escalation_packet.escalation_id
-                )
+                with self._state_lock:
+                    self._awaiting_user_by_project[project.project_id] = (
+                        escalation_packet.escalation_id
+                    )
                 result["user_card"] = format_symmetric_user_card(escalation_packet)
                 result["user_notice"] = format_user_escalation_notice(escalation_packet)
                 result["next_action"] = (
@@ -3888,7 +4313,12 @@ class ZeusService:
         self.embedding_provider = embedding_provider
         self.project_bridge: ProjectHermesBridge = (
             project_bridge
-            or build_default_project_hermes_bridge(provider=self.provider, config=self.config)
+            or build_default_project_hermes_bridge(
+                provider=self.provider,
+                config=self.config,
+                store=self.store,
+                on_escalation=self._handle_async_bridge_escalation,
+            )
         )
         self.escalation_resume_bridge: EscalationResumeBridge = (
             escalation_resume_bridge
@@ -3902,6 +4332,75 @@ class ZeusService:
     @property
     def store(self) -> GlobalStore:
         return self.provisioner.store
+
+    def _handle_async_bridge_escalation(
+        self,
+        project: ProjectRecord,
+        delegation_id: str,
+        bridge_res: ZeusProjectDelegationResult,
+    ) -> None:
+        """Materialize an escalation produced asynchronously by a project Hermes lane."""
+        delegation = self.store.find_delegation(delegation_id)
+        if delegation is None:
+            return
+        raw_draft = (
+            dict(bridge_res.escalation) if isinstance(bridge_res.escalation, Mapping) else {}
+        )
+        summary = (bridge_res.summary or bridge_res.assistant_reply or "").strip()[:400]
+        if not raw_draft.get("question_summary"):
+            raw_draft["question_summary"] = (
+                bridge_res.assistant_reply.strip()
+                or summary
+                or f"Project '{project.slug}' ({delegation.delegation_id}) requires ruling."
+            )
+        raw_draft.setdefault("hermes_thread_id", bridge_res.hermes_thread_id)
+        if not raw_draft.get("run_id") and bridge_res.dispatched_run_ids:
+            raw_draft["run_id"] = bridge_res.dispatched_run_ids[0]
+        existing_tracked = [
+            esc
+            for esc in self.store.list_escalations(delegation_id=delegation_id)
+            if esc.status != "superseded"
+        ]
+        draft_run_id = str(raw_draft.get("run_id") or "").strip() or None
+        draft_artifact_hash = str(raw_draft.get("artifact_hash") or "").strip()
+        draft_question = str(raw_draft.get("question_summary") or "").strip()
+        if draft_run_id is not None:
+            if any(
+                esc.run_id == draft_run_id
+                and str(esc.artifact_hash or "").strip() == draft_artifact_hash
+                for esc in existing_tracked
+            ):
+                return
+        elif any(
+            esc.status in ("open", "awaiting_user")
+            and esc.question_summary.strip() == draft_question
+            for esc in existing_tracked
+        ):
+            return
+        next_round = max((esc.round_index for esc in existing_tracked), default=-1) + 1
+        self._materialize_escalation_packet(
+            delegation=delegation,
+            zeus_thread_id=delegation.zeus_thread_id,
+            draft=raw_draft,
+            round_index=next_round,
+        )
+
+    def active_async_delegation_ids(self) -> list[str]:
+        """Return delegation IDs currently executing on async project Hermes lanes."""
+        active: set[str] = set()
+        getter = getattr(self.project_bridge, "active_delegation_ids", None)
+        if callable(getter):
+            active.update(getter())
+        coord = _get_async_bridge_coordinator(self.olympus_home)
+        if coord is not None:
+            active.update(coord.active_delegation_ids())
+        return sorted(active)
+
+    def close(self, *, wait: bool = False) -> None:
+        """Cleanly shut down background project Hermes execution lanes if owned."""
+        shutdown_fn = getattr(self.project_bridge, "shutdown", None)
+        if callable(shutdown_fn):
+            shutdown_fn(wait=wait)
 
     def get_or_create_thread(self, thread_id: str | None = None) -> ZeusThread:
         return self.store.get_or_create_zeus_thread(thread_id=thread_id)
@@ -6186,7 +6685,11 @@ class ZeusService:
                     effective_statuses,
                     fallback=delegation.status,
                 )
-                if delegation.status in {"completed", "failed", "cancelled"} and (
+                if new_status == "completed" and (
+                    delegation.delegation_id in self.active_async_delegation_ids()
+                ):
+                    new_status = "running"
+                elif delegation.status in {"completed", "failed", "cancelled"} and (
                     new_status == "running"
                 ):
                     new_status = delegation.status
@@ -6687,6 +7190,7 @@ __all__ = [
     "ZeusConfig",
     "ZeusEscalationResumeResult",
     "ZeusHandoffResult",
+    "ProjectHermesBridgeRunner",
     "ZeusProjectDelegationResult",
     "ZeusScratchResult",
     "ZeusService",
