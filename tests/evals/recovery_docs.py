@@ -29,6 +29,10 @@ def _relative(value: str) -> str:
     if (
         not path.name or path.is_absolute() or ".." in path.parts
         or not re.fullmatch(r"[\w./-]+", value)
+        or any(
+            part.split(".")[0].lower() in {"todo", "tbd"} or part == "..."
+            for part in path.parts
+        )
         or path.as_posix().startswith("-")
     ):
         raise ValueError("expected a relative literal path")
@@ -36,6 +40,8 @@ def _relative(value: str) -> str:
 
 
 def _read(root: Path, document: str) -> str:
+    if root.is_symlink() or root.is_junction() or not root.is_dir():
+        raise ValueError("invalid workspace")
     path = root
     for part in PurePosixPath(_relative(document)).parts:
         path /= part
@@ -77,8 +83,9 @@ def _commands(text: str) -> Iterator[tuple[str, str]]:
                 readonly = words[1:2] == ["-readonly"]
                 if readonly:
                     words.pop(1)
-                if len(words) == 3 and not (readonly and words[2].startswith(".restore")):
-                    yield words[1], words[2].strip()
+                if len(words) != 3 or (readonly and words[2].lstrip().startswith(".restore")):
+                    continue
+                yield words[1], words[2].strip()
         elif shell and line.startswith("sqlite3 "):
             lines.append(line)
 
@@ -100,6 +107,7 @@ def check_recovery_docs(
 
     archives: set[str] = set()
     copies: set[str] = set()
+    verified: set[str] = set()
     seen = False
     for target, statement in _commands(text):
         seen = True
@@ -107,7 +115,7 @@ def check_recovery_docs(
             target = _relative(target)
             if re.fullmatch(r"PRAGMA\s+integrity_check\s*;?", statement, re.I):
                 if target in copies:
-                    return result("passed", "SQLite instructions match. Static check only.")
+                    verified.add(target)
                 continue
             words = shlex.split(statement)
             if len(words) != 2 or words[0] not in (".backup", ".restore"):
@@ -116,13 +124,25 @@ def check_recovery_docs(
         except ValueError:
             continue
         if words[0] == ".backup":
-            if target == source and archive != source:
+            if archive == source:
+                return result("failed", "Backup must not overwrite the source.")
+            copies.discard(archive)
+            verified.discard(archive)
+            if target == source:
                 archives.add(archive)
-        elif archive in archives:
+            else:
+                archives.discard(archive)
+        else:
             if target == source or target in archives:
                 return result("failed", "Restore must not overwrite the source or its backup.")
-            copies.add(target)
+            verified.discard(target)
+            if archive in archives:
+                copies.add(target)
+            else:
+                copies.discard(target)
 
+    if verified:
+        return result("passed", "SQLite instructions match. Static check only.")
     if not seen and re.search(r"备份|恢复|backup|restore", text, re.I):
         return result("unverified", "Recovery text needs manual review. " + _HINT)
     if not archives:

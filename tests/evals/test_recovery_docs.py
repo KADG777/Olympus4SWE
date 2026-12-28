@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -45,6 +47,10 @@ def test_documented_example_matches_only_the_reviewers_database(tmp_path: Path) 
     (_fence(_BACKUP, _RESTORE, _VERIFY.replace("integrity_check", "foreign_keys")), "failed"),
     (_fence(_BACKUP, _RESTORE, _VERIFY).replace("snap.db", "../snap.db"), "failed"),
     (_fence(_BACKUP, _RESTORE, _VERIFY).replace("copy.db", "$TARGET"), "failed"),
+    (_fence(_BACKUP, _RESTORE, _VERIFY).replace("snap.db", "TODO.db"), "failed"),
+    (_fence(_BACKUP, _RESTORE, _VERIFY, _RESTORE.replace("copy.db", _SOURCE)), "failed"),
+    (_fence(_BACKUP, _RESTORE, _VERIFY, _RESTORE.replace("snap.db", "else.db")), "failed"),
+    (_fence(_BACKUP, _BACKUP.replace(_SOURCE, "else.db"), _RESTORE, _VERIFY), "failed"),
     ("<!--\n" + _fence(_BACKUP, _RESTORE, _VERIFY) + "\n-->", "failed"),
     (_fence(_BACKUP, _RESTORE, _VERIFY).replace("sh\n", "python\n"), "unverified"),
 ])
@@ -71,6 +77,34 @@ def test_unreadable_and_out_of_scope_evidence(tmp_path: Path) -> None:
     assert status() == "unverified"
     (tmp_path / "docs").symlink_to(_EXAMPLE.parent, target_is_directory=True)
     assert status("docs/sqlite-recovery.md") == "unverified"
+
+
+def test_documented_sequence_restores_an_independent_sqlite_copy(tmp_path: Path) -> None:
+    """Replay the fixed example with trusted SQLite APIs, never a Markdown shell."""
+    template = _EXAMPLE.read_text(encoding="utf-8")
+    (tmp_path / "README.md").write_text(template, encoding="utf-8")
+    source = tmp_path / _SOURCE
+    source.parent.mkdir()
+    folder = tmp_path / "recovery-demo"
+    folder.mkdir()
+    backup = folder / "snapshot.sqlite"
+    restored = folder / "restored.sqlite"
+    assert check_recovery_docs(tmp_path, database=_SOURCE)["status"] == "passed"
+    assert backup.relative_to(tmp_path).as_posix() in template
+    assert restored.relative_to(tmp_path).as_posix() in template
+    with closing(sqlite3.connect(source)) as db:
+        db.execute("CREATE TABLE drafts (title TEXT)")
+        db.execute("INSERT INTO drafts VALUES ('before')")
+        db.commit()
+        with closing(sqlite3.connect(backup)) as snapshot:
+            db.backup(snapshot)
+            db.execute("UPDATE drafts SET title='after'")
+            db.commit()
+            with closing(sqlite3.connect(restored)) as copy:
+                snapshot.backup(copy)
+                assert copy.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+                assert copy.execute("SELECT title FROM drafts").fetchall() == [("before",)]
+        assert db.execute("SELECT title FROM drafts").fetchall() == [("after",)]
 
 
 def test_launch_card_runs_outside_product_and_does_not_execute_markdown(tmp_path: Path) -> None:
