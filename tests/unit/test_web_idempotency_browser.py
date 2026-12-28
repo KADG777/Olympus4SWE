@@ -33,7 +33,7 @@ async function save() {
         output.textContent = reply.ok ? 'Saved' : 'Rejected';
     } catch {
         output.textContent = 'Retry';
-        if (mode === 'automatic' && !retried) {
+        if (['automatic', 'rejected_auto'].includes(mode) && !retried) {
             retried = true;
             await save();
         }
@@ -80,7 +80,7 @@ def product(endpoint, mode):
             else:
                 text = payload.decode()
             posts.append(text)
-            if mode == "rejected" or (mode == "retry_error" and len(posts) == 2):
+            if mode.startswith("rejected") or (mode == "retry_error" and len(posts) == 2):
                 return self.reply(503)
             if not rows or mode == "duplicate":
                 rows.append([str(len(rows) + 1), text])
@@ -112,6 +112,7 @@ def product(endpoint, mode):
     ("/api/notes", "upload", "passed"),
     ("/api/drafts", "dirty", "unverified"),
     ("/api/drafts", "rejected", "unverified"),
+    ("/api/notes", "rejected_auto", "unverified"),
     ("/api/drafts", "unreadable", "unverified"),
     ("/api/notes", "final_unreadable", "unverified"),
     ("/api/notes", "missing", "unverified"),
@@ -148,9 +149,9 @@ def test_retry(browser, product, endpoint, mode, status):
     page.route(url + endpoint, observe)
     result = check_retry(
         page, endpoint=endpoint, submit=button.click,
-        retry=None if mode == "automatic" else retry,
+        retry=None if mode in {"automatic", "rejected_auto"} else retry,
         confirm=lambda: expect(output).to_have_text("Saved", timeout=2000),
-        read=read, expected="new note", timeout_ms=800 if mode in {"missing", "fake"} else 3000,
+        read=read, expected="new note", timeout_ms=1000 if status == "unverified" else 3000,
     )
     assert result.status == status, result.detail
     assert "private adapter diagnostic" not in result.detail
@@ -165,20 +166,25 @@ def test_retry(browser, product, endpoint, mode, status):
         assert snapshots == ([0, 1] if mode == "retry_error" else [0, 1, 2])
     else:
         assert len(posts) == (0 if mode in {"dirty", "missing"} else 1)
+    if mode.startswith("rejected"):
+        expect(output).to_have_text("Rejected")
+        assert "503" in result.detail
+        assert len(posts) == 1
 
     # The caller's route must survive, even on early exit without an injected POST.
     forwarded.clear()
     response = page.evaluate(
         "async path => (await fetch(path, {method:'POST', body:'cleanup'})).status", endpoint
     )
-    assert response == {"rejected": 503, "upload": 400}.get(mode, 201)
+    expected = 503 if mode.startswith("rejected") else 201
+    assert response == (400 if mode == "upload" else expected)
     assert forwarded == ["POST"]
 
 
 def test_probe_requires_loopback_and_a_local_path(browser):
     page = browser.new_page()
     page.route("http://127.0.0.1/", lambda route: route.fulfill(body="local test"))
-    for endpoint in ("/api/drafts", "//example.org/api/drafts"):
+    for endpoint in ("/api/drafts", "//example.org/api/drafts", "/api/../notes"):
         if endpoint.startswith("//"):
             page.goto("http://127.0.0.1/")
         result = check_retry(

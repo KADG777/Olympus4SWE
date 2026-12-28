@@ -53,9 +53,10 @@ def check_retry(
     if (
         origin.scheme not in {"http", "https"}
         or origin.hostname not in {"127.0.0.1", "::1", "localhost"}
-        or origin.username is not None
+        or origin.username is not None or origin.password is not None
         or not re.fullmatch(r"/[\w./-]+", endpoint)
-        or endpoint.startswith("//") or timeout_ms <= 0
+        or any(part in {"", ".", ".."} for part in endpoint[1:].split("/"))
+        or timeout_ms <= 0
     ):
         return result("unverified", "Expected a loopback page, local path and positive timeout.")
     url = origin._replace(path=endpoint, query="", fragment="").geturl()
@@ -85,18 +86,19 @@ def check_retry(
         if request["method"] != "POST" or request["url"] != url or len(requests) != 1:
             session.send("Fetch.continueRequest", params)
             return
+        status = event.get("responseStatusCode", 0)
+        if not 200 <= status < 300:
+            problem = f"Initial POST returned HTTP {status}." if status else "No POST reply."
+            session.send("Fetch.continueRequest", params)
+            return
         try:
-            status = event.get("responseStatusCode", 0)
-            if not 200 <= status < 300:
-                problem = f"Initial POST returned HTTP {status}." if status else "No POST reply."
-                return
             problem = "Cannot independently read the first write."
             first = snapshot()
         except Exception:
             # Adapter errors can contain product data. Keep only the step name.
-            first = None
-        finally:
-            session.send("Fetch.failRequest", {**params, "errorReason": "Failed"})
+            session.send("Fetch.continueRequest", params)
+            return
+        session.send("Fetch.failRequest", {**params, "errorReason": "Failed"})
 
     step = "initial readback"
     try:
