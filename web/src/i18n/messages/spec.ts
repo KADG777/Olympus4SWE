@@ -212,9 +212,9 @@ export const EN: Record<string, string> = {
   "Stage 2 分区": "Stage 2 sections",
   "{options} 条路线 · {challenges} 条质疑 · {divergences} 项核心分歧":
     "{options} routes · {challenges} challenges · {divergences} divergences",
-  "✓ 已选定 {id} ({ref})": "✓ Selected {id} ({ref})",
-  "⚠ {count} 项阻断质疑未处置": "⚠ {count} blocking challenges unresolved",
-  "◷ 待选定主路线": "◷ Awaiting route selection",
+  "已选定 {id} ({ref})": "Selected {id} ({ref})",
+  "{count} 项阻断质疑未处置": "{count} blocking challenges unresolved",
+  "待选定主路线": "Awaiting route selection",
   "候选路线对照 ({count})": "Candidate routes ({count})",
   "对抗质疑与分歧 ({ch} / {div})": "Challenges & divergences ({ch} / {div})",
   "R0 代码底座 & 记录": "R0 repo facts & log",
@@ -226,7 +226,7 @@ export const EN: Record<string, string> = {
   "关键接缝": "Key seams",
   "权衡与修订记录（{tradeoffs} 项代价 · {revs} 轮修订）":
     "Tradeoffs & revisions ({tradeoffs} tradeoffs · {revs} revisions)",
-  "✓ 已选为主路线": "✓ Selected primary",
+  "已选为主路线": "Selected primary",
   "选为主路线": "Select as primary",
   "收起": "Collapse",
   "追问/微调": "Ask / tweak",
@@ -293,8 +293,8 @@ export const EN: Record<string, string> = {
   "Stage 1 分区": "Stage 1 sections",
   "产品 / 工程 / QA 冷启动只读评审 · 去重 {count} 项":
     "Product / Engineering / QA cold-start review · {count} duplicates merged",
-  "⚠ {count} 项阻断未处置": "⚠ {count} blocking items unresolved",
-  "✓ Stage 1 无未决阻断项": "✓ No unresolved Stage 1 blockers",
+  "{count} 项阻断未处置": "{count} blocking items unresolved",
+  "Stage 1 无未决阻断项": "No unresolved Stage 1 blockers",
   "Stage 1 · 需求三视角评审已完成（选择题 {choices} · 意见 {notes}）· 点击展开回顾":
     "Stage 1 · Review completed ({choices} choices · {notes} notes) · Expand",
   "待拍板选择题 ({done}/{total})": "Decision choices ({done}/{total})",
@@ -304,7 +304,7 @@ export const EN: Record<string, string> = {
   "待选定 ({count})": "Pending ({count})",
   "已选定 ({count})": "Decided ({count})",
   "一键采用剩余 {count} 题推荐默认": "Apply recommended default to {count} pending",
-  "✓ 已选定：{answer}": "✓ Selected: {answer}",
+  "已选定：{answer}": "Selected: {answer}",
   "点选上方方案或输入自定义选择…": "Pick an option above or enter a custom answer…",
   "更新选择": "Update",
   "确认选择": "Confirm",

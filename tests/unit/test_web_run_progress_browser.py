@@ -181,7 +181,7 @@ def test_all_modal_dialogs_centered_desktop_and_mobile(workbench, browser):
 
         # 2. Workflow library modal (#workflow-library-dialog)
         page.set_viewport_size({"width": 1280, "height": 800})
-        page.get_by_role("button", name="返回 Oracle Board").click()
+        page.get_by_role("button", name="返回 Olympus 工作台").click()
         page.get_by_role("button", name="工作流库", exact=True).click()
         wf_dialog = page.locator("#workflow-library-dialog")
         playwright.expect(wf_dialog).to_be_visible()
@@ -212,7 +212,7 @@ def test_builtin_workflow_previews_follow_declared_routes(workbench, browser):
     page = browser.new_page()
     expect = playwright.expect
     page.goto(f"{url}/?run={run_id}&lang=zh#topology")
-    page.get_by_role("button", name="返回 Oracle Board").click()
+    page.get_by_role("button", name="返回 Olympus 工作台").click()
     page.get_by_role("button", name="工作流库", exact=True).click()
     dialog = page.get_by_role("dialog", name="工作流库", exact=True)
     picker = dialog.get_by_role("combobox", name="预览工作流")
@@ -246,7 +246,7 @@ def test_compare_catalog_workflows_on_mobile(workbench, browser):
     page = browser.new_page(viewport={"width": 375, "height": 852})
     expect = playwright.expect
     page.goto(f"{url}/?run={run_id}&lang=zh#topology")
-    page.get_by_role("button", name="返回 Oracle Board").click()
+    page.get_by_role("button", name="返回 Olympus 工作台").click()
     page.get_by_role("button", name="工作流库", exact=True).click()
     dialog = page.locator("#workflow-library-dialog")
     dialog.get_by_label("预览工作流").select_option("full_sdlc_tdd")
@@ -787,7 +787,7 @@ def test_event_browser_discards_a_pending_read_when_switching_runs(workbench, br
         page.goto(f"{url}/?run={run_id}&lang=en#events")
     panel = page.get_by_role("region", name="Run events")
     panel.get_by_role("searchbox").fill("#9")
-    page.get_by_role("button", name="Back to Oracle Board").click()
+    page.get_by_role("button", name="Back to Olympus Workbench").click()
     page.locator(f".oracle-card[data-run-id='{other}'] .oracle-card-trigger").click()
     page.get_by_role("link", name="Event browser").click()
     expect = playwright.expect
@@ -960,7 +960,7 @@ def test_waterfall_model_usage_hides_prior_run_and_handles_empty_ledger(workbenc
     page.route(f"{url}/api/runs/{run_id}/events?after_seq=0", hold, times=1)
     with page.expect_request(f"{url}/api/runs/{run_id}/events?after_seq=0"):
         panel.locator("summary").click()
-    page.get_by_role("button", name="Back to Oracle Board").click()
+    page.get_by_role("button", name="Back to Olympus Workbench").click()
     page.locator(f".oracle-card[data-run-id='{empty_id}'] .oracle-card-trigger").click()
     page.get_by_role("link", name="Execution waterfall").click()
     expect(panel.get_by_text("No input recorded", exact=True)).to_be_visible()
@@ -2204,7 +2204,7 @@ def test_board_compares_only_selected_runs_and_opens_recorded_evidence(workbench
     expect(page.get_by_role("searchbox", name="Search run events")).to_have_value(f"#{latest}")
     assert f"event={latest}#events" in page.url
 
-    page.get_by_role("button", name="Back to Oracle Board").click()
+    page.get_by_role("button", name="Back to Olympus Workbench").click()
     assert "event=" not in page.url
     board.get_by_role("button", name="Compare runs", exact=True).click()
     delivery = "run-delivery-acceptance"
@@ -2873,7 +2873,8 @@ def test_collaboration_uses_linked_events_and_opens_evidence(export_plan, browse
     expect(panel.get_by_role("slider")).to_have_count(0)
     panel.get_by_role("button", name="协作地图", exact=True).click()
     panel.locator(".coop-person").filter(has_text="Hermes").click()
-    expect(panel.locator('.coop-links [data-lit="true"]')).to_have_count(0)
+    # Pre-plan Hermes activity on AUTH must not link to the revised plan's AUTH task.
+    expect(details.get_by_role("button", name="AUTH", exact=True)).to_have_count(0)
     panel.locator(".coop-person").filter(has_text="Hephaestus").press("Enter")
     expect(details.locator("dd")).to_have_text(["1", "50", "1"])
     expect(details).to_contain_text("read ×1")
@@ -2895,21 +2896,17 @@ def test_collaboration_live_updates_and_opens_artifacts(workbench, browser):
     expect = playwright.expect
     busy = panel.locator('.coop-person[data-busy="true"]').first
     expect(busy).to_be_visible()
-    expect(busy.locator(".olympian-head")).to_have_css("animation-name", "none")
+    expect(busy.locator(".olympian-medallion")).to_have_css("animation-name", "none")
     assert panel.evaluate("el => el.scrollWidth <= el.clientWidth")
-    quiet = panel.locator(".coop-quiet").get_by_role("button", name="Hermes")
-    quiet.click()
-    expect(panel.locator(".coop-detail")).to_contain_text("No participation events")
-    expect(panel.locator(".coop-detail dl")).to_have_count(0)
-    expect(panel.locator('.coop-links [data-lit="true"]')).to_have_count(0)
+    expect(panel.locator(".coop-quiet")).to_have_count(0)
     panel.locator(".coop-work").filter(has_text="T03-R1").click()
     detail = panel.locator(".coop-detail")
     expect(detail.get_by_role("button", name="Task artifacts")).to_be_visible()
+    expect(detail.get_by_role("button", name="Hermes")).to_have_count(0)
     store.append_event(run_id=run_id, stage="orchestrate", actor="hermes",
                        event_type="agent.tool_finished",
                        payload={"tool": "read", "status": "ok", "task_id": "T03-R1"})
     expect(detail.get_by_role("button", name="Hermes")).to_be_visible(timeout=10000)
-    expect(quiet).to_have_count(0)
     detail.get_by_role("button", name="Task artifacts").click()
     expect(page.locator("#dock-title")).to_contain_text("T03-R1")
     expect(page.locator('#dock [data-tab="artifacts"]')).to_have_attribute("aria-selected", "true")
@@ -2942,8 +2939,69 @@ def test_collaboration_gate_and_parallel_activity(export_plan, browser):
     expect(panel.locator('.coop-work[data-tone="live"]')).to_have_count(2)
     actor = panel.locator('.coop-person[data-busy="true"]')
     expect(actor).to_contain_text("Hephaestus")
-    expect(actor.locator(".olympian-head")).to_have_css("animation-name", "coop-nod")
+    expect(actor.locator(".olympian-medallion")).to_have_css("animation-name", "coop-nod")
     expect(panel.locator('.coop-links [data-flow="true"]').first).to_be_attached()
+
+
+def test_collaboration_unifies_legacy_roles_and_merges_workers(export_plan, browser):
+    store, run_id, url, plan = export_plan
+
+    def emit(actor, kind, **payload):
+        return store.append_event(
+            run_id=run_id, stage="orchestrate", actor=actor, event_type=kind, payload=payload,
+        ).event_seq
+
+    emit("zeus", "run.status_changed", status="running")
+    emit("prometheus", "spec.saved", content_hash="spec-h")
+    emit("athena", "plan.saved", content_hash=plan.content_hash)
+    emit("chronos", "run.status_changed", status="running")
+    emit("builder:AUTH", "budget.settled", task_id="AUTH", input_tokens=20, output_tokens=10)
+    emit("builder:EXPORT", "agent.tool_finished", task_id="EXPORT", tool="edit_file", status="ok")
+    emit("builder:NOTES", "agent.tool_finished", task_id="NOTES", tool="read", status="ok")
+    emit("verifier", "review.verdict_recorded", task_id="AUTH", passed=True)
+    emit(
+        "hermes_verifier:round_1",
+        "budget.settled",
+        task_id="AUTH",
+        input_tokens=30,
+        output_tokens=15,
+    )
+    emit("momus", "review.verdict_recorded", task_id="EXPORT", passed=True)
+
+    page = browser.new_page(viewport={"width": 1440, "height": 960})
+    page.goto(f"{url}/?run={run_id}&lang=zh#collaboration")
+    panel = page.get_by_role("region", name="智能体协作地图")
+    expect = playwright.expect
+
+    # Zero unrecorded-participant chip bar and zero legacy god cards.
+    expect(panel.locator(".coop-quiet")).to_have_count(0)
+    people = panel.locator(".coop-person")
+    expect(people).to_have_count(5)
+    role_titles = people.locator("strong").all_inner_texts()
+    assert set(role_titles) == {"Zeus", "Council", "Hermes", "Hephaestus", "Argus"}
+    for legacy in ("Prometheus", "Athena", "Chronos", "Momus", "builder:AUTH", "verifier"):
+        assert legacy not in role_titles
+
+    # Unified B1 mineral-ink medallion images (zero cartoon SVG faces).
+    expect(panel.locator(".coop-person svg")).to_have_count(0)
+    imgs = panel.locator(".coop-person img.olympian-medallion")
+    expect(imgs).to_have_count(5)
+    assert imgs.evaluate_all("els => els.every(img => img.complete && img.naturalWidth > 0)")
+
+    # Clicking Hephaestus exposes all merged builder sub-workers in the audit detail panel.
+    people.filter(has_text="Hephaestus").click()
+    subactors = panel.locator(".coop-detail .coop-subactors")
+    expect(subactors).to_contain_text("builder:AUTH")
+    expect(subactors).to_contain_text("builder:EXPORT")
+    expect(subactors).to_contain_text("builder:NOTES")
+
+    # Clicking Argus confirms hermes_verifier:round_1 is attributed to Argus (not Hermes).
+    people.filter(has_text="Argus").click()
+    argus_subactors = panel.locator(".coop-detail .coop-subactors")
+    expect(argus_subactors).to_contain_text("hermes_verifier:round_1")
+    expect(argus_subactors).to_contain_text("verifier")
+    expect(argus_subactors).to_contain_text("momus")
+    page.close()
 
 
 def test_plan_review_explains_export_batches_and_opens_evidence(export_plan, browser):

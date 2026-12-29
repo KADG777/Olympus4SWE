@@ -77,7 +77,7 @@ function Stage2OptionCard({ option, selected, canSelect, disabled, onSelect, onR
         <div className="delib-row-between">
           {canSelect && !option.invalidated ? (
             <button type="button" className={`btn delib-btn-sm${selected ? " btn-primary" : ""}`} disabled={disabled} onClick={onSelect}>
-              {selected ? t("✓ 已选为主路线") : t("选为主路线")}
+              {selected ? t("已选为主路线") : t("选为主路线")}
             </button>
           ) : null}
           <button type="button" className="btn btn-quiet delib-btn-sm" disabled={disabled} onClick={() => setRepairOpen((v) => !v)}>
@@ -168,10 +168,10 @@ export function Stage2DeliberationPanel({ stage2, pausedNode, busy, runAction, w
         </div>
         <div className="stage-pills">
           {decision ? (
-            <Badge variant="ok">{t("✓ 已选定 {id} ({ref})", { id: decision.selected_option_id, ref: decision.decision_id })}</Badge>
+            <Badge variant="ok">{t("已选定 {id} ({ref})", { id: decision.selected_option_id, ref: decision.decision_id })}</Badge>
           ) : (
             <Badge variant={unresolvedIds.length ? "warn" : "live"}>
-              {unresolvedIds.length ? t("⚠ {count} 项阻断质疑未处置", { count: unresolvedIds.length }) : t("◷ 待选定主路线")}
+              {unresolvedIds.length ? t("{count} 项阻断质疑未处置", { count: unresolvedIds.length }) : t("待选定主路线")}
             </Badge>
           )}
         </div>

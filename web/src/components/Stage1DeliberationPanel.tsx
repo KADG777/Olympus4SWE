@@ -105,7 +105,7 @@ function Stage1ChoiceCard({ choice, ambiguity, targetLabel, disabled, onConfirm 
       <div className="delib-row">
         <Badge variant={answered ? "ok" : choice.blocking ? "warn" : "muted"}>{choice.choice_id}</Badge>
         <strong className="delib-subhead">{choice.question}</strong>
-        {answered && ambiguity?.answer ? <Badge variant="ok">{t("✓ 已选定：{answer}", { answer: ambiguity.answer })}</Badge> : null}
+        {answered && ambiguity?.answer ? <Badge variant="ok">{t("已选定：{answer}", { answer: ambiguity.answer })}</Badge> : null}
       </div>
       {choice.why_it_matters ? <p className="card-note">{choice.why_it_matters}</p> : null}
       {opts.length ? (
@@ -349,7 +349,7 @@ export function Stage1DeliberationPanel({ runId, stage1, spec, specApproved = fa
         </div>
         <div className="stage-pills">
           <Badge variant={unresolvedCount ? "warn" : "ok"}>
-            {unresolvedCount ? t("⚠ {count} 项阻断未处置", { count: unresolvedCount }) : t("✓ Stage 1 无未决阻断项")}
+            {unresolvedCount ? t("{count} 项阻断未处置", { count: unresolvedCount }) : t("Stage 1 无未决阻断项")}
           </Badge>
         </div>
       </header>

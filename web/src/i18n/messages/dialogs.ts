@@ -13,12 +13,12 @@
  * list separators, …).
  */
 export const EN: Record<string, string> = {
-  // ── Issue Oracle dialog: chrome ─────────────────────────────────────────
-  "关闭 Issue Oracle 对话框": "Close the Issue Oracle dialog",
-  "声明目标作用域与任务类型后发起受控编排。每个人工关口都会在 Oracle Board 停下等待裁决。":
-    "Declare the target scope and task type to start a controlled orchestration. Every human gate stops on the Oracle Board for a ruling.",
+  // ── New Run dialog: chrome ──────────────────────────────────────────────
+  "关闭新建运行对话框": "Close the new run dialog",
+  "声明目标作用域与任务类型后发起受控编排。每个人工关口都会在 Olympus 工作台停下等待裁决。":
+    "Declare the target scope and task type to start a controlled orchestration. Every human gate stops on the Olympus workbench for a ruling.",
   "取消": "Cancel",
-  "Issue Oracle · 创建并启动": "Issue Oracle · Create and start",
+  "新建运行 · 创建并启动": "New Run · Create and start",
 
   // ── Issue Oracle dialog: scope step ─────────────────────────────────────
   "在既有本地仓库上执行受控变更":
@@ -75,8 +75,8 @@ export const EN: Record<string, string> = {
 
   // ── workspace dialog ───────────────────────────────────────────────────
   "关闭工作区管理": "Close the workspace manager",
-  "注册本地仓库作为项目工作区以筛选 Oracle Board。移除注册仅清理索引条目，绝不会删除磁盘文件或历史编排记录。":
-    "Register local repositories as project workspaces to filter the Oracle Board. Unregistering only drops the index entry — it never deletes files on disk or past orchestration records.",
+  "注册本地仓库作为项目工作区以筛选 Olympus 工作台。移除注册仅清理索引条目，绝不会删除磁盘文件或历史编排记录。":
+    "Register local repositories as project workspaces to filter the Olympus workbench. Unregistering only drops the index entry — it never deletes files on disk or past orchestration records.",
   "已注册工作区": "Registered workspaces",
   "尚未注册工作区": "No workspaces registered yet",
   "请填写或选择本地仓库目录路径": "Enter or pick the local repository path",
@@ -226,7 +226,8 @@ export const EN: Record<string, string> = {
   "提交澄清并推进": "Submit clarifications and advance",
 
   // ── stage header ───────────────────────────────────────────────────────
-  "Ariadne 研发编排控制台": "Ariadne engineering console",
+  "Olympus 执行工作台": "Olympus execution workbench",
+  "Ariadne 研发编排控制台": "Olympus execution workbench",
   "准备就绪": "Ready",
   "视图切换": "View switcher",
   "恢复运行": "Resume run",
@@ -255,8 +256,8 @@ export const ZH: Record<string, string> = {
   'No folders matching "{prefix}"': "没有匹配“{prefix}”的文件夹",
   "No subdirectories in this folder": "此文件夹下没有子目录",
 
-  // ── Issue Oracle dialog ────────────────────────────────────────────────
-  "Issue Oracle": "发起 Oracle",
+  // ── New Run dialog ─────────────────────────────────────────────────────
+  "New Run": "新建运行",
   "Existing repository": "既有本地仓库",
   "New empty directory": "新建空目录",
   "Blueprint only": "仅产出蓝图",

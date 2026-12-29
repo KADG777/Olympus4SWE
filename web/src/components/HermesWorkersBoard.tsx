@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { AlertTriangle, XCircle } from "lucide-react";
 
 import type { HermesWorkerView, RunEvent, RunProjection } from "../api/types";
 import { useI18n } from "../i18n";
@@ -99,18 +100,18 @@ function HermesWorkerCard({
         : t("运行中 · 刚更新 {age}", { age });
     }
     if (worker.status === "completed") {
-      return dur ? t("✓ 已完成 · {elapsed}", { elapsed: dur }) : t("✓ 已完成");
+      return dur ? t("已完成 · {elapsed}", { elapsed: dur }) : t("已完成");
     }
     if (worker.status === "failed") {
-      return dur ? t("✕ 失败 · {elapsed}", { elapsed: dur }) : t("✕ 失败");
+      return dur ? t("失败 · {elapsed}", { elapsed: dur }) : t("失败");
     }
     if (worker.status === "timed_out") {
-      return dur ? t("◷ 超时 · {elapsed}", { elapsed: dur }) : t("◷ 超时");
+      return dur ? t("超时 · {elapsed}", { elapsed: dur }) : t("超时");
     }
     if (worker.status === "cancelled") {
-      return t("— 已取消");
+      return t("已取消");
     }
-    return t("◷ 排队中");
+    return t("排队中");
   })();
 
   const previewText = (() => {
@@ -174,7 +175,7 @@ function HermesWorkerCard({
         ) : null}
         {worker.promoted ? (
           <span className="wf-hermes-chip" data-tone="ok">
-            {t("✓ 已合入")}
+            {t("已合入")}
           </span>
         ) : (worker.changed_files_count ?? 0) > 0 ? (
           <span className="wf-hermes-chip">
@@ -386,12 +387,19 @@ export function HermesWorkersBoard({
           role="alert"
           data-tone={latestInterrupted.status === "cancelled" ? "warn" : "bad"}
         >
-          <strong>
-            {latestInterrupted.status === "cancelled"
-              ? t("⚠ 执行已中断（已取消） · {role}", { role: latestInterrupted.role })
-              : latestInterrupted.status === "timed_out"
-                ? t("✕ 执行已中断（超时） · {role}", { role: latestInterrupted.role })
-                : t("✕ 执行已中断（失败） · {role}", { role: latestInterrupted.role })}
+          <strong className="inline-flex items-center gap-1.5">
+            {latestInterrupted.status === "cancelled" ? (
+              <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+            ) : (
+              <XCircle className="size-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span>
+              {latestInterrupted.status === "cancelled"
+                ? t("执行已中断（已取消） · {role}", { role: latestInterrupted.role })
+                : latestInterrupted.status === "timed_out"
+                  ? t("执行已中断（超时） · {role}", { role: latestInterrupted.role })
+                  : t("执行已中断（失败） · {role}", { role: latestInterrupted.role })}
+            </span>
           </strong>
           <span>
             {latestInterrupted.stop_reason || t("后台无活跃 Worker，请展开对应卡片查看详情或重新派发。")}
