@@ -49,6 +49,7 @@ from olympus.core.contracts import (
 from olympus.core.global_context import GlobalContextError, GlobalContextStore
 from olympus.core.global_store import GlobalStore, GlobalStoreError, resolve_olympus_home
 from olympus.core.host_exec_policy import redact_secrets
+from olympus.core.locale import build_assistant_locale_hint, normalize_locale
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.core.verification_contracts import FastCheckSpec
 from olympus.graph.loader import (
@@ -1268,8 +1269,10 @@ class HermesToolkit:
         include_deprecated_workflows: bool | None = None,
         include_legacy_workflows: bool | None = None,
         explicit_opt_in_workflows: Collection[str] = (),
+        locale: str | None = None,
     ) -> None:
         self.store = store
+        self.locale = normalize_locale(locale)
         self.catalog = dict(catalog)
         self.run_dispatcher = run_dispatcher
         self.workspace_root = workspace_root.resolve() if workspace_root is not None else None
@@ -3217,23 +3220,30 @@ class HermesToolkit:
         if orchestrator is None or self.thread_id is None:
             return "Error: Worker orchestrator is not enabled for run_independent_verification."
         try:
-            result = orchestrator.run_independent_verification(
-                self.thread_id,
-                worker_id=(
+            verify_kwargs: dict[str, Any] = {
+                "worker_id": (
                     str(arguments["worker_id"]).strip()
                     if arguments.get("worker_id")
                     else None
                 ),
-                risk_tier=arguments.get("risk_tier"),
-                focus_domains=arguments.get("focus_domains") or (),
-                acceptance_spec_hash=(
+                "risk_tier": arguments.get("risk_tier"),
+                "focus_domains": arguments.get("focus_domains") or (),
+                "acceptance_spec_hash": (
                     str(arguments["acceptance_spec_hash"]).strip()
                     if arguments.get("acceptance_spec_hash")
                     else None
                 ),
-                driver=(str(arguments["driver"]).strip() if arguments.get("driver") else None),
-                model=(str(arguments["model"]).strip() if arguments.get("model") else None),
-                timeout_s=int(arguments.get("timeout_s") or 600),
+                "driver": (
+                    str(arguments["driver"]).strip() if arguments.get("driver") else None
+                ),
+                "model": (str(arguments["model"]).strip() if arguments.get("model") else None),
+                "timeout_s": int(arguments.get("timeout_s") or 600),
+            }
+            if self.locale is not None:
+                verify_kwargs["locale"] = self.locale
+            result = orchestrator.run_independent_verification(
+                self.thread_id,
+                **verify_kwargs,
             )
         except (WorkerGuardrailError, ValueError, OSError) as exc:
             err = f"Error: {exc}"
@@ -3631,6 +3641,9 @@ class HermesService:
             }
             if req.hillclimb_config is not None:
                 payload["hillclimb_config"] = dict(req.hillclimb_config)
+            thread_locale = normalize_locale(thread.locale)
+            if thread_locale is not None:
+                payload["locale"] = thread_locale
             self.store.append_event(
                 run_id=run_id,
                 stage="graph",
@@ -3835,6 +3848,7 @@ class HermesService:
         orchestrator_active: bool | None = None,
         include_deprecated: bool | None = None,
         route_hint: Mapping[str, Any] | None = None,
+        locale: str | None = None,
     ) -> list[ChatMessage]:
         effective_orchestrator_active = (
             self._worker_orchestrator is not None
@@ -3987,6 +4001,9 @@ class HermesService:
             ),
             preamble,
         ]
+        locale_hint = build_assistant_locale_hint(locale)
+        if locale_hint is not None:
+            system_parts.append(locale_hint)
         if dispatched_ledger:
             system_parts.append(ledger_header + "\n".join(dispatched_ledger))
         if folded_lines:
@@ -4442,6 +4459,7 @@ class HermesService:
         run_dispatcher: HermesRunDispatcher | None = None,
         on_handle: Callable[[ActiveTurnHandle], None] | None = None,
         cancel_event: threading.Event | None = None,
+        locale: str | None = None,
     ) -> tuple[HermesTurnResult, list[HermesDispatchRequest]]:
         """Process one user turn through Hermes and persist both turns in SQLite.
 
@@ -4461,6 +4479,15 @@ class HermesService:
             thread = existing
         else:
             thread = self.get_or_create_thread()
+
+        explicit_locale = normalize_locale(locale)
+        if explicit_locale is not None:
+            updated_thread = self.store.update_hermes_thread_locale(
+                thread.thread_id, explicit_locale
+            )
+            if updated_thread is not None:
+                thread = updated_thread
+        effective_locale = explicit_locale or normalize_locale(thread.locale)
 
         turn_generation = thread.generation
         prior_history = self.store.list_hermes_messages(thread.thread_id)
@@ -4539,6 +4566,7 @@ class HermesService:
             include_deprecated_workflows=include_deprecated,
             include_legacy_workflows=include_legacy,
             explicit_opt_in_workflows=explicit_opt_in,
+            locale=effective_locale,
         )
         initial_messages = self._build_turn_messages(
             thread=thread,
@@ -4549,6 +4577,7 @@ class HermesService:
             orchestrator_active=orchestrator is not None,
             include_deprecated=include_deprecated,
             route_hint=route_hint,
+            locale=explicit_locale,
         )
         native_driver_info = self._resolve_native_driver()
         if native_driver_info is not None:
@@ -4787,6 +4816,7 @@ class HermesService:
         run_dispatcher: HermesRunDispatcher | None = None,
         grant_key: str | None = None,
         backing_run_id: str | None = None,
+        locale: str | None = None,
     ) -> tuple[Literal["applied", "fenced"], HermesTurnResult | None]:
         """Resume a paused Hermes thread with a Zeus/User ruling after artifact-hash fencing."""
         import hashlib
@@ -4936,12 +4966,14 @@ class HermesService:
             delegation_id if delegation_id is not None else _ACTIVE_HERMES_DELEGATION_ID.get()
         )
         with active_delegation_scope(effective_delegation_id):
-            turn, _ = self.send_message(
-                ruling_prompt,
-                thread_id=thread_id,
-                constraints=constraints,
-                run_dispatcher=run_dispatcher,
-            )
+            ruling_send_kwargs: dict[str, Any] = {
+                "thread_id": thread_id,
+                "constraints": constraints,
+                "run_dispatcher": run_dispatcher,
+            }
+            if locale is not None:
+                ruling_send_kwargs["locale"] = locale
+            turn, _ = self.send_message(ruling_prompt, **ruling_send_kwargs)
         return "applied", turn
 
 
