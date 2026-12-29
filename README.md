@@ -20,6 +20,14 @@
   <img src="docs/assets/v0.6.0/hero-workbench.png" width="100%" alt="Olympus4SWE 多项目软件工程工作台全景" />
 </p>
 
+<p align="center">
+  <a href="https://github.com/kyrie21z/Olympus4SWE/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush"><img src="https://github.com/kyrie21z/Olympus4SWE/actions/workflows/ci.yml/badge.svg?event=push&amp;branch=main" alt="主线 CI" /></a>
+  <a href="https://github.com/kyrie21z/Olympus4SWE/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush"><img src="https://img.shields.io/github/check-runs/kyrie21z/Olympus4SWE/main?nameFilter=check&amp;label=Backend&amp;logo=python&amp;logoColor=white" alt="后端检查" /></a>
+  <a href="https://github.com/kyrie21z/Olympus4SWE/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush"><img src="https://img.shields.io/github/check-runs/kyrie21z/Olympus4SWE/main?nameFilter=frontend&amp;label=Frontend&amp;logo=typescript&amp;logoColor=white" alt="前端检查" /></a>
+  <a href="https://github.com/kyrie21z/Olympus4SWE/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush"><img src="https://img.shields.io/github/check-runs/kyrie21z/Olympus4SWE/main?nameFilter=browser&amp;label=Browser%20tests" alt="浏览器测试" /></a>
+  <a href="https://github.com/kyrie21z/Olympus4SWE/releases/latest"><img src="https://img.shields.io/github/v/release/kyrie21z/Olympus4SWE?label=Version" alt="最新发布版本" /></a>
+</p>
+
 ---
 
 ## 核心亮点
