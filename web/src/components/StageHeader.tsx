@@ -84,7 +84,11 @@ export function StageHeader({ workbench, state, onReplay }: {
   const progress = projection?.progress;
   const paused = effectiveStatus === "paused";
   const hasTasks = Boolean(projection?.dag.nodes.length);
-  const showPause = Boolean(projection && hasTasks && (effectiveStatus === "running" || paused));
+  // A manual pause can precede TaskPlan creation, including at the design gate.
+  const resumeBeforePlan = paused && !hasTasks && projection?.hitl_banner?.actions?.includes("resume");
+  const showPause = projection && projection.run_id === state.runId && (
+    resumeBeforePlan || (hasTasks && (effectiveStatus === "running" || paused))
+  );
   const canReopen = Boolean(projection && effectiveStatus === "completed");
   const hasFailedDeliveryCriteria = (projection?.delivery_acceptance?.counts.failed ?? 0) > 0;
   const headerPipeline = resolveHeaderStagePipeline(projection);
@@ -199,7 +203,7 @@ export function StageHeader({ workbench, state, onReplay }: {
           </button>
           <button
             type="button"
-            className={paused ? "btn btn-quiet" : "btn btn-danger"}
+            className={paused ? "btn btn-primary" : "btn btn-danger"}
             id="btn-toggle-pause"
             hidden={!showPause}
             disabled={workbench.recoveryPending()}

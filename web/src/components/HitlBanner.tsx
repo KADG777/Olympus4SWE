@@ -416,6 +416,8 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
   const budgetHold = gateBanner?.kind === "budget_exhausted";
   const readyToResume = gateBanner?.kind === "ready_to_resume";
   const recovering = workbench.recoveryPending();
+  const pausedReview = projection.status === "paused" && reviews.size > 0 &&
+    gateBanner?.kind === "run_paused" && gateBanner.actions?.includes("resume");
   const logs = projection.dag.nodes.find(task => task.task_id === blocker?.task_id)?.artifacts?.check_logs;
   const hasLogs = Boolean(logs && Object.keys(logs).length);
   const canRetry = Boolean(gateBanner && Array.isArray(gateBanner.actions) && gateBanner.actions.includes("retry_workflow"));
@@ -441,6 +443,9 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
     (reviews.has("approve_spec") && banner?.detail === projection.spec?.goal) ||
     (reviews.has("approve_design") && banner?.detail === projection.design?.architecture_summary);
   let detail = detailAlreadyShown ? "" : banner?.detail;
+  if (pausedReview && gateBanner.tone === "info") {
+    detail = t("先点击顶部「恢复运行」，再审批或要求修订。恢复不会自动批准当前版本。");
+  }
   if (readyToResume) detail = t("继续当前运行，保留已验收任务。");
   if (blocker) {
     detail = t("受影响任务：{tasks}。原因：{reason}", {
@@ -552,6 +557,7 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
               type="button"
               className="btn btn-primary"
               id="btn-resume-paused"
+              disabled={recovering}
               onClick={() => void workbench.togglePause()}
             >
               {t("恢复运行")}
@@ -700,6 +706,7 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
               artifact={binding.artifact}
               origin={state.approvalOrigins[action]}
               projection={projection}
+              disabled={pausedReview || recovering}
             />
           );
         })}

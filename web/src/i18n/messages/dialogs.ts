@@ -230,6 +230,8 @@ export const EN: Record<string, string> = {
   "准备就绪": "Ready",
   "视图切换": "View switcher",
   "恢复运行": "Resume run",
+  "先点击顶部「恢复运行」，再审批或要求修订。恢复不会自动批准当前版本。":
+    "Choose Resume run at the top before approving or requesting changes. Resuming does not approve this version.",
   "暂停调度": "Pause scheduling",
   "阶段进度": "Stage progress",
   "运行指标": "Run metrics",

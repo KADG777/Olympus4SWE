@@ -2426,6 +2426,61 @@ def test_traceability_filters_requirements_and_opens_their_exact_evidence(
     assert not writes
 
 
+def test_resume_before_plan_keeps_design_approval_separate(workbench, browser):
+    store, _, url = workbench
+    run_id = store.create_run(title="随手记 · 架构确认", workflow_name="full_sdlc_tdd")
+    store.save_design(run_id, DesignSpec.model_validate({
+        "architecture_summary": "笔记保存在本地，支持按标签搜索。",
+        "modules": [{
+            "id": "NOTES", "name": "笔记", "responsibility": "保存与检索笔记",
+            "requirement_refs": ["R1"], "target_paths": ["src/notes.py"],
+        }],
+    }))
+    store.set_run_status(run_id, RunStatus.AWAITING_HUMAN)
+    page = browser.new_page(viewport={"width": 1180, "height": 800})
+    expect = playwright.expect
+    page.goto(f"{url}/?run={run_id}&lang=zh&nosse=1#topology")
+    approval = page.locator("#btn-approve-design")
+    revise = page.locator('[data-revise-toggle="approve_design"]')
+    toggle = page.locator("#btn-toggle-pause")
+    expect(approval).to_be_enabled()
+    expect(toggle).to_be_hidden()
+
+    store.set_run_status(run_id, RunStatus.PAUSED)
+    paused = store.get_run(run_id)
+    assert paused["plan"] is None
+    page.reload()
+    expect(toggle).to_be_visible()
+    expect(toggle).to_have_text("恢复运行")
+    expect(page.locator("#hitl-detail")).to_contain_text("恢复不会自动批准")
+    expect(approval).to_be_disabled()
+    expect(revise).to_be_disabled()
+    page.goto(f"{url}/?run={run_id}&lang=en&nosse=1#topology")
+    expect(toggle).to_have_text("Resume run")
+    expect(page.locator("#hitl-detail")).to_contain_text("does not approve")
+    page.set_viewport_size({"width": 375, "height": 812})
+    expect(toggle).to_be_in_viewport()
+    endpoint = f"{url}/api/runs/{run_id}/command"
+    held = []
+    page.route(endpoint, lambda route: held.append(route))
+    with page.expect_request(endpoint) as request:
+        toggle.click()
+    command = request.value.post_data_json
+    assert command["action"] == "resume"
+    assert command["expected_state_revision"] == paused["state_revision"]
+    expect(toggle).to_be_disabled()
+    with page.expect_response(endpoint) as response:
+        held[0].continue_()
+    assert response.value.ok, response.value.text()
+    expect(toggle).to_be_hidden()
+    expect(approval).to_be_enabled()
+    expect(revise).to_be_enabled()
+    assert len(held) == 1
+    assert store.get_run(run_id)["status"] == RunStatus.RUNNING
+    assert not any(e.event_type == "approval.recorded" for e in store.list_events(run_id))
+    page.close()
+
+
 def test_design_approval_shows_tradeoffs_and_reopens_review_after_conflict(workbench, browser):
     store, _, url = workbench
     run_id = store.create_run(title="架构审阅", provider_config={"provider": "mock"})
