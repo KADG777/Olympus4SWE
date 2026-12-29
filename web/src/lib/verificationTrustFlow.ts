@@ -145,9 +145,20 @@ export type HandoffDetailTarget =
   | { kind: "runs"; projectSlug: string };
 
 export interface ChapterTrustFlowInput {
+  thread?: {
+    thread_id?: string | null;
+    created_at?: string | null;
+  } | null;
+  session_id?: string | null;
+  zeus_session_id?: string | null;
   delegations?: readonly ZeusDelegationView[];
   escalations?: readonly EscalationView[];
   messages?: readonly { role?: string; created_at?: string; project_slug?: string | null }[];
+}
+
+export interface ChapterReceiptOwnershipOptions {
+  currentSessionId?: string | null;
+  matchedRunIdsByDelegation?: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface ChapterReceiptOwnershipPlan {
@@ -880,23 +891,56 @@ export function resolveHandoffExecutionViewModel(args: {
 
 // ── 4. Receipt Matching & Latest-Delivery-Turn Placement ──────────────
 
+export interface MatchReceiptOptions {
+  heuristicRunIds?: readonly string[];
+  minReceiptCreatedAt?: string | null;
+  allowedSessionIds?: ReadonlySet<string>;
+}
+
 export function matchLatestReceiptForRunIds(
   receipts: readonly VerificationReceiptView[],
   runIds: readonly string[],
   delegationId?: string | null,
+  options?: MatchReceiptOptions,
 ): VerificationReceiptView | null {
   const cleanDelId = (delegationId ?? "").trim();
   const idSet = new Set(runIds.map((id) => id.trim()).filter(Boolean));
-  if (!cleanDelId && idSet.size === 0) return null;
+  const heuristicSet = new Set(
+    (options?.heuristicRunIds ?? [])
+      .map((id) => id.trim())
+      .filter((id) => Boolean(id) && !idSet.has(id)),
+  );
+  if (!cleanDelId && idSet.size === 0 && heuristicSet.size === 0) return null;
   if (cleanDelId) {
     const byDel = receipts.find((r) => (r.delegation_id ?? "").trim() === cleanDelId);
     if (byDel) return byDel;
   }
+  const byExplicitRun =
+    idSet.size > 0
+      ? receipts.find((r) => {
+          if (!idSet.has(r.run_id)) return false;
+          const rDelId = (r.delegation_id ?? "").trim();
+          return !cleanDelId || !rDelId || rDelId === cleanDelId;
+        }) ?? null
+      : null;
+  if (byExplicitRun) return byExplicitRun;
+
+  if (heuristicSet.size === 0) return null;
+  const minMs = parseIsoMs(options?.minReceiptCreatedAt);
+  const allowedSessions = options?.allowedSessionIds;
   return (
     receipts.find((r) => {
-      if (!idSet.has(r.run_id)) return false;
+      if (!heuristicSet.has(r.run_id)) return false;
       const rDelId = (r.delegation_id ?? "").trim();
-      return !cleanDelId || !rDelId || rDelId === cleanDelId;
+      if (rDelId && (!cleanDelId || rDelId !== cleanDelId)) return false;
+      if (allowedSessions && allowedSessions.size > 0 && isReceiptSessionForeign(r, allowedSessions)) {
+        return false;
+      }
+      if (minMs !== null) {
+        const rMs = parseIsoMs(r.created_at);
+        if (rMs === null || rMs < minMs) return false;
+      }
+      return true;
     }) ?? null
   );
 }
@@ -919,37 +963,185 @@ export function pickUnattachedProjectReceipts(
   return out;
 }
 
-function hasLaterDeliveryTurnAfterAnchor(chapter: ChapterTrustFlowInput, anchorIso: string | null | undefined): boolean {
+type ReceiptWithOptionalSessionMeta = VerificationReceiptView & {
+  zeus_session_id?: string | null;
+  session_id?: string | null;
+  zeus_thread_id?: string | null;
+};
+
+interface SlugChapterWindow {
+  chapterIdx: number;
+  startMs: number | null;
+  latestDelegationStartMs: number | null;
+}
+
+function collectEarliestMs(timestamps: readonly (string | null | undefined)[]): number | null {
+  let earliest: number | null = null;
+  for (const raw of timestamps) {
+    const ms = parseIsoMs(raw);
+    if (ms !== null && (earliest === null || ms < earliest)) {
+      earliest = ms;
+    }
+  }
+  return earliest;
+}
+
+function isReceiptSessionForeign(
+  receipt: VerificationReceiptView,
+  allowedSessionIds: ReadonlySet<string>,
+): boolean {
+  if (allowedSessionIds.size === 0) return false;
+  const meta = receipt as ReceiptWithOptionalSessionMeta;
+  const receiptSessionId = meta.zeus_session_id?.trim() || meta.session_id?.trim() || "";
+  if (receiptSessionId && !allowedSessionIds.has(receiptSessionId)) {
+    return true;
+  }
+  const receiptThreadId = meta.zeus_thread_id?.trim() || "";
+  if (receiptThreadId && !allowedSessionIds.has(receiptThreadId)) {
+    return true;
+  }
+  return false;
+}
+
+function isReceiptForeignToChapters(
+  receipt: VerificationReceiptView,
+  allowedSessionIds: ReadonlySet<string>,
+  knownDelegationIds: ReadonlySet<string>,
+): boolean {
+  if (isReceiptSessionForeign(receipt, allowedSessionIds)) {
+    return true;
+  }
+  const receiptDelegationId = (receipt.delegation_id ?? "").trim();
+  if (receiptDelegationId && !knownDelegationIds.has(receiptDelegationId)) {
+    return true;
+  }
+  return false;
+}
+
+function shouldPromoteReceiptToChapterBottom(
+  chapter: ChapterTrustFlowInput,
+  anchorIso: string | null | undefined,
+  receiptIso: string | null | undefined,
+  ownerDelegationId: string | null | undefined,
+  ownerDelegationCreatedIso?: string | null,
+): boolean {
   const anchorMs = parseIsoMs(anchorIso);
   if (anchorMs === null) return false;
-  return (chapter.messages ?? []).some((m) => {
-    if (m.role !== "assistant") return false;
+  const messages = chapter.messages ?? [];
+  let latestAssistantMs: number | null = null;
+  let earliestAssistantMs: number | null = null;
+  let hasUserAtOrBeforeAnchor = false;
+  const userAfterAnchorMs: number[] = [];
+  for (const m of messages) {
     const ms = parseIsoMs(m.created_at);
-    return ms !== null && ms > anchorMs;
-  });
+    if (ms === null) continue;
+    if (m.role === "assistant") {
+      if (latestAssistantMs === null || ms > latestAssistantMs) latestAssistantMs = ms;
+      if (earliestAssistantMs === null || ms < earliestAssistantMs) earliestAssistantMs = ms;
+    } else if (m.role === "user") {
+      if (ms <= anchorMs) {
+        hasUserAtOrBeforeAnchor = true;
+      } else {
+        userAfterAnchorMs.push(ms);
+      }
+    }
+  }
+  if (latestAssistantMs === null || latestAssistantMs <= anchorMs) return false;
+
+  const ownerDelCreatedMs = parseIsoMs(ownerDelegationCreatedIso);
+  const delegationCutoffMs =
+    ownerDelCreatedMs !== null ? Math.min(anchorMs, ownerDelCreatedMs) : anchorMs;
+  const cleanOwnerDelId = (ownerDelegationId ?? "").trim();
+  for (const del of chapter.delegations ?? []) {
+    if (cleanOwnerDelId && del.delegation_id === cleanOwnerDelId) continue;
+    const delMs = parseIsoMs(del.created_at);
+    if (delMs !== null && delMs > delegationCutoffMs) {
+      return false;
+    }
+  }
+
+  let latestSubsequentUserMs: number | null = null;
+  for (const ms of userAfterAnchorMs) {
+    const isSubsequentTurn =
+      hasUserAtOrBeforeAnchor || (earliestAssistantMs !== null && earliestAssistantMs < ms);
+    if (isSubsequentTurn && (latestSubsequentUserMs === null || ms > latestSubsequentUserMs)) {
+      latestSubsequentUserMs = ms;
+    }
+  }
+
+  const receiptMs = parseIsoMs(receiptIso);
+  const cutoffMs = receiptMs !== null ? Math.max(anchorMs, receiptMs) : anchorMs;
+  if (latestSubsequentUserMs !== null) {
+    if (latestSubsequentUserMs > cutoffMs || latestAssistantMs <= cutoffMs) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 export function planChapterReceiptOwnership(
   chapters: readonly ChapterTrustFlowInput[],
   receiptsByProject: Readonly<Record<string, readonly VerificationReceiptView[]>>,
   maxUnattachedPerProject = 2,
+  options?: ChapterReceiptOwnershipOptions,
 ): ChapterReceiptOwnershipPlan {
   const receiptByDelegationId = new Map<string, VerificationReceiptView>();
   const receiptByEscalationId = new Map<string, VerificationReceiptView>();
   const deliveryReceiptsByChapterIdx = new Map<number, VerificationReceiptView[]>();
   const unattachedReceiptsByChapterIdx = new Map<number, VerificationReceiptView[]>();
   const assignedReceiptIds = new Set<string>();
-  const lastChapterBySlug = new Map<string, number>();
+  const assignedGroupKeys = new Set<string>();
+  const allowedSessionIds = new Set<string>();
+  const knownDelegationIds = new Set<string>();
+  const chaptersBySlug = new Map<string, SlugChapterWindow[]>();
+
+  const currentSessionId = (options?.currentSessionId ?? "").trim();
+  if (currentSessionId) allowedSessionIds.add(currentSessionId);
+
+  for (const chapter of chapters) {
+    const delegations = chapter.delegations ?? [];
+    const escalations = chapter.escalations ?? [];
+    for (const rawSession of [
+      chapter.thread?.thread_id,
+      chapter.zeus_session_id,
+      chapter.session_id,
+      ...delegations.map((d) => d.zeus_thread_id),
+      ...escalations.map((e) => e.zeus_thread_id),
+    ]) {
+      const clean = (rawSession ?? "").trim();
+      if (clean) allowedSessionIds.add(clean);
+    }
+    for (const d of delegations) {
+      const clean = d.delegation_id.trim();
+      if (clean) knownDelegationIds.add(clean);
+    }
+    for (const e of escalations) {
+      const clean = (e.delegation_id ?? "").trim();
+      if (clean) knownDelegationIds.add(clean);
+    }
+  }
 
   const assignMatched = (
     chapterIdx: number,
     chapter: ChapterTrustFlowInput,
     receipt: VerificationReceiptView,
     anchorTs: string | null | undefined,
+    ownerDelegationId: string | null | undefined,
+    ownerDelegationCreatedAt: string | null | undefined,
     inlineTarget: { kind: "escalation" | "delegation"; id: string },
   ) => {
     assignedReceiptIds.add(receipt.receipt_id);
-    if (hasLaterDeliveryTurnAfterAnchor(chapter, anchorTs)) {
+    assignedGroupKeys.add(receipt.delivery_group_key || receipt.run_id);
+    if (
+      shouldPromoteReceiptToChapterBottom(
+        chapter,
+        anchorTs,
+        receipt.created_at,
+        ownerDelegationId,
+        ownerDelegationCreatedAt,
+      )
+    ) {
       const list = deliveryReceiptsByChapterIdx.get(chapterIdx) ?? [];
       list.push(receipt);
       deliveryReceiptsByChapterIdx.set(chapterIdx, list);
@@ -961,12 +1153,48 @@ export function planChapterReceiptOwnership(
   };
 
   chapters.forEach((chapter, chapterIdx) => {
+    const messages = chapter.messages ?? [];
     const delegations = chapter.delegations ?? [];
     const escalations = chapter.escalations ?? [];
     const delById = new Map(delegations.map((d) => [d.delegation_id, d]));
 
-    for (const item of [...delegations, ...escalations, ...(chapter.messages ?? [])]) {
-      if (item.project_slug) lastChapterBySlug.set(item.project_slug, chapterIdx);
+    const chapterStartMs =
+      collectEarliestMs([
+        ...messages.map((m) => m.created_at),
+        ...delegations.map((d) => d.created_at),
+        ...escalations.map((e) => e.created_at),
+      ]) ?? parseIsoMs(chapter.thread?.created_at);
+
+    const slugTimestamps = new Map<string, (string | null | undefined)[]>();
+    const slugLatestDelMs = new Map<string, number>();
+    const recordSlug = (slug: string | null | undefined, ts: string | null | undefined) => {
+      const clean = (slug ?? "").trim();
+      if (!clean) return;
+      const list = slugTimestamps.get(clean) ?? [];
+      list.push(ts);
+      slugTimestamps.set(clean, list);
+    };
+    for (const m of messages) recordSlug(m.project_slug, m.created_at);
+    for (const d of delegations) {
+      recordSlug(d.project_slug, d.created_at);
+      const cleanSlug = (d.project_slug ?? "").trim();
+      const dMs = parseIsoMs(d.created_at);
+      if (cleanSlug && dMs !== null) {
+        const prev = slugLatestDelMs.get(cleanSlug);
+        if (prev === undefined || dMs > prev) slugLatestDelMs.set(cleanSlug, dMs);
+      }
+    }
+    for (const e of escalations) recordSlug(e.project_slug, e.created_at);
+
+    for (const [slug, timestamps] of slugTimestamps.entries()) {
+      const startMs = collectEarliestMs(timestamps) ?? chapterStartMs;
+      const list = chaptersBySlug.get(slug) ?? [];
+      list.push({
+        chapterIdx,
+        startMs,
+        latestDelegationStartMs: slugLatestDelMs.get(slug) ?? null,
+      });
+      chaptersBySlug.set(slug, list);
     }
 
     const latestResolvedByDel = new Map<string, EscalationView>();
@@ -979,14 +1207,24 @@ export function planChapterReceiptOwnership(
     for (const del of delegations) {
       const projectReceipts = del.project_slug ? receiptsByProject[del.project_slug] ?? [] : [];
       const ownerEsc = latestResolvedByDel.get(del.delegation_id) ?? null;
-      const runIds = [...(del.dispatched_run_ids ?? []), ...(ownerEsc?.run_id ? [ownerEsc.run_id] : [])];
-      const matched = matchLatestReceiptForRunIds(projectReceipts, runIds, del.delegation_id);
+      const explicitRunIds = [
+        ...(del.dispatched_run_ids ?? []),
+        ...(ownerEsc?.run_id ? [ownerEsc.run_id] : []),
+      ];
+      const matchedRuns = options?.matchedRunIdsByDelegation?.[del.delegation_id] ?? [];
+      const matched = matchLatestReceiptForRunIds(projectReceipts, explicitRunIds, del.delegation_id, {
+        heuristicRunIds: matchedRuns,
+        minReceiptCreatedAt: del.created_at,
+        allowedSessionIds,
+      });
       if (!matched || assignedReceiptIds.has(matched.receipt_id)) continue;
       assignMatched(
         chapterIdx,
         chapter,
         matched,
         ownerEsc ? ownerEsc.updated_at || ownerEsc.created_at : del.created_at,
+        del.delegation_id,
+        del.created_at,
         ownerEsc ? { kind: "escalation", id: ownerEsc.escalation_id } : { kind: "delegation", id: del.delegation_id },
       );
     }
@@ -998,22 +1236,72 @@ export function planChapterReceiptOwnership(
       const projectReceipts = esc.project_slug ? receiptsByProject[esc.project_slug] ?? [] : [];
       const matched = matchLatestReceiptForRunIds(projectReceipts, esc.run_id ? [esc.run_id] : [], esc.delegation_id);
       if (!matched || assignedReceiptIds.has(matched.receipt_id)) continue;
-      assignMatched(chapterIdx, chapter, matched, esc.updated_at || esc.created_at, {
+      assignMatched(chapterIdx, chapter, matched, esc.updated_at || esc.created_at, esc.delegation_id, esc.created_at, {
         kind: "escalation",
         id: esc.escalation_id,
       });
     }
   });
 
-  for (const [slug, lastIdx] of lastChapterBySlug.entries()) {
-    const picked = pickUnattachedProjectReceipts(receiptsByProject[slug] ?? [], assignedReceiptIds, maxUnattachedPerProject);
-    if (picked.length === 0) continue;
-    const existing = unattachedReceiptsByChapterIdx.get(lastIdx) ?? [];
-    for (const r of picked) {
+  for (const [slug, slugChapters] of chaptersBySlug.entries()) {
+    if (slugChapters.length === 0 || maxUnattachedPerProject <= 0) continue;
+    const timedChapters = slugChapters.filter(
+      (entry): entry is SlugChapterWindow & { startMs: number } => entry.startMs !== null,
+    );
+    const firstChapterStartMs =
+      timedChapters.length > 0
+        ? Math.min(...timedChapters.map((entry) => entry.startMs))
+        : null;
+    const seenGroups = new Set<string>();
+    let pickedCount = 0;
+
+    for (const r of receiptsByProject[slug] ?? []) {
+      const groupKey = r.delivery_group_key || r.run_id;
+      if (seenGroups.has(groupKey)) continue;
+      if (assignedReceiptIds.has(r.receipt_id) || assignedGroupKeys.has(groupKey)) {
+        seenGroups.add(groupKey);
+        continue;
+      }
+      if (isReceiptForeignToChapters(r, allowedSessionIds, knownDelegationIds)) continue;
+      seenGroups.add(groupKey);
+
+      let targetChapter: SlugChapterWindow | null = null;
+      if (firstChapterStartMs !== null) {
+        const receiptMs = parseIsoMs(r.created_at);
+        if (receiptMs === null || receiptMs < firstChapterStartMs) continue;
+        let matchedChapter: (SlugChapterWindow & { startMs: number }) | null = null;
+        for (const entry of timedChapters) {
+          if (entry.startMs <= receiptMs) {
+            if (
+              matchedChapter === null ||
+              entry.startMs > matchedChapter.startMs ||
+              (entry.startMs === matchedChapter.startMs && entry.chapterIdx > matchedChapter.chapterIdx)
+            ) {
+              matchedChapter = entry;
+            }
+          }
+        }
+        if (matchedChapter === null) continue;
+        if (
+          matchedChapter.latestDelegationStartMs !== null &&
+          matchedChapter.latestDelegationStartMs > receiptMs
+        ) {
+          continue;
+        }
+        targetChapter = matchedChapter;
+      } else {
+        targetChapter = slugChapters[slugChapters.length - 1] ?? null;
+      }
+
+      if (targetChapter === null) continue;
       assignedReceiptIds.add(r.receipt_id);
+      assignedGroupKeys.add(groupKey);
+      const existing = unattachedReceiptsByChapterIdx.get(targetChapter.chapterIdx) ?? [];
       existing.push(r);
+      unattachedReceiptsByChapterIdx.set(targetChapter.chapterIdx, existing);
+      pickedCount += 1;
+      if (pickedCount >= maxUnattachedPerProject) break;
     }
-    unattachedReceiptsByChapterIdx.set(lastIdx, existing);
   }
 
   return {
